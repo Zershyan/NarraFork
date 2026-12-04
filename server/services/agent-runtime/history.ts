@@ -28,6 +28,7 @@ import {
 import type { ToolDefinition } from "../../lib/agent/types";
 import type { ModelHistoryPreparation } from "../../lib/model-history-preparation";
 import { isTopLevelMessage, type OwnTurnPlacement } from "../../lib/runtime-source";
+import type { ImageRef } from "../../lib/uploads";
 import { trackAgentMessageHistory } from "../agent-message-delivery";
 
 export type RuntimeHistoryMessage = SenderMessage & {
@@ -98,6 +99,8 @@ export interface PreparedRuntimeHistory extends BuiltHistory {
 	currentInputText: string;
 	/** Whether a persisted row (now part of `history`) carries the current input. */
 	currentInputPersisted: boolean;
+	/** 当前输入自己的图片引用，供不接收 NF 历史的执行器使用。 */
+	currentInputImages?: ImageRef[];
 	/** Whether the history ends with tool results the model has not answered yet. */
 	endsWithToolResults: boolean;
 	/** Whether the history ends with input of any kind (a user or sys row, or tool results). */
@@ -116,7 +119,7 @@ export interface PreparedRuntimeHistory extends BuiltHistory {
 function projectCurrentInput(
 	messages: readonly RuntimeHistoryMessage[],
 	text: string,
-): { text: string; persisted: boolean } {
+): { text: string; persisted: boolean; user?: RuntimeHistoryMessage } {
 	if (!text.trim()) {
 		// No prompt (a restart or recovery): the accepted tail user, if any, is the input.
 		const accepted = findCurrentSenderMessage(messages);
@@ -129,7 +132,11 @@ function projectCurrentInput(
 			snapshots.length ? flat || blockText : blockText || flat,
 			snapshots,
 		);
-		return { text: body.trim() ? projectMessageSenderText(accepted, body) : "", persisted: true };
+		return {
+			text: body.trim() ? projectMessageSenderText(accepted, body) : "",
+			persisted: true,
+			user: accepted,
+		};
 	}
 	const projectMatch = (message: RuntimeHistoryMessage): string | undefined => {
 		const blocks = Array.isArray(message.contentJson) ? message.contentJson : [];
@@ -147,7 +154,7 @@ function projectCurrentInput(
 	const currentUser = findCurrentSenderMessage(messages);
 	if (currentUser) {
 		const projected = projectMatch(currentUser);
-		if (projected !== undefined) return { text: projected, persisted: true };
+		if (projected !== undefined) return { text: projected, persisted: true, user: currentUser };
 	}
 	for (let index = messages.length - 1; index >= 0; index--) {
 		const message = messages[index];
@@ -376,6 +383,21 @@ export async function buildRuntimeHistory(
 	// The history carries every persisted row, the current input included; only text no
 	// row holds is still sent as the request's current content.
 	const current = projectCurrentInput(modelMessages, currentInput ?? "");
+	const currentInputImages: ImageRef[] = [];
+	if (Array.isArray(current.user?.contentJson)) {
+		for (const block of current.user.contentJson) {
+			if (block?.type !== "image" || typeof block.imageId !== "string") continue;
+			currentInputImages.push({
+				imageId: block.imageId,
+				filename: typeof block.filename === "string" ? block.filename : block.imageId,
+				mediaType: typeof block.mediaType === "string" ? block.mediaType : "image/png",
+				uploadNarratorId:
+					typeof block.uploadNarratorId === "string"
+						? block.uploadNarratorId
+						: (current.user.narratorId ?? options.narratorId),
+			});
+		}
+	}
 	const accepted = findCurrentSenderMessage(modelMessages);
 	const acceptedBlocks = Array.isArray(accepted?.contentJson) ? accepted.contentJson : [];
 	const currentMedia = options.currentMedia?.filter(
@@ -397,6 +419,7 @@ export async function buildRuntimeHistory(
 		currentInputText: current.text,
 		currentText: current.persisted ? "" : current.text,
 		currentInputPersisted: current.persisted,
+		...(currentInputImages.length ? { currentInputImages } : {}),
 		currentMedia: currentMedia?.length ? currentMedia : undefined,
 		endsWithToolResults: tail.toolResults,
 		endsWithInput: tail.input,

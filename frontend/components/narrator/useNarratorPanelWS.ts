@@ -215,6 +215,7 @@ export interface UseNarratorPanelWSOptions {
 }
 
 export interface UseNarratorPanelWSReturn {
+	antigravityActivity?: import("@shared/antigravity").AntigravityActivity;
 	readScope: NarratorPanelReadScope;
 	// WS connection
 	connected: boolean;
@@ -376,6 +377,11 @@ export function useNarratorPanelWS(opts: UseNarratorPanelWSOptions): UseNarrator
 		getAuthSnapshot,
 	);
 	const panelScope = JSON.stringify([authGeneration, currentUser?.id ?? null, narratorId]);
+	const [agyActivity, setAgyActivity] = useState<{
+		scope: string;
+		value: import("@shared/antigravity").AntigravityActivity;
+	}>();
+	const antigravityActivity = agyActivity?.scope === panelScope ? agyActivity.value : undefined;
 	const quotaScope = JSON.stringify([
 		panelScope,
 		quotaProviderKey ?? null,
@@ -993,7 +999,18 @@ export function useNarratorPanelWS(opts: UseNarratorPanelWSOptions): UseNarrator
 	} = useNarratorWS(
 		narratorId,
 		{
-			onStreamEvent: () => {
+			onStreamEvent: ({ event }) => {
+				if (
+					event?.type === "antigravity_activity" &&
+					event.activity &&
+					typeof event.activity === "object"
+				) {
+					setAgyActivity({
+						scope: panelScope,
+						value: event.activity as import("@shared/antigravity").AntigravityActivity,
+					});
+					return;
+				}
 				// Only control-plane side effects — clear queue message & retry on any delta.
 				clearQueueMessage();
 				clearRetryIfActive();
@@ -1897,6 +1914,7 @@ export function useNarratorPanelWS(opts: UseNarratorPanelWSOptions): UseNarrator
 
 	return useMemo(
 		() => ({
+			antigravityActivity,
 			readScope,
 			connected,
 			disconnected,
@@ -1934,6 +1952,7 @@ export function useNarratorPanelWS(opts: UseNarratorPanelWSOptions): UseNarrator
 			viewers,
 		}),
 		[
+			antigravityActivity,
 			readScope,
 			connected,
 			disconnected,

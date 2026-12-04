@@ -1,4 +1,12 @@
 {
+	"antigravity": {
+		"activity": "Antigravity 会话活动",
+		"mode": "执行模式：{{value}}",
+		"cost": "上游累计用量：{{value}}",
+		"compaction": "上游压缩状态：{{value}}",
+		"child": "子会话",
+		"compact": "此会话的上下文压缩由 Antigravity 控制。"
+	},
 	"communicationTitle": "通讯拓扑",
 	"communicationDetails": "联系详情",
 	"communicationClose": "关闭",

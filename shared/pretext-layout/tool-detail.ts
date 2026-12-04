@@ -14,6 +14,7 @@
  */
 
 import { toolOutputImages } from "../agent-protocol/tool-output";
+import { isAntigravityToolInput } from "../antigravity";
 import { GEN_UI_ENTRY, type GenUiFileReference, readGenUiFileReference } from "../gen-ui-files";
 import { type GenUiKitNotice, readGenUiKitNotice } from "../gen-ui-kit";
 import { GEN_UI_PUBLIC_SUMMARY, GEN_UI_PUBLIC_SUMMARY_CODE } from "../gen-ui-public";
@@ -1691,6 +1692,31 @@ function classifyFile(
 	const fields = asObject(inputJson) ?? {};
 	const fp = filePathOf(fields);
 	const inputLive = context.isStreaming === true && !isTerminalToolStatus(context.status);
+	const reportedDiffs = isAntigravityToolInput(fields) ? asObject(fields._agy)?.diffs : undefined;
+	if (Array.isArray(reportedDiffs) && reportedDiffs.length) {
+		const blocks = reportedDiffs.slice(0, 4).flatMap((value, index) => {
+			const diff = asObject(value);
+			if (!diff || typeof diff.newText !== "string") return [];
+			const path = typeof diff.path === "string" ? diff.path : fp;
+			const oldText = typeof diff.oldText === "string" ? diff.oldText.slice(0, 8192) : "";
+			const newText = diff.newText.slice(0, 8192);
+			const diffDocument = createDiffDocument({ oldText, newText });
+			return [
+				section(`meta.agy.${index}`, undefined, metaRows([pathRow(path)])),
+				textSection(`input.agy.${index}`, newText || oldText, "files", {
+					cap: "diff",
+					format: "diff",
+					diffDocument,
+					revision: diffDocument.revision,
+					followTarget: { kind: "diff-row", focus: diffDocument.focus },
+					...(path ? { codeLangPath: path } : {}),
+				}),
+			];
+		});
+		blocks.push(textSection("output.agy", toolOutputValue(context.outputJson, metadata), "output"));
+		const reported = sections(blocks);
+		if (reported) return reported;
+	}
 	if (toolName === "Edit") {
 		if (!("old_string" in fields) && !("new_string" in fields)) {
 			return sections([section("meta.file", undefined, metaRows([pathRow(fp)]))]);

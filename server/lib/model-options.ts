@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import type { AutoRouteSignals } from "@shared/auto-route-strategy";
 import { parseModelId } from "@shared/model-id";
 import { pluginProviderRegistry } from "../services/plugin-provider-registry";
+import { cachedAgyModels } from "./agent/agy/agy-models";
+import { AGY_PROVIDER_PREFIX } from "./agent/agy/agy-settings";
 import { autoSourceFacts } from "./agent/auto-route-signals";
 import { getCodexManager } from "./codex-manager";
 import {
@@ -94,6 +96,18 @@ export function captureModelOptionsSnapshot(): ModelOptionsSnapshot {
 	if (settings.commandCode?.apiKey?.trim() && !settings.commandCode.disabled)
 		fallbackConfig.set("CommandCode", {});
 	const captures: ModelOptionsCapture[] = [];
+	if (settings.antigravity?.disabled) disabled.add(AGY_PROVIDER_PREFIX);
+	if (!disabled.has(AGY_PROVIDER_PREFIX)) {
+		captures.push(
+			captureModelOptionsArray(cachedAgyModels(), (model) => ({
+				value: `${AGY_PROVIDER_PREFIX}:${model.id}`,
+				label: model.name,
+				provider: AGY_PROVIDER_PREFIX,
+				upstreamModelId: model.id,
+				auto: false,
+			})),
+		);
+	}
 	const fallbackCaptures: ModelOptionsCapture[] = [];
 	let codex = false;
 	const prefixes = new Set<string>();

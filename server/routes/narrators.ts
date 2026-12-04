@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import { resolve } from "node:path";
 import type { PendingAgentMessagesPage } from "@shared/agent-inbox";
+import { isAntigravityModel } from "@shared/antigravity";
 import {
 	type AskInPassingSession,
 	emptyAskInPassingSessions,
@@ -5503,10 +5504,24 @@ narratorRoutes.patch("/:id/compact/:messageId", async (c) => {
 	return c.json({ ok: true, messageId: editedMessageId });
 });
 
+async function assertLocalContextManagement(
+	narratorId: string,
+	signal: AbortSignal,
+): Promise<void> {
+	const narrator = await narratorService.getById(narratorId, undefined, { signal });
+	if (
+		isAntigravityModel(
+			activeNarrators.get(narratorId)?.model ?? resolveEffectiveModel(narrator?.model ?? undefined),
+		)
+	) {
+		throw new AppError("此会话的上下文压缩由 Antigravity 控制", 409, "UPSTREAM_CONTEXT_MANAGED");
+	}
+}
+
 // Trigger manual compact
 narratorRoutes.post("/:id/compact", async (c) => {
 	const narratorId = c.req.param("id");
-	await narratorService.getById(narratorId, undefined, { signal: c.req.raw.signal });
+	await assertLocalContextManagement(narratorId, c.req.raw.signal);
 	const userId = c.get("user").sub;
 	const locale = await getUserLanguage(userId);
 	const body = await c.req.json().catch(() => ({}));
@@ -5544,7 +5559,7 @@ narratorRoutes.post("/:id/compact/cancel", async (c) => {
 // (discarding earlier context up to that point); otherwise it is appended at the end.
 narratorRoutes.post("/:id/clear-context", async (c) => {
 	const narratorId = c.req.param("id");
-	await narratorService.getById(narratorId, undefined, { signal: c.req.raw.signal });
+	await assertLocalContextManagement(narratorId, c.req.raw.signal);
 	const body = await c.req.json().catch(() => ({}));
 	const beforeMessageId = body.beforeMessageId ?? undefined;
 	const msg = beforeMessageId
@@ -5578,7 +5593,7 @@ narratorRoutes.post("/:id/plan", async (c) => {
 // Trigger segment compact for selected messages
 narratorRoutes.post("/:id/segment-compact", async (c) => {
 	const narratorId = c.req.param("id");
-	await narratorService.getById(narratorId, undefined, { signal: c.req.raw.signal });
+	await assertLocalContextManagement(narratorId, c.req.raw.signal);
 	const userId = c.get("user").sub;
 	const locale = await getUserLanguage(userId);
 	const body = await c.req.json();
