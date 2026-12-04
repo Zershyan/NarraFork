@@ -2711,20 +2711,8 @@ export async function runAgentLoopUnlocked(
 					runState.totalTokens += accountTokenUsageForTurn(active);
 				});
 			} catch (error) {
-				if (isCheckpointStop(error)) throw error;
-				// A held run keeps the user's session: a failed turn reports its error and
-				// parks at the hold like any other turn end, instead of ending the run.
-				if (!run || !getRunHold(narratorId) || getRunHold(narratorId)?.released) throw error;
-				const message = serializeCatalogErrorMessage(error);
-				runState.finalText = message;
-				await updateTerminalStatus({
-					substatus: ["error"],
-					errorMessage: message,
-				});
-				const next = await holdAtBoundary();
-				if (next === "continue") continue;
-				runState.hadError = true;
-				break;
+				rethrowCheckpointPause(error);
+				throw error;
 			}
 			if (isAgyTurn && result.interruptedReason === "completion_limit") {
 				result = {
