@@ -26,6 +26,7 @@ import { nanoid } from "nanoid";
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useConfirmDialog } from "../../components/common/confirm-dialog-context";
+import { AntigravitySection } from "../../components/providers/AntigravitySection";
 import { AutoParticipationSwitch } from "../../components/providers/AutoParticipationSwitch";
 import { CodexSection } from "../../components/providers/CodexSection";
 import { CommandCodeSection } from "../../components/providers/CommandCodeSection";
@@ -1078,6 +1079,7 @@ function SettingsProvidersPage() {
 		const target = search.provider;
 		if (!target) return null;
 		if (target === "tokendance") return tokenDance?.connected ? "tokendance" : null;
+		if (target === "antigravity") return user?.role === "admin" ? target : null;
 		if (target === "codex" || target === "CommandCode") return target;
 		const configured = [...state.customApiProviders, ...state.nugProviders];
 		const byId = configured.find((p) => p.id === target);
@@ -1091,6 +1093,7 @@ function SettingsProvidersPage() {
 	}, [
 		search.provider,
 		tokenDance?.connected,
+		user?.role,
 		state.customApiProviders,
 		state.nugProviders,
 		pluginProviderGroups,
@@ -1237,6 +1240,16 @@ function SettingsProvidersPage() {
 
 	// ── Render overview or config view ──
 	const renderContent = () => {
+		if (selectedProvider === "antigravity") {
+			return (
+				<ProviderConfigView providerLabel="Antigravity" onClose={() => setSelectedProvider(null)}>
+					<AntigravitySection
+						hiddenModels={state.hiddenModels}
+						onToggleHidden={dispatchers.toggleHidden}
+					/>
+				</ProviderConfigView>
+			);
+		}
 		if (selectedProvider) {
 			return (
 				<ProviderConfigView
@@ -1307,22 +1320,29 @@ function SettingsProvidersPage() {
 		}
 
 		return (
-			<ProviderOverviewView
-				groups={providerGroups}
-				hiddenModels={state.hiddenModels}
-				onToggleProviderDisabled={(prefix) => {
-					// 平台集成（codex / Command Code / TokenDance）的开关一律写成草稿，
-					// 由底部保存条统一提交 —— 见 PLATFORM_PROVIDER_PREFIXES 的约定。
-					if (isPlatformProviderPrefix(prefix)) {
-						const group = providerGroups.find((item) => item.prefix === prefix);
-						if (!group) return;
-						dispatchers.setPlatformDisabled(prefix, !group.disabled);
-						return;
-					}
-					dispatchers.toggleProviderDisabled(prefix);
-				}}
-				onOpenProviderConfig={setSelectedProvider}
-			/>
+			<>
+				{user?.role === "admin" && (
+					<Button variant="light" onClick={() => setSelectedProvider("antigravity")}>
+						{t("antigravity.open")}
+					</Button>
+				)}
+				<ProviderOverviewView
+					groups={providerGroups}
+					hiddenModels={state.hiddenModels}
+					onToggleProviderDisabled={(prefix) => {
+						// 平台集成（codex / Command Code / TokenDance）的开关一律写成草稿，
+						// 由底部保存条统一提交 —— 见 PLATFORM_PROVIDER_PREFIXES 的约定。
+						if (isPlatformProviderPrefix(prefix)) {
+							const group = providerGroups.find((item) => item.prefix === prefix);
+							if (!group) return;
+							dispatchers.setPlatformDisabled(prefix, !group.disabled);
+							return;
+						}
+						dispatchers.toggleProviderDisabled(prefix);
+					}}
+					onOpenProviderConfig={setSelectedProvider}
+				/>
+			</>
 		);
 	};
 

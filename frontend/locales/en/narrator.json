@@ -1,4 +1,12 @@
 {
+	"antigravity": {
+		"activity": "Antigravity session activity",
+		"mode": "Execution mode: {{value}}",
+		"cost": "Upstream cumulative usage: {{value}}",
+		"compaction": "Upstream compaction: {{value}}",
+		"child": "Child session",
+		"compact": "Antigravity controls context compaction for this session."
+	},
 	"communicationTitle": "Communication topology",
 	"communicationDetails": "Connection details",
 	"communicationClose": "Close",

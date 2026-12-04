@@ -41,6 +41,10 @@ import { getServiceTemplate } from "../sourcing/templates";
 import { getTokenDanceCatalogModels, getTokenDanceRuntimeConfig } from "../tokendance-runtime";
 import type { UsageData } from "../usage-tracking";
 import { AnthropicProvider } from "./anthropic-provider";
+import { AgyProvider } from "./agy/agy-provider";
+import { resolveAgyExecutable } from "./agy/agy-locate";
+import { cachedAgyModels, peekAgyProbe } from "./agy/agy-models";
+import { AGY_PROVIDER_PREFIX } from "./agy/agy-settings";
 import { CodexProvider } from "./codex-provider";
 import { buildCommandCodeProvider } from "./commandcode-provider";
 import { reportCredentialId } from "./credential-report";
@@ -474,6 +478,30 @@ builtinProviderSources.register("CommandCode", {
 	],
 });
 
+builtinProviderSources.register("antigravity", {
+	resolve: (provider) => {
+		if (provider !== AGY_PROVIDER_PREFIX) return null;
+		if (
+			settings.antigravity?.disabled ||
+			settings.agent.disabledProviders?.includes(AGY_PROVIDER_PREFIX)
+		)
+			return null;
+		// 未安装时返回 null：让上层给出「请先安装 agy」的可读提示，而不是起进程后才失败。
+		if (!resolveAgyExecutable(settings.antigravity?.executablePath)) return null;
+		return new AgyProvider(settings.antigravity?.defaultModel);
+	},
+	listReadiness: () => [
+		{
+			id: "builtin:antigravity",
+			prefix: AGY_PROVIDER_PREFIX,
+			name: "Antigravity",
+			ready:
+				!settings.antigravity?.disabled &&
+				peekAgyProbe(resolveAgyExecutable(settings.antigravity?.executablePath)).state === "ready",
+		},
+	],
+});
+
 /** API families expose the same instances used to construct their adapters. */
 function registerCredentialProviderSource<
 	T extends {
@@ -621,6 +649,7 @@ export async function listProviderReadiness(): Promise<ProviderReadiness[]> {
 		"codex",
 		"tokendance",
 		"tutorial",
+		AGY_PROVIDER_PREFIX,
 		...builtin.map((entry) => entry.prefix),
 	]);
 	return [...builtin, ...external.filter((entry) => !reserved.has(entry.prefix))];
@@ -650,6 +679,13 @@ function prefixProviderModel(provider: string, model: string | undefined): strin
 }
 
 function defaultModelForProvider(provider: string): string | null {
+	if (provider === AGY_PROVIDER_PREFIX) {
+		const configured = prefixProviderModel(provider, settings.antigravity?.defaultModel);
+		if (configured) return configured;
+		// 缓存里没有时也要给一个可用值：模型清单是异步发现的。
+		const first = cachedAgyModels()[0]?.id;
+		return first ? `${provider}:${first}` : null;
+	}
 	if (provider === "tokendance" && getTokenDanceRuntimeConfig()) {
 		const model = getTokenDanceCatalogModels()[0];
 		return model ? `tokendance:${model.id}` : null;
@@ -737,6 +773,9 @@ export function resolveProviderAndModel(
 	const explicit = createProviderByName(requestedProvider, requestedModel);
 	if (explicit) {
 		return buildResolution(requestedProvider, requestedModel, requestedProvider, explicit);
+	}
+	if (requestedProvider === AGY_PROVIDER_PREFIX) {
+		throw new Error("Antigravity 未安装或已停用，请在供应商设置中检查并启用 agy");
 	}
 
 	// Executable-plugin providers are resolved only after every builtin and

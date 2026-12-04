@@ -25,6 +25,8 @@ import {
 	peekCommandCodeModels,
 } from "../commandcode-models";
 import { COMMAND_CODE_PREFIX } from "../commandcode-protocol";
+import { cachedAgyModels } from "../agent/agy/agy-models";
+import { AGY_PROVIDER_PREFIX } from "../agent/agy/agy-settings";
 import { AppError, ValidationError } from "../errors";
 import {
 	canonicalCatalogModelId,
@@ -903,6 +905,18 @@ function listCommandCodeModelValues(): string[] {
 }
 
 /**
+ * `agy` 的模型清单。
+ *
+ * 只读缓存：发现需要起一个 `agy acp` 进程，不能在列出模型这种同步路径上做。
+ * 缓存由 `discoverAgyModels` 在供应商配置页打开或后台刷新时填充。
+ */
+function listAgyModelValues(): string[] {
+	const config = s().antigravity;
+	if (config?.disabled) return [];
+	return cachedAgyModels().map((model) => `${AGY_PROVIDER_PREFIX}:${model.id}`);
+}
+
+/**
  * Get all available model values (provider:id format), excluding hidden models
  * and models from disabled providers.
  */
@@ -915,6 +929,7 @@ export function getVisibleModels(): string[] {
 	const nug = nugModelLister?.() ?? [];
 	const gemini = geminiModelLister?.() ?? [];
 	const commandCode = listCommandCodeModelValues();
+	const antigravity = listAgyModelValues();
 	const custom = (s().agent.customModels ?? []).map((m) => {
 		const value = m.value ?? "";
 		return value.includes(":") ? value : `${m.provider ?? "openai"}:${value}`;
@@ -931,6 +946,7 @@ export function getVisibleModels(): string[] {
 		...nug,
 		...gemini,
 		...commandCode,
+		...antigravity,
 		...custom,
 		...extra,
 	]) {

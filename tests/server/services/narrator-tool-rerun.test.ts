@@ -52,6 +52,14 @@ describe("evaluateRerunnableToolCall", () => {
 		);
 	});
 
+	it("拒绝：上游负责的 Antigravity 工具不可交给 NF 重跑", () => {
+		expect(
+			evaluateRerunnableToolCall(
+				toolCall({ inputJson: { _agy: { executor: "provider" } } }),
+				"m-latest",
+			),
+		).toBe("not_rerunnable_tool");
+	});
 	it("拒绝：成功完成的工具不是被拒绝状态", () => {
 		expect(evaluateRerunnableToolCall(toolCall({ status: "success" }), "m-latest")).toBe(
 			"not_denied",

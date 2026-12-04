@@ -4990,6 +4990,7 @@ export interface FinalToolPermissionCheck {
 	executionBackend?: ExecutionBackend;
 	executionTarget?: Readonly<ToolExecutionTarget>;
 	executionPlan?: ToolExecutionPlan;
+	executionShellType?: PermissionHandlerOptions["executionShellType"];
 	/** Trusted multi-endpoint operation, never accepted from tool input. */
 	endpointOperation?: ToolExecutionOperation;
 	cwd?: string;
@@ -5565,7 +5566,7 @@ export async function recheckFinalToolExecutionPermission(
 		analysis = await analyzeShellCommand(
 			check.input.command,
 			cwd,
-			resolvePermissionShellType(context?.backend),
+			check.executionShellType ?? resolvePermissionShellType(context?.backend),
 			context?.paths ?? localPathSemantics,
 		);
 		if (context) analysis = await canonicalizeShellAnalysisPaths(analysis, context, check.signal);
@@ -5977,7 +5978,8 @@ export async function handlePermission(
 	}
 	if (isBashToolName(toolName) && typeof input.command === "string") {
 		try {
-			const shellType = resolvePermissionShellType(executionContext?.backend);
+			const shellType =
+				options?.executionShellType ?? resolvePermissionShellType(executionContext?.backend);
 			const shellCwd = executionContext?.target.cwd ?? resolveToolCwd(cwd, effectiveInput);
 			bashAnalysis = await analyzeShellCommand(
 				input.command,
@@ -6592,6 +6594,12 @@ export async function handlePermission(
 							compiledPolicy,
 							executionContext,
 						);
+		}
+		if (options?.additionalDangerToolName) {
+			danger = withCustomDanger(
+				danger,
+				classifyCustomDanger(options.additionalDangerToolName, effectiveInput),
+			);
 		}
 		if (danger && shouldTriggerDangerReflection(danger, dangerReflectionLevel)) {
 			const fingerprint = createDangerFingerprint(

@@ -119,6 +119,7 @@ export interface ToolResultAnnotationInput {
 export interface ToolFinalStartAuthorizationContext extends ToolExecutionLifecycleContext {
 	executionBackend?: import("./execution/backend").ExecutionBackend;
 	executionPlan?: ToolExecutionPlan;
+	executionShellType?: import("./shell").ShellType;
 	approvedPermission: AllowPermissionResult;
 }
 
@@ -338,6 +339,10 @@ export interface PermissionHandlerOptions {
 	executionTarget?: ToolExecutionTarget;
 	/** Frozen single- or multi-endpoint execution plan. */
 	executionPlan?: ToolExecutionPlan;
+	/** 外部执行器实际使用的 shell，由服务端适配层固定。 */
+	executionShellType?: import("./shell").ShellType;
+	/** 额外匹配自定义危险规则，不改变原工具的执行与路径判定。 */
+	additionalDangerToolName?: "Grep" | "Glob";
 	/**
 	 * Report permission-time input canonicalization before any approval decision or prompt.
 	 * Routed tools use this to refine and persist their frozen cwd/path while the tool-call row

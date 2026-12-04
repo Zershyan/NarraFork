@@ -7,6 +7,8 @@ import { I18nextProvider } from "react-i18next";
 import { quotaSnapshotsReadKey } from "../../hooks/useQuotaSnapshots";
 import narrator from "../../locales/en/narrator.json";
 import settings from "../../locales/en/settings.json";
+import { ConfirmDialogContext } from "../common/confirm-dialog-context";
+import { AntigravitySection } from "./AntigravitySection";
 import { CommandCodeSection } from "./CommandCodeSection";
 import { ProviderKeysPanel } from "./ProviderKeysPanel";
 
@@ -103,4 +105,31 @@ test("Command Code keeps usage-summary and model-management controls alongside p
 	expect(html).toContain("456");
 	expect(html).toContain("97");
 	expect(html).toContain(settings.customApiRefreshModels);
+});
+
+test("Antigravity 显示未知工具、模型和账号，使用既有隐藏模型状态", () => {
+	const qc = new QueryClient();
+	qc.setQueryData(["admin", "antigravity"], {
+		installed: true,
+		windowsAccounts: true,
+		config: {},
+		probe: {
+			state: "ready",
+			version: "fixture",
+			catalog: { models: [{ id: "model", name: "Test model" }], thoughtLevels: ["low", "high"] },
+		},
+		accounts: [{ id: "fixture-id", email: "fixture@example.test" }],
+		unknownTools: ["fixture-tool"],
+	});
+	const html = render(
+		<ConfirmDialogContext.Provider value={{ confirm: async () => false }}>
+			<AntigravitySection hiddenModels={new Set(["antigravity:model"])} onToggleHidden={() => {}} />
+		</ConfirmDialogContext.Provider>,
+		qc,
+	);
+	expect(html).toContain(settings.antigravity.unmapped);
+	expect(html).toContain("fixture-tool");
+	expect(html).toContain("Test model");
+	expect(html).toContain("fixture@example.test");
+	expect(html).toContain(settings.antigravity.login);
 });

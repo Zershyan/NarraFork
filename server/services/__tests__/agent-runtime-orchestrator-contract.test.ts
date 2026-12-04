@@ -235,6 +235,276 @@ function fixture(
 	};
 }
 
+test.each([
+	true,
+	false,
+])("Antigravity 只向 ACP 发送已入库的本轮输入，含文字及文件=%s", async (withText) => {
+	const id = "contract-primary";
+	const model = "antigravity:fixture";
+	const turns = await import("../../lib/agent/agy/agy-turn");
+	const executable = await import("../../lib/agent/agy/agy-locate");
+	const { projectFileReferenceText } = await import("../../lib/agent/file-reference-projection");
+	const { narratorPersistence } = await import("../narrator-persistence");
+	const requests: Array<{ content: string; images?: Array<{ format: string; base64: string }> }> =
+		[];
+	const fakeExecutable = spyOn(executable, "resolveAgyExecutable").mockReturnValue(
+		"test-agy-not-started",
+	);
+	const fixtureTurn = spyOn(turns, "agyTurnEventStream").mockImplementation(
+		async function* (input) {
+			requests.push({ content: input.content, images: input.images });
+			yield { type: "done" };
+		},
+	);
+	try {
+		db.update(narrators).set({ model }).where(eq(narrators.id, id)).run();
+		const { imageRefToContentBlock, saveUploadedImage } = await import("../../lib/uploads");
+		const png =
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+		const image = await saveUploadedImage(
+			id,
+			new File([Buffer.from(png, "base64")], "dot.png", { type: "image/png" }),
+		);
+		const oldText = "上一轮的私有内容，不应重放";
+		await narratorPersistence.persistUserMessage(id, oldText, undefined, undefined, "principal-a");
+		const text = withText ? "补齐 ACP 本轮输入" : "";
+		const snapshotText = "发送已经入库的文件快照，不重新读取原文件";
+		const refs = withText
+			? [
+					{
+						type: "file_reference" as const,
+						reference: {
+							id: "fixture-file",
+							deviceId: "local",
+							path: join(process.env.HOME as string, "missing.ts"),
+							label: "missing.ts",
+						},
+						snapshotText,
+						snapshotHash: "fixture-hash",
+						capturedAt: new Date().toISOString(),
+					},
+				]
+			: [];
+		await narratorPersistence.persistUserMessage(
+			id,
+			text,
+			[...(text ? [{ type: "text", text }] : []), imageRefToContentBlock(image, id), ...refs],
+			undefined,
+			"principal-a",
+		);
+		const h = fixture(profiles[0], [finished]);
+		h.session.model = model;
+		h.session.provider = "antigravity";
+		spyOn(executor, "executeAgentLoop").mockImplementation(async (options, source) => {
+			expect(options.userText).toBe("");
+			expect(options.history.built).toEqual([]);
+			if (!source) throw new Error("没有选择 ACP 事件源");
+			for await (const _event of source.eventSource) {
+				/* 驱动本地替身，不启动进程。 */
+			}
+			return { ...finished };
+		});
+		expect((await h.run(projectFileReferenceText(text, refs))).hasError).toBe(false);
+		expect(requests).toHaveLength(1);
+		const request = requests[0];
+		if (withText) {
+			expect(request?.content).toContain(text);
+			expect(request?.content?.split(snapshotText)).toHaveLength(2);
+			expect(request?.content).not.toContain(oldText);
+			expect(request?.content).not.toContain("<attached_files>");
+		} else {
+			expect(request?.content).toBe("");
+		}
+		expect(request?.images).toMatchObject([{ format: "png", base64: png }]);
+	} finally {
+		fakeExecutable.mockRestore();
+		fixtureTurn.mockRestore();
+	}
+});
+
+test("Antigravity 截断后不自动追加续跑输入", async () => {
+	const executable = await import("../../lib/agent/agy/agy-locate");
+	const fakeExecutable = spyOn(executable, "resolveAgyExecutable").mockReturnValue(
+		"test-agy-not-started",
+	);
+	try {
+		const h = fixture(profiles[0], [
+			{
+				...finished,
+				completedNaturally: false,
+				interrupted: true,
+				interruptedReason: "completion_limit",
+			},
+		]);
+		h.session.model = "antigravity:fixture";
+		h.session.provider = "antigravity";
+		db.update(narrators)
+			.set({ model: h.session.model })
+			.where(eq(narrators.id, h.session.narratorId))
+			.run();
+		expect((await h.run()).hasError).toBe(true);
+		expect(h.calls).toHaveLength(1);
+	} finally {
+		fakeExecutable.mockRestore();
+	}
+});
+
+test.each([
+	"未命中",
+	"未配置模型",
+	"仅文本决策",
+	"决策工具",
+] as const)("Antigravity 的 Read 复用真实权限和最终复核：%s", async (mode) => {
+	const reflect = mode !== "未命中";
+	const useModel = mode === "仅文本决策" || mode === "决策工具";
+	const id = "contract-primary";
+	const model = "antigravity:fixture";
+	const turns = await import("../../lib/agent/agy/agy-turn");
+	const executable = await import("../../lib/agent/agy/agy-locate");
+	const { narratorPersistence } = await import("../narrator-persistence");
+	const { processEvent } = await import("../narrator-event-handler");
+	const permissionService = await import("../narrator-permission");
+	const previousRules = settings.agent.dangerReflectionRules;
+	const previousLevel = settings.agent.dangerReflectionLevel;
+	const previousAgy = settings.antigravity;
+	settings.antigravity = { ...previousAgy, reflectionModel: useModel ? MODEL : undefined };
+	const formatTools = spyOn(adapter, "formatTools").mockImplementation((tools) => tools);
+	const decisionModel = spyOn(adapter, "chat").mockImplementation(async function* (params) {
+		expect(useModel).toBe(true);
+		params.onRequestStart?.();
+		if (mode === "仅文本决策") {
+			yield {
+				text: '<DangerDecision>{"action":"confirm","reflection":"替身的文本批准"}</DangerDecision>',
+			};
+		} else {
+			yield {
+				toolUses: [
+					{
+						toolUseId: "reflect-fixture",
+						name: "DangerConfirm",
+						input: { reflection: "替身的工具决议" },
+					},
+				],
+			};
+		}
+	});
+	const stop = permissionService.stopDangerReflectionLoop;
+	const handoff = spyOn(permissionService, "stopDangerReflectionLoop").mockImplementation(
+		async (requestId, message) => {
+			const transitioned = await stop(requestId, message);
+			expect(transitioned).toBe(true);
+			const pending = await db.query.narratorToolCalls.findFirst({
+				where: eq(narratorToolCalls.id, requestId),
+			});
+			expect(pending).toMatchObject({ status: "pending", permissionDecidedAt: null });
+			expect(
+				await permissionService.confirmDangerReflection(requestId, "测试中的人工决议", "user"),
+			).toBe(true);
+			return transitioned;
+		},
+	);
+	settings.agent.dangerReflectionLevel = reflect ? "strict" : "off";
+	settings.agent.dangerReflectionRules = reflect
+		? [
+				{
+					id: "agy-read-fixture",
+					name: "本机读取范围",
+					pattern: "^Read$",
+					severity: "high",
+					prompt: "复核读取范围",
+					enabled: true,
+				},
+			]
+		: [];
+	const h = fixture(profiles[0], [finished]);
+	h.session.model = model;
+	h.session.provider = "antigravity";
+	db.update(narrators)
+		.set({ model, permissionMode: "bypassPermissions" })
+		.where(eq(narrators.id, id))
+		.run();
+	const fakeExecutable = spyOn(executable, "resolveAgyExecutable").mockReturnValue(
+		"test-agy-not-started",
+	);
+	const approvals: boolean[] = [];
+	const filePath = `fixture-${mode}.txt`;
+	const fixtureTurn = spyOn(turns, "agyTurnEventStream").mockImplementation(
+		async function* (context) {
+			const toolUseId = "acp-permission-contract";
+			const input = {
+				file_path: filePath,
+				_agy: { executor: "provider", name: "read_file" },
+			};
+			let binding: import("../../lib/agent/types").ToolCallBinding | undefined;
+			yield {
+				type: "block_complete",
+				block: { type: "tool_use", toolUseId, name: "Read", input },
+				onToolPersisted: (receipt) => {
+					binding = receipt;
+				},
+			};
+			if (!binding) throw new Error("缺少工具持久化回执");
+			const approval = await context.resolvePermission({
+				toolName: "Read",
+				toolUseId,
+				input,
+				binding,
+				signal: context.signal,
+				locations: [],
+			});
+			approvals.push(approval.allow);
+			if (!approval.allow) throw new Error(approval.message ?? "工具未获批准");
+			yield {
+				type: "tool_result",
+				toolUseId,
+				toolCallBinding: binding,
+				toolName: "Read",
+				output: "替身提供的上游结果",
+				isError: false,
+			};
+			yield { type: "assistant_message", text: "", toolUses: [] };
+			yield { type: "done" };
+		},
+	);
+	try {
+		await Bun.write(join(h.session.cwd, filePath), "fixture");
+		await narratorPersistence.persistUserMessage(
+			id,
+			"测试权限和结果",
+			undefined,
+			undefined,
+			"principal-a",
+		);
+		spyOn(executor, "executeAgentLoop").mockImplementation(async (options, source) => {
+			if (!source) throw new Error("没有选择 ACP 事件源");
+			for await (const event of source.eventSource)
+				await processEvent(event, options.eventContext, options.hooks);
+			return { ...finished };
+		});
+		expect((await h.run("测试权限和结果")).hasError).toBe(false);
+		expect(approvals).toEqual([true]);
+		const row = await db.query.narratorToolCalls.findFirst({
+			where: eq(narratorToolCalls.toolUseId, "acp-permission-contract"),
+		});
+		expect(row).toMatchObject({
+			status: "success",
+			permissionDecidedBy: mode === "决策工具" ? "reflection" : reflect ? "user" : "auto",
+			executionDeviceId: "local",
+		});
+		expect(decisionModel).toHaveBeenCalledTimes(useModel ? 1 : 0);
+		expect(handoff).toHaveBeenCalledTimes(reflect && mode !== "决策工具" ? 1 : 0);
+		expect(JSON.stringify(row?.outputJson)).toContain("替身提供的上游结果");
+	} finally {
+		settings.agent.dangerReflectionRules = previousRules;
+		settings.agent.dangerReflectionLevel = previousLevel;
+		settings.antigravity = previousAgy;
+		formatTools.mockRestore();
+		decisionModel.mockRestore();
+		handoff.mockRestore();
+		fakeExecutable.mockRestore();
+		fixtureTurn.mockRestore();
+	}
+});
 describe("scheduled Recall first-request guidance", () => {
 	test.each([
 		{ label: "global auto", global: "auto", expected: "search" },

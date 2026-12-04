@@ -14,6 +14,7 @@ import type { SubagentModelReasoningEfforts } from "@shared/subagent-model-polic
 import type { TokenDanceCatalogModel } from "@shared/tokendance";
 import type { ToolResultImagesMode } from "@shared/tool-result-images";
 import type { CommandCodeProviderSettings } from "../agent/commandcode-provider";
+import type { AgyProviderSettings } from "../agent/agy/agy-settings";
 import type { LoadBalancingMode } from "../codex-manager";
 import type { CodexPlanTier } from "../codex-usage-summary";
 import type { DiskSafetySettings } from "../disk-safety-config";
@@ -1189,6 +1190,13 @@ export interface NarraForkSettings {
 	geminiProviders?: GeminiProviderConfig[];
 	/** Command Code（commandcode.ai）接入配置；凭据复用 CLI 的 ~/.commandcode/auth.json。 */
 	commandCode?: CommandCodeProviderSettings;
+	/**
+	 * Antigravity CLI（`agy`）接入配置。
+	 *
+	 * `agy` 不随 NF 打包，此处只保存可执行文件位置与行为开关；凭据由 `agy`
+	 * 自己写系统钥匙串，不进设置。
+	 */
+	antigravity?: AgyProviderSettings;
 	/** External MCP server configurations. */
 	mcpServers?: McpServerConfig[];
 	/** Update source and download configuration. */

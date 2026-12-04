@@ -21,6 +21,7 @@ import {
 import { useDisclosure, useMediaQuery } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import { parseProviderWaitInfo } from "@shared/agent-protocol/quota-exhausted";
+import { isAntigravityModel } from "@shared/antigravity";
 import { DEFAULT_CONTEXT_THRESHOLDS } from "@shared/context-thresholds";
 import { tailRoleAllowsContinue } from "@shared/continue-tail";
 import { isFileHistoryEnabledForDevice } from "@shared/file-change-protocol";
@@ -495,11 +496,14 @@ function NarratorPanelBody({
 	const retryRecoveryAllowsInterrupt =
 		retryRecoverySupported && retryRecoveryCapability.interrupt !== false;
 	const compactCapability = useNarratorCompactCapability();
-	const compactSupported = compactCapability.supported;
+	const isAntigravity = isAntigravityModel(resolvedModel);
+	const compactSupported = compactCapability.supported && !isAntigravity;
 	const compactUsesFallbackSummary = compactCapability.fallbackSummary === true;
 	const compactFallbackSummaryReason =
 		compactCapability.fallbackReason ?? t("compactFallbackSummaryDesc");
-	const compactUnsupportedReason = compactCapability.reason ?? t("compactUnsupported");
+	const compactUnsupportedReason = isAntigravity
+		? t("antigravity.compact")
+		: (compactCapability.reason ?? t("compactUnsupported"));
 	const rollbackEditRegenerateCapability = useNarratorRollbackEditRegenerateCapability();
 	const rollbackEditRegenerateSupported = rollbackEditRegenerateCapability.supported;
 	const rollbackEditRegenerateUnsupportedReason =
@@ -2861,8 +2865,10 @@ function NarratorPanelBody({
 				</Menu.Label>
 			)}
 			<Menu.Divider />
+			{isAntigravity && <Menu.Label>{compactUnsupportedReason}</Menu.Label>}
 			<Menu.Item
 				leftSection={<IconArrowsMinimize size={14} />}
+				disabled={!compactSupported}
 				onClick={() => {
 					// Compacting state will arrive via substatus_change WS event
 					api.triggerCompact(narratorId).catch((err) => {
@@ -2874,6 +2880,7 @@ function NarratorPanelBody({
 			</Menu.Item>
 			<Menu.Item
 				leftSection={<IconEraser size={14} />}
+				disabled={isAntigravity}
 				onClick={() => {
 					api.clearContext(narratorId).catch(() => {});
 				}}
@@ -3089,6 +3096,49 @@ function NarratorPanelBody({
 							</>
 						)}
 					</NarratorHeaderLayout>
+					{isAntigravity && wsState.antigravityActivity && (
+						<Box px="sm" py={4} style={{ flexShrink: 0 }}>
+							<details>
+								<summary>{t("antigravity.activity")}</summary>
+								<Box mah={225} style={{ overflow: "auto" }}>
+									{wsState.antigravityActivity.mode && (
+										<Text size="xs">
+											{t("antigravity.mode", { value: wsState.antigravityActivity.mode })}
+										</Text>
+									)}
+									{wsState.antigravityActivity.cost && (
+										<Text size="xs">
+											{t("antigravity.cost", {
+												value: `${wsState.antigravityActivity.cost.amount} ${wsState.antigravityActivity.cost.unit}`,
+											})}
+										</Text>
+									)}
+									{wsState.antigravityActivity.compaction && (
+										<Text size="xs">
+											{t("antigravity.compaction", {
+												value: wsState.antigravityActivity.compaction,
+											})}
+										</Text>
+									)}
+									{wsState.antigravityActivity.plans?.map(({ id, entries }) => (
+										<Box key={id} component="ul" mt={4} mb={4}>
+											{entries.map(({ id: entryId, text, status }) => (
+												<Text key={entryId} size="xs" component="li">
+													{text} · {status}
+												</Text>
+											))}
+										</Box>
+									))}
+									{wsState.antigravityActivity.children?.map((child) => (
+										<Badge key={child.id} mr={4} variant="light">
+											{child.label ?? t("antigravity.child")}
+											{child.status ? ` · ${child.status}` : ""}
+										</Badge>
+									))}
+								</Box>
+							</details>
+						</Box>
+					)}
 
 					<LeakedToolCallModal
 						narratorId={narratorId}

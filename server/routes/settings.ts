@@ -122,6 +122,7 @@ import { getTokenDanceConnection } from "../services/tokendance-service";
 import { closeAllExternalNarratorConnections } from "../websocket/oauth-connection-registry";
 import { closeVNetConnections } from "../websocket/vnet-ws";
 import { getAnthropicCachedModelsGrouped, purgeAnthropicProviderCache } from "./anthropic";
+import { antigravityRoutes } from "./antigravity";
 import { dataDirectorySecurityRoutes } from "./data-directory-security";
 import { getGeminiCachedModelsGrouped, purgeGeminiProviderCache } from "./gemini";
 import { purgeNugProviderCache } from "./nug";
@@ -866,6 +867,7 @@ export function normalizeLegacySettingsPatch(body: unknown): unknown {
 
 export const settingsRoutes = new Hono();
 settingsRoutes.route("/data-directory-security", dataDirectorySecurityRoutes);
+settingsRoutes.route("/antigravity", antigravityRoutes);
 
 /** Mask an API key for safe display (show last 4 chars). */
 function maskApiKey(key?: string): string {

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { isAbsolute } from "node:path";
 import { encodeToolOutput } from "@shared/agent-protocol/tool-output";
+import { isAntigravityToolInput } from "@shared/antigravity";
 import { resolveBufferQueueMode } from "@shared/buffer-queue-mode";
 import type { ComposerDocument } from "@shared/composer-document";
 import { isNonTurnHostRow } from "@shared/continue-tail";
@@ -6817,11 +6818,16 @@ export function evaluateRerunnableToolCall(
 		status: string;
 		permissionDecidedBy?: string | null;
 		messageId: string;
+		inputJson?: unknown;
 	} | null,
 	latestAssistantMessageId: string | null,
 ): ReExecuteDeniedReason | null {
 	if (!toolCall) return "not_found";
-	if (NON_RERUNNABLE_TOOL_NAMES.has(toolCall.toolName)) return "not_rerunnable_tool";
+	if (
+		NON_RERUNNABLE_TOOL_NAMES.has(toolCall.toolName) ||
+		isAntigravityToolInput(toolCall.inputJson)
+	)
+		return "not_rerunnable_tool";
 	// Only tool calls stopped at the permission gate (user deny or interrupt-
 	// cancelled) are safe to re-run: they never executed, so there is no partial
 	// side effect to worry about.
@@ -6976,6 +6982,7 @@ async function reExecuteDeniedToolCallUnlocked(
 			? (toolCall.inputJson as Record<string, unknown>)
 			: {};
 
+	if (isAntigravityToolInput(toolInput)) return { ok: false, reason: "not_rerunnable_tool" };
 	const sourceToolCall = toolCall;
 	const sourceScope = await scheduledRunForMessage(narrator, sourceToolCall.messageId);
 	const scheduledRun = sourceScope.scheduled;

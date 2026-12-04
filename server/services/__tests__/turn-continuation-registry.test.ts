@@ -321,6 +321,6 @@ describe("executable shared recovery registry", () => {
 		expect(readService("subagent-runner.ts")).not.toContain("while (true)");
 		const runtime = readService("agent-runtime/orchestrator.ts");
 		expect(runtime).toContain("selectRuntimeRecovery(");
-		expect(runtime).toContain("executeAgentLoop({");
+		expect(runtime).toMatch(/\bawait\s+executeAgentLoop\s*\(\s*\{/);
 	});
 });

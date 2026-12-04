@@ -1,6 +1,7 @@
 import { resolve } from "node:path";
 import { readQueryFirst } from "@server/db/worker-read";
 import { providerWaitKind, quotaExhaustedCode } from "@shared/agent-protocol/quota-exhausted";
+import type { AntigravityActivity } from "@shared/antigravity";
 import { isAutoModelValue } from "@shared/auto-model";
 import { bufferedRowMode, resolveBufferQueueMode } from "@shared/buffer-queue-mode";
 import { serializeCatalogErrorMessage } from "@shared/error-catalog";
@@ -19,6 +20,8 @@ import { eq } from "drizzle-orm";
 import { db } from "../../db";
 import { narrators } from "../../db/schema";
 import { resolveProviderAndModel } from "../../lib/agent";
+import { projectAgyActivity } from "../../lib/agent/agy/agy-event-source";
+import { agyTurnEventStream, isAgyModel } from "../../lib/agent/agy/agy-turn";
 import { analyzeShellCommand } from "../../lib/agent/bash-analyze";
 import { LOCAL_DEVICE_ID } from "../../lib/agent/execution/backend";
 import { projectFileReferenceText } from "../../lib/agent/file-reference-projection";
@@ -258,6 +261,10 @@ import {
 	registerNarratorLoop,
 	waitForRestartBeforeFailure,
 } from "../update-coordinator";
+import {
+	assertAntigravityWorkspace,
+	createAntigravityPermissionResolver,
+} from "./antigravity-permission";
 import { trackCommunicationWork } from "./async-work";
 import { autoForcedSwitchTarget, MAX_AUTO_SWITCHES_PER_RUN } from "./auto-forced-switch";
 import { type CheckpointStop, isCheckpointStop } from "./checkpoint-stop";
@@ -1214,6 +1221,7 @@ export async function runAgentLoopUnlocked(
 			const turnEffectiveModel = active.model;
 			const turnModelRefreshVersion = active._modelRefreshVersion;
 			const resolved = resolveProviderAndModel(active.model, active.provider);
+			const isAgyTurn = isAgyModel(resolved.model);
 			active.provider = resolved.provider;
 			recordNarratorRuntimeModel(
 				narratorId,
@@ -1456,7 +1464,7 @@ export async function runAgentLoopUnlocked(
 				provider: preparedPrefix.provider,
 				currentInput: runState.input.text,
 				currentMedia: runState.input.media,
-				attachmentCwd: active.cwd,
+				attachmentCwd: isAgyTurn ? undefined : active.cwd,
 				attachmentSignal: active.abortController.signal,
 				toolLoading: preparedPrefix.toolLoading,
 			};
@@ -1860,7 +1868,7 @@ export async function runAgentLoopUnlocked(
 					gitRefresh.track(intent, worktreePath, toolUseId);
 				},
 
-				onContextUsage: ctxMgmt.onContextUsage,
+				onContextUsage: isAgyTurn ? undefined : ctxMgmt.onContextUsage,
 				onErrorCleanup: async (message, diagnostics) => {
 					// Providers may surface teardown errors as events rather than throws.
 					await waitForRestartBeforeFailure(active.abortController.signal);
@@ -2361,15 +2369,26 @@ export async function runAgentLoopUnlocked(
 			// Convert images to base64 for the agent loop (first iteration only). A persisted
 			// input already carries its images in the projected history.
 			let loopImages: Array<{ format: string; base64: string; position?: number }> | undefined;
+			const inputImages = preparedHistory.currentInputPersisted
+				? isAgyTurn
+					? preparedHistory.currentInputImages
+					: undefined
+				: runState.input.images;
 			if (preparedHistory.currentInputPersisted) runState.input.images = undefined;
-			if (runState.input.images?.length) {
+			if (inputImages?.length) {
 				const resolved: Array<{ format: string; base64: string; position: number }> = [];
-				for (const [position, img] of runState.input.images.entries()) {
+				let bytesLeft = 10_000_000;
+				for (const [position, img] of inputImages.entries()) {
+					config.signal.throwIfAborted();
 					const uploadNarratorId = img.uploadNarratorId ?? narratorId;
 					const filePath = getImagePath(uploadNarratorId, img.imageId);
+					if (isAgyTurn && filePath && Bun.file(filePath).size > bytesLeft) {
+						throw new Error("Antigravity 本轮图片总大小超限");
+					}
 					if (filePath) {
 						try {
 							const result = await imageToBase64(filePath);
+							if (isAgyTurn) bytesLeft -= Math.ceil(result.base64.length * 0.75);
 							const mimeToFormat: Record<string, string> = {
 								"image/png": "png",
 								"image/jpeg": "jpeg",
@@ -2625,20 +2644,95 @@ export async function runAgentLoopUnlocked(
 				}
 			}
 			if (checkpointIdentity) bindCheckpointGateActor(config.signal, checkpointIdentity);
-			const result = await executeAgentLoop({
-				config,
-				// Only input no persisted row carries; the projected history holds the rest.
-				userText: preparedHistory.currentText,
-				history: { rows: preparedHistory.modelMessages, built: preparedHistory.history },
-				startedWithToolResults: preparedHistory.endsWithToolResults,
-				images: loopImages,
-				media: preparedHistory.currentMedia,
-				eventContext,
-				hooks,
-			}).finally(() => {
-				// Account before workspace restarts, limits, or thrown-error exits.
-				runState.totalTokens += accountTokenUsageForTurn(active);
-			});
+			let result: ExecuteLoopResult;
+			try {
+				if (isAgyTurn) {
+					assertAntigravityWorkspace(config);
+					await config.runtimeAuthorizationGuard?.();
+					await config.beforeProviderRequest?.();
+				}
+				let agyActivity: AntigravityActivity = { mode: config.planMode ? "plan" : "default" };
+				const publishAgyActivity = () =>
+					broadcastToNarrator(narratorId, {
+						type: "stream_event",
+						narratorId,
+						event: { type: "antigravity_activity", activity: agyActivity },
+					});
+				if (isAgyTurn) publishAgyActivity();
+				const sourceOptions = isAgyTurn
+					? {
+							eventSource: agyTurnEventStream({
+								model: resolved.model,
+								cwd: config.cwd,
+								nfSessionId: `${narratorId}:${active.conversationId}`,
+								workspace: config.workspaceContext?.contextKey,
+								content: preparedHistory.currentInputText,
+								signal: config.signal,
+								images: loopImages,
+								planMode: config.planMode,
+								reasoningEffort: resolvedReasoningEffort,
+								settings: settings.antigravity,
+								resolvePermission: createAntigravityPermissionResolver(
+									config,
+									settings.antigravity?.reflectionModel,
+								),
+								onPresentation: (event) => {
+									if (event.type === "notice") {
+										broadcastToNarrator(narratorId, {
+											type: "warning",
+											narratorId,
+											message: event.text.slice(0, 1000),
+										});
+										return;
+									}
+									const next = projectAgyActivity(agyActivity, event);
+									if (next === agyActivity) return;
+									agyActivity = next;
+									publishAgyActivity();
+								},
+							}),
+						}
+					: undefined;
+				result = await executeAgentLoop(
+					{
+						config,
+						// Only input no persisted row carries; the projected history holds the rest.
+						userText: preparedHistory.currentText,
+						history: { rows: preparedHistory.modelMessages, built: preparedHistory.history },
+						startedWithToolResults: preparedHistory.endsWithToolResults,
+						images: loopImages,
+						media: preparedHistory.currentMedia,
+						eventContext,
+						hooks,
+					},
+					sourceOptions,
+				).finally(() => {
+					// Account before workspace restarts, limits, or thrown-error exits.
+					runState.totalTokens += accountTokenUsageForTurn(active);
+				});
+			} catch (error) {
+				if (isCheckpointStop(error)) throw error;
+				// A held run keeps the user's session: a failed turn reports its error and
+				// parks at the hold like any other turn end, instead of ending the run.
+				if (!run || !getRunHold(narratorId) || getRunHold(narratorId)?.released) throw error;
+				const message = serializeCatalogErrorMessage(error);
+				runState.finalText = message;
+				await updateTerminalStatus({
+					substatus: ["error"],
+					errorMessage: message,
+				});
+				const next = await holdAtBoundary();
+				if (next === "continue") continue;
+				runState.hadError = true;
+				break;
+			}
+			if (isAgyTurn && result.interruptedReason === "completion_limit") {
+				result = {
+					...result,
+					hasError: true,
+					finalText: "Antigravity 达到单轮输出上限，未自动重试。请手动继续。",
+				};
+			}
 			runState.lastPass = result;
 			if (
 				active._workspacePassInvalidated &&
@@ -3039,6 +3133,7 @@ export async function runAgentLoopUnlocked(
 			// key of a relay out of allowance): an auto: session moves on. Routing keeps the same
 			// source while it still counts as able, so an ordinary error does not switch.
 			if (
+				!isAgyTurn &&
 				result.hasError &&
 				!result.maxTurnsExceeded &&
 				!runState.hadError &&
@@ -3322,7 +3417,11 @@ export async function runAgentLoopUnlocked(
 				});
 				active._contextUsagePct = undefined;
 			}
-			if (active._contextUsagePct != null && !compactLocks.has(narratorId)) {
+			if (
+				!isAgyModel(postModel) &&
+				active._contextUsagePct != null &&
+				!compactLocks.has(narratorId)
+			) {
 				const postTurnContextPct = active._contextUsagePct;
 				active._contextUsagePct = undefined;
 

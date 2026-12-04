@@ -1,6 +1,8 @@
 import { FOLLOW_PARENT_MODEL, type SubagentModelInheritance } from "@shared/model-inheritance";
 import { MODEL_RUNTIME_MAX_BYTES, type RuntimeModelSummary } from "@shared/model-runtime";
 import { isCodexReasoningRoute } from "@shared/reasoning-effort-support";
+import { cachedAgyModels, cachedAgyThoughtLevels } from "./agent/agy/agy-models";
+import { AGY_PROVIDER_PREFIX } from "./agent/agy/agy-settings";
 import { getCustomApiCachedQuota } from "./custom-api-quota-cache";
 import {
 	isDeepSeekCustomApiProvider,
@@ -54,6 +56,7 @@ export function configuredConcreteModel(value: string, seen = new Set<string>())
 }
 
 export function runtimeProvider(prefix: string): RuntimeModelSummary["provider"] {
+	if (prefix === AGY_PROVIDER_PREFIX) return { id: prefix, prefix, name: "Antigravity" };
 	const nug = settings.nugProviders?.find(
 		(entry) => entry.prefix === prefix || entry.id === prefix,
 	);
@@ -215,6 +218,19 @@ export function buildRuntimeModelSummary(input: {
 				reasoning: profile.card.provenance.reasoning_effort_levels?.layer,
 				contextWindow: profile.contextWindowSource?.layer,
 			};
+			if (provider === AGY_PROVIDER_PREFIX) {
+				const levels = cachedAgyThoughtLevels() ?? ["low", "medium", "high", "xhigh"];
+				summary.effortLevels = levels;
+				summary.reasoning = {
+					supported: levels.length > 0,
+					canDisable: false,
+					levels,
+					defaultLevel: settings.antigravity?.defaultThoughtLevel,
+				};
+				const catalogModel = cachedAgyModels().find((entry) => entry.id === bareModel);
+				if (catalogModel && selection === concreteValue)
+					summary.selection.label = catalogModel.name;
+			}
 		}
 		let scalarBudget = MODEL_RUNTIME_MAX_BYTES;
 		const serialized = JSON.stringify(summary, (key, value) => {

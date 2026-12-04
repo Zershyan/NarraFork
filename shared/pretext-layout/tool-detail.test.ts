@@ -336,6 +336,24 @@ describe("classifyToolDetail — read", () => {
 });
 
 describe("classifyToolDetail — file", () => {
+	it("显示 Antigravity 报告的预览差异，并保留工具结果", () => {
+		const detail = classifyToolDetail({
+			previewId: "agy-write",
+			toolName: "Write",
+			category: "file",
+			inputJson: {
+				file_path: "fixture.txt",
+				_agy: {
+					executor: "provider",
+					diffs: [{ path: "fixture.txt", oldText: "原文", newText: "改后" }],
+				},
+			},
+			outputJson: "已写入",
+		});
+		const body = cappedSectionBody(detail, "diff");
+		expect(diffRows(body).map((line) => line.content)).toEqual(["原文", "改后"]);
+		expect(detail?.sections.some((part) => part.key === "output.agy")).toBe(true);
+	});
 	it("maps Edit with old_string to a REAL line diff, not two concatenated halves", () => {
 		const d = bodyOfKind(
 			classifyToolDetail({
