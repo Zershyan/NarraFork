@@ -175,7 +175,10 @@ export interface HeaderAfterTitleInput {
 	 * {@link headerBadgeLayoutWidth}. 0 / omitted = none to place.
 	 */
 	titleBadgeWidth?: number;
+	fixedTitleExtraWidth?: number;
+	titleControl?: { fullWidth: number; compactWidth: number };
 	surfacedToolCount: number;
+	showToolbar?: boolean;
 	showClose?: boolean;
 	/** Host pin is only rendered alongside the close control. */
 	showPin?: boolean;
@@ -193,6 +196,7 @@ export interface HeaderAfterTitleLayout {
 	 * leave no room for it — never at the cost of overflow / close.
 	 */
 	showTitleBadge: boolean;
+	compactTitleControl: boolean;
 	/**
 	 * `rowWidth` unknown: tools shown optimistically; MUST NOT say "空间不足".
 	 */
@@ -223,12 +227,15 @@ export function resolveHeaderLayoutAfterTitle(
 		showMenu = false,
 		showTitleActions = false,
 		titleBadgeWidth = 0,
+		fixedTitleExtraWidth = 0,
+		titleControl,
 		surfacedToolCount,
+		showToolbar = true,
 		showClose = false,
 		showPin = false,
 	} = input;
 
-	const toolsTotal = Math.max(0, surfacedToolCount);
+	const toolsTotal = showToolbar ? Math.max(0, surfacedToolCount) : 0;
 
 	// Skeleton → header mount: width not ready. Show all tools; title stays full.
 	// Do NOT invent a "no room" shortfall.
@@ -239,36 +246,45 @@ export function resolveHeaderLayoutAfterTitle(
 			overflowToolCount: 0,
 			slackPx: 0,
 			showTitleBadge: titleBadgeWidth > 0,
+			compactTitleControl: false,
 			unmeasured: true,
 		};
 	}
 
-	let chrome = HEADER_ROW_PADDING_PX;
+	let chrome = HEADER_ROW_PADDING_PX + fixedTitleExtraWidth;
 	if (showMenu) chrome += HEADER_MENU_WIDTH_PX + HEADER_LEADING_GAP_PX;
 	if (showBack) chrome += HEADER_BACK_WIDTH_PX + HEADER_LEADING_GAP_PX;
 	// Actions sit inside the title slot after the fixed text box; their constant
 	// already counts the slot's internal gaps. No extra leading gap here.
 	if (showTitleActions) chrome += HEADER_TITLE_ACTIONS_PX;
-	chrome += HEADER_ROW_GAP_PX;
-	chrome += HEADER_OVERFLOW_WIDTH_PX;
-	if (showClose) {
-		chrome += HEADER_TOOLBAR_GAP_PX + HEADER_CLOSE_WIDTH_PX;
-		if (showPin) chrome += HEADER_TOOLBAR_GAP_PX + HEADER_PIN_WIDTH_PX;
+	if (showToolbar) {
+		chrome += HEADER_ROW_GAP_PX + HEADER_OVERFLOW_WIDTH_PX;
+		if (showClose) {
+			chrome += HEADER_TOOLBAR_GAP_PX + HEADER_CLOSE_WIDTH_PX;
+			if (showPin) chrome += HEADER_TOOLBAR_GAP_PX + HEADER_PIN_WIDTH_PX;
+		}
+	}
+	const titleFloor = Math.min(titleFullWidth, HEADER_TITLE_TEXT_MIN_PX);
+	const compactTitleControl =
+		!!titleControl &&
+		rowWidth - chrome - HEADER_LEADING_GAP_PX - titleControl.fullWidth < titleFloor;
+	if (titleControl) {
+		chrome +=
+			HEADER_LEADING_GAP_PX +
+			(compactTitleControl ? titleControl.compactWidth : titleControl.fullWidth);
 	}
 	// A badge after the title is a fixed box behind the leading block's gap. Left out of
 	// the budget it pushes overflow and close past the row edge instead of tools into the
 	// menu; where it cannot fit beside the floored title it is not painted at all.
 	const badgeCost = titleBadgeWidth > 0 ? HEADER_LEADING_GAP_PX + titleBadgeWidth : 0;
-	const showTitleBadge =
-		badgeCost > 0 &&
-		rowWidth - chrome - badgeCost >= Math.min(titleFullWidth, HEADER_TITLE_TEXT_MIN_PX);
+	const showTitleBadge = badgeCost > 0 && rowWidth - chrome - badgeCost >= titleFloor;
 	if (showTitleBadge) chrome += badgeCost;
 
 	// Complete title first.
 	let titleWidth = titleFullWidth;
 	const titleBudget = rowWidth - chrome;
 	if (titleBudget < titleWidth) {
-		titleWidth = Math.max(HEADER_TITLE_TEXT_MIN_PX, titleBudget);
+		titleWidth = Math.max(titleControl ? 0 : HEADER_TITLE_TEXT_MIN_PX, titleBudget);
 	}
 
 	// Toolbar pack: every visible tool costs item + the gap that follows it
@@ -288,6 +304,7 @@ export function resolveHeaderLayoutAfterTitle(
 		overflowToolCount: toolsTotal - visibleToolCount,
 		slackPx: Math.max(0, remaining),
 		showTitleBadge,
+		compactTitleControl,
 		unmeasured: false,
 	};
 }

@@ -16,6 +16,9 @@ import {
 	narratorToolCalls,
 	projects,
 	users,
+	workflowChecks,
+	workflowMembers,
+	workflows,
 } from "../../db/schema";
 import type { ProviderAdapter } from "../../lib/agent/provider";
 import { toolSearchTool } from "../../lib/agent/tools/tool-search";
@@ -234,6 +237,99 @@ function fixture(
 			),
 	};
 }
+
+describe("工作流自然轮次与持久化消息身份", () => {
+	for (const recovered of [false, true]) {
+		test(
+			recovered
+				? "恢复旧请求不触发，同运行的真实新排队输入仍检查"
+				: "同运行两个自然完成分别检查，不按退出时才检查",
+			async () => {
+				const narratorId = "contract-primary";
+				const actor = "principal-a";
+				db.update(narrators)
+					.set({ title: "工作流测试", ownerUserId: actor })
+					.where(eq(narrators.id, narratorId))
+					.run();
+				db.insert(workflows)
+					.values({
+						rootId: narratorId,
+						repositoryKey: "workflow-fixture",
+						repositoryPath: process.cwd(),
+					})
+					.run();
+				db.insert(workflowMembers)
+					.values({ narratorId, rootId: narratorId, path: process.cwd() })
+					.run();
+				const { narratorPersistence } = await import("../narrator-persistence");
+				const { enqueueBufferedMessage } = await import("../narrator-buffer");
+				await narratorPersistence.persistUserMessage(
+					narratorId,
+					"第一轮输入",
+					undefined,
+					undefined,
+					actor,
+				);
+				const execute = executor.executeAgentLoop;
+				const pass = async (options: ExecuteLoopOptions, messageId: string, text: string) => {
+					// 只替换提供者的输入和输出；事件仍经真实的持久化处理器写入独立助手 ID。
+					await options.config.onModelInputConsumed?.(
+						options.history.built ?? [],
+						options.userText,
+						new Set(),
+					);
+					async function* stream(): AsyncIterable<import("../../lib/agent/types").AgentEvent> {
+						yield { type: "assistant_message", messageId, text, toolUses: [] };
+						yield { type: "done" };
+					}
+					return execute(options, { eventSource: stream() });
+				};
+				const h = fixture(profiles[0], [
+					async (options) => {
+						const queued = await enqueueBufferedMessage(
+							narratorId,
+							"第二轮输入",
+							undefined,
+							undefined,
+							actor,
+						);
+						expect(queued.ok).toBe(true);
+						return pass(options, "provider-first-response", "第一轮回复");
+					},
+					async (options) => {
+						expect(db.select().from(workflowChecks).all()).toHaveLength(recovered ? 0 : 1);
+						return pass(options, "provider-second-response", "第二轮回复");
+					},
+				]);
+				h.session._currentUserId = actor;
+				h.runControl.recovered = recovered;
+				expect((await h.run("第一轮输入")).hasError).toBe(false);
+				expect(h.calls).toHaveLength(2);
+				const checks = db
+					.select({
+						id: workflowChecks.id,
+						input: workflowChecks.input,
+						output: workflowChecks.output,
+						actorId: workflowChecks.actorId,
+						providerId: narratorMessages.messageUuid,
+					})
+					.from(workflowChecks)
+					.innerJoin(narratorMessages, eq(narratorMessages.id, workflowChecks.id))
+					.all();
+				expect(checks).toHaveLength(recovered ? 1 : 2);
+				if (!recovered)
+					expect(checks.find((row) => row.providerId === "provider-first-response")).toMatchObject({
+						input: "第一轮输入",
+						output: "第一轮回复",
+						actorId: actor,
+					});
+				const second = checks.find((row) => row.providerId === "provider-second-response");
+				expect(second).toMatchObject({ input: "第二轮输入", output: "第二轮回复", actorId: actor });
+				expect(second?.id).not.toBe(second?.providerId);
+			},
+		);
+	}
+});
 
 describe("scheduled Recall first-request guidance", () => {
 	test.each([

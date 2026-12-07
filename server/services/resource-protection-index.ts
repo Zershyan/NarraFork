@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import type { Dir, Dirent } from "node:fs";
 import { constants } from "node:fs";
 import { type FileHandle, lstat, open, opendir, readlink, realpath } from "node:fs/promises";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 import {
 	type ProtectionSource,
 	protectionSources,
@@ -131,6 +131,46 @@ type IndexedClaim = {
 function validText(value: unknown, max = 4096): value is string {
 	return (
 		typeof value === "string" && value.length > 0 && value.length <= max && !value.includes("\0")
+	);
+}
+
+const WINDOWS_DRIVE_ROOT = /^[a-z]:[\\/]$/iu;
+
+function isUnrelatedOfflineCwd(
+	error: unknown,
+	row: PathRow,
+	claim: ResourceClaim,
+	targets: readonly LifecycleTarget[],
+): boolean {
+	const { code, path } = error instanceof Error ? (error as NodeJS.ErrnoException) : {};
+	if (
+		process.platform !== "win32" ||
+		code !== "ENOENT" ||
+		!path ||
+		!WINDOWS_DRIVE_ROOT.test(path) ||
+		row.source !== "narrator" ||
+		claim.kind !== "narrator" ||
+		(claim.deviceId ?? "local") !== "local" ||
+		claim.repositoryKey ||
+		claim.shadowKey ||
+		claim.scopeProjectId ||
+		!validText(claim.path) ||
+		!validText(row.canonical_path)
+	)
+		return false;
+
+	const drive = localPathSemantics.identityKey(path);
+	const driveOf = (value: string) => localPathSemantics.identityKey(parse(value).root);
+	// 原路径和上次的物理路径都必须在离线盘；历史跨盘指向仍须保护。
+	return (
+		driveOf(claim.path) === drive &&
+		driveOf(row.canonical_path) === drive &&
+		targets.every((target) => {
+			const root = target.path ? driveOf(target.path) : "";
+			return (
+				(target.deviceId ?? "local") === "local" && WINDOWS_DRIVE_ROOT.test(root) && root !== drive
+			);
+		})
 	);
 }
 function receiptClaim(record: unknown, id: string): ResourceClaim {
@@ -1173,7 +1213,11 @@ export function createResourceProtectionIndex(database: Database, receiptDirecto
 					if (++processed % 4 === 0) await tick();
 					const claim = candidateClaim(row, facts);
 					if (!claim) continue;
-					for (const projection of await indexed(claim, deadline, signal))
+					const projections = await indexed(claim, deadline, signal).catch((error: unknown) => {
+						if (!isUnrelatedOfflineCwd(error, row, claim, targets)) throw error;
+						return [];
+					});
+					for (const projection of projections)
 						if (matches(targets, projection)) yield projection.claim;
 				}
 				if (rows.length < PAGE) break;

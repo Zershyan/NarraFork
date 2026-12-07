@@ -1,0 +1,55 @@
+.nf-workflow-root-row {
+	display: flex;
+	align-items: center;
+}
+
+.nf-workflow-root-row > .mantine-NavLink-root {
+	flex: 1;
+	min-width: 0;
+}
+
+.nf-workflow-disclosure {
+	flex: none;
+	margin-inline-end: 3px;
+}
+
+.nf-workflow-disclosure svg {
+	transition: transform 140ms ease;
+}
+
+.nf-workflow-disclosure[aria-expanded="true"] svg {
+	transform: rotate(90deg);
+}
+
+.nf-workflow-children {
+	display: grid;
+	grid-template-rows: 0fr;
+	transition: grid-template-rows 160ms ease;
+}
+
+.nf-workflow-children[data-expanded="true"] {
+	grid-template-rows: 1fr;
+}
+
+.nf-workflow-children-inner {
+	min-height: 0;
+	overflow: hidden;
+}
+
+.nf-workflow-children-branch {
+	margin-inline-start: 19px;
+	padding-inline-start: 4px;
+	border-inline-start: 1px solid var(--mantine-color-gray-5);
+}
+
+[data-nav-hover-panel="closed"] .nf-workflow-children {
+	display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.nf-workflow-children,
+	.nf-nav-hover-panel .nf-workflow-disclosure,
+	.nf-workflow-disclosure svg {
+		transition: none;
+	}
+}

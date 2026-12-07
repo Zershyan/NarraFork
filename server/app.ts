@@ -113,6 +113,7 @@ import { uploadRoutes } from "./routes/uploads";
 import usageHistoryRoutes from "./routes/usage-history";
 import { userPreferencesRoutes } from "./routes/user-preferences";
 import { vnetRoutes } from "./routes/vnet";
+import { workflowRoutes } from "./routes/workflows";
 import { workspaceRoutes } from "./routes/workspaces";
 import { narratorWorktreeService } from "./services/narrator-worktree-runtime";
 
@@ -486,6 +487,7 @@ type GitRequiredRule = {
 const GIT_REQUIRED_RULES: readonly GitRequiredRule[] = [
 	// Creating a project invokes git init/clone/repository detection.
 	{ methods: ["POST"], pattern: /^\/api\/projects$/ },
+	{ methods: ["POST"], pattern: /^\/api\/workflows\/?$/ },
 ];
 
 function requiresGit(method: string, path: string): boolean {
@@ -507,6 +509,7 @@ app.use("/api/*", async (c, next) => {
 
 app.route("/api/projects", projectTeamRoutes);
 app.route("/api/projects", projectRoutes);
+app.route("/api/workflows", workflowRoutes);
 app.route("/api/containers", containerRoutes);
 app.route("/api/chat", chatRoutes);
 app.route("/api/narrators", publicNarratorShareManagementRoutes);

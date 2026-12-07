@@ -124,6 +124,11 @@ mock.module("../../hooks/useModels", () => ({ useAllModels: () => ({ groupedMode
 mock.module("../../hooks/useProjectDirStatus", () => ({
 	useProjectDirStatus: () => ({ usablePath: "/instance", needsChoice: false, isLoading: false }),
 }));
+const workflowCreate = { reset: () => {}, isPending: false };
+mock.module("../../hooks/useWorkflow", () => ({
+	useCreateWorkflow: () => workflowCreate,
+	useWorkflowDirectory: () => ({}),
+}));
 mock.module("../../hooks/useNarrator", () => ({
 	useCreateNarrator: () => ({ mutate: create, isPending: false }),
 }));

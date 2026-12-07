@@ -204,6 +204,7 @@ import { defaultTaskBackendForNewSession } from "./task-source";
 import { readTaskBackend } from "./task-source/backend";
 import { assertTeamRemovable, deleteTeamOfNarratorInTransaction } from "./teams/team-records";
 import { removeTabFromAllUsers } from "./user-preferences-service";
+import { assertWorkflowDeleteAllowed } from "./workflow-membership";
 import {
 	assertWorkspaceAdmission,
 	canonicalWorkspaceAdmissionTarget,
@@ -1999,12 +2000,14 @@ export const narratorService = {
 				fields: creationWorkspaceFields(prepared.row),
 			});
 			return withWorkspaceAdmission(target, async () =>
-				db.transaction((tx) => {
-					assertCreationProject(tx, options?.expectedProject);
-					const narrator = createPreparedNarratorInTransaction(tx, prepared);
-					options?.inTransaction?.(tx, narrator);
-					return narrator;
-				}),
+				withSeqFloorRaiseScope(() =>
+					db.transaction((tx) => {
+						assertCreationProject(tx, options?.expectedProject);
+						const narrator = createPreparedNarratorInTransaction(tx, prepared);
+						options?.inTransaction?.(tx, narrator);
+						return narrator;
+					}),
+				),
 			);
 		};
 
@@ -2783,7 +2786,8 @@ export const narratorService = {
 		});
 	},
 
-	async remove(narratorId: string) {
+	async remove(narratorId: string, workflowRemovalRequestId?: string) {
+		assertWorkflowDeleteAllowed(narratorId, workflowRemovalRequestId);
 		// A team coordinator with live work must not lose the only record of its worktrees;
 		// refuse before anything below starts deleting (re-checked in the transaction).
 		assertTeamRemovable(narratorId);
@@ -3011,6 +3015,7 @@ export const narratorService = {
 				)
 				.run();
 			// The team row restricts the narrator delete; its finished items and events cascade.
+			assertWorkflowDeleteAllowed(narratorId, workflowRemovalRequestId, tx);
 			deleteTeamOfNarratorInTransaction(tx, narratorId);
 			detachCommunicationBeforeDeleteTx(tx, narratorId);
 			tx.delete(narrators).where(eq(narrators.id, narratorId)).run();

@@ -9,6 +9,7 @@ import {
 	narrators,
 	narratorToolCalls,
 	users,
+	workflowDeliveries,
 } from "../../db/schema";
 import {
 	projectInjectionSenderText,
@@ -28,6 +29,10 @@ import { assertCommunicationSendAuthorizedTx } from "../narrator-communication";
 import type { MessagePlacementOptions } from "../narrator-persistence";
 import { getNarratorMessageRefsPort } from "../narrator-refs/store";
 import { ensureReplyContext, syncActiveReplyContext } from "../narrator-reply-context";
+import {
+	isWorkflowMailboxRow,
+	WORKFLOW_MAILBOX_SOURCE_PREFIX,
+} from "../workflow-dispatch-provenance";
 import { trackCommunicationWork } from "./async-work";
 import { MAILBOX_LIMITS } from "./limits";
 import { createMailboxStore, mailboxDedupeKey } from "./mailbox";
@@ -138,6 +143,7 @@ export function inboxConsumption(
 	};
 }
 export function inboxDelivery(row: RuntimeMailboxRow): AgentMessageDelivery {
+	if (isWorkflowMailboxRow(row)) throw new Error("宿主工作流收件没有 Send 工具执行回执");
 	if (!row.deliveryId || !row.recipientMessageId)
 		throw new Error("Mailbox delivery identity missing");
 	const metadata = inboxMetadata<InboxAgentMetadata>(row);
@@ -467,8 +473,11 @@ export async function listPendingAgentMessages(
 					.select({
 						id: mailbox.id,
 						bufferedAt: mailbox.bufferedAt,
-						metadataJson: mailbox.metadataJson,
-						text: sql<string>`substr(${mailbox.text}, 1, ${PENDING_AGENT_MESSAGE_PREVIEW_CHARS + 1})`,
+						// 宿主消息在物化事务复验前不对读者公开正文或来源。
+						metadataJson: sql<
+							string | null
+						>`CASE WHEN ${mailbox.sourceToolCallId} IS NULL AND ${mailbox.sourceKey} GLOB ${`${WORKFLOW_MAILBOX_SOURCE_PREFIX}*`} THEN NULL ELSE ${mailbox.metadataJson} END`,
+						text: sql<string>`CASE WHEN ${mailbox.sourceToolCallId} IS NULL AND ${mailbox.sourceKey} GLOB ${`${WORKFLOW_MAILBOX_SOURCE_PREFIX}*`} THEN '' ELSE substr(${mailbox.text}, 1, ${PENDING_AGENT_MESSAGE_PREVIEW_CHARS + 1}) END`,
 					})
 					.from(mailbox)
 					.where(
@@ -505,6 +514,10 @@ export async function discardPendingAgentMessage(
 						state: mailbox.state,
 						deliveryId: mailbox.deliveryId,
 						contentRevision: mailbox.contentRevision,
+						recipientMessageId: mailbox.recipientMessageId,
+						sourceKey: mailbox.sourceKey,
+						sourceToolCallId: mailbox.sourceToolCallId,
+						sourceAttempt: mailbox.sourceAttempt,
 					})
 					.from(mailbox)
 					.where(eq(mailbox.id, messageId))
@@ -520,6 +533,24 @@ export async function discardPendingAgentMessage(
 	)
 		return false;
 	const expected = { state: "queued" as const, revision: row.contentRevision };
+	const { deliveryId, recipientMessageId } = row;
+	if (!port && recipientMessageId && isWorkflowMailboxRow(row)) {
+		return runAtomicWrite(db, "inbox.discardWorkflow", (tx) => {
+			const cancelled = runtimeInbox.cancel(deliveryId, reason, expected, {}, tx);
+			if (cancelled)
+				tx.update(workflowDeliveries)
+					.set({ state: "cancelled" })
+					.where(
+						and(
+							eq(workflowDeliveries.recipientId, narratorId),
+							eq(workflowDeliveries.recipientMessageId, recipientMessageId),
+							eq(workflowDeliveries.state, "queued"),
+						),
+					)
+					.run();
+			return cancelled;
+		});
+	}
 	const options = { discardPendingAgentMessage: true };
 	return port
 		? port.mailbox.cancel(row.deliveryId, reason, expected, options)
@@ -856,8 +887,25 @@ export async function releaseInboxClaim(row: RuntimeMailboxRow, error: unknown):
 			current.id === row.id &&
 			current.claimToken === row.claimToken &&
 			current.claimEpoch === row.claimEpoch
-		)
-			runtimeInbox.failClaim(inboxClaim(row), String(error));
+		) {
+			runtimeInbox.failClaim(inboxClaim(row), String(error), tx);
+			if (
+				current.recipientMessageId &&
+				isWorkflowMailboxRow(current) &&
+				current.claimAttempts >= MAILBOX_LIMITS.claimMaxAttempts
+			) {
+				tx.update(workflowDeliveries)
+					.set({ state: "failed" })
+					.where(
+						and(
+							eq(workflowDeliveries.recipientId, row.narratorId),
+							eq(workflowDeliveries.recipientMessageId, current.recipientMessageId),
+							eq(workflowDeliveries.state, "queued"),
+						),
+					)
+					.run();
+			}
+		}
 	});
 }
 

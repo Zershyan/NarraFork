@@ -1,5 +1,6 @@
 import { ActionIcon, Text, TextInput } from "@mantine/core";
 import { IconPencil, IconSparkles } from "@tabler/icons-react";
+import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { HEADER_TITLE_SLOT_ATTR } from "./narrator-header-toolbar-capacity";
 import { useTitleEditing } from "./use-title-editing";
@@ -15,6 +16,7 @@ export interface NarratorPanelHeaderTitleProps {
 	 * `resolveHeaderLayoutAfterTitle`, never the reverse.
 	 */
 	titleFullWidth: number;
+	badge?: ReactNode;
 }
 
 /**
@@ -28,6 +30,7 @@ export function NarratorPanelHeaderTitle({
 	hostOwnsTitle,
 	isWorkspacePreview,
 	titleFullWidth,
+	badge,
 }: NarratorPanelHeaderTitleProps) {
 	const { t } = useTranslation("narrator");
 	const {
@@ -106,6 +109,7 @@ export function NarratorPanelHeaderTitle({
 					{displayTitle}
 				</Text>
 			)}
+			{!hostOwnsTitle && badge}
 			{!isWorkspacePreview && !hostOwnsTitle && (
 				<>
 					<ActionIcon

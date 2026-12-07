@@ -257,6 +257,7 @@ import {
 	type SpecContinuationCause,
 	type SpecContinuationState,
 } from "./turn-continuation-decisions";
+import { isWorkflowMailboxRow, markSendAsWorkflowEvidence } from "./workflow-dispatch-provenance";
 
 // === In-memory state (imported from narrator-session-state) ===
 
@@ -2695,6 +2696,16 @@ async function deliverPendingInjectionsInOrder(
 			);
 			if (!row) break;
 			try {
+				if (isWorkflowMailboxRow(row)) {
+					const { deliverClaimedWorkflowInbox } = await import("./workflow-dispatch-inbox");
+					const part = await deliverClaimedWorkflowInbox(row, locale, schedule);
+					if (part) {
+						parts.push(part);
+						adoptedMailbox?.push(inboxConsumption(row));
+						projectedBytes += row.projectedByteSize;
+					}
+					continue;
+				}
 				const questionAnswer = inboxMetadata<{ questionAnswer?: { messageId: string } }>(
 					row,
 				).questionAnswer;
@@ -2766,7 +2777,8 @@ async function deliverPendingInjectionsInOrder(
 					mode,
 					schedule,
 					entry,
-					(part) => parts.push(part),
+					(part) =>
+						parts.push(row.kind === "agent_message" ? markSendAsWorkflowEvidence(part) : part),
 				);
 				if (text) {
 					projectedBytes += Buffer.byteLength(text);
@@ -3013,6 +3025,7 @@ export async function deliverPendingInjection(
  */
 export async function drainAndPersistPendingInjections(
 	active: ActiveNarrator,
+	inputParts?: AgentInputPart[],
 ): Promise<string | null> {
 	return deliverPendingInjectionsInOrder(
 		active.narratorId,
@@ -3021,6 +3034,7 @@ export async function drainAndPersistPendingInjections(
 		undefined,
 		undefined,
 		active,
+		inputParts,
 	);
 }
 
@@ -3210,9 +3224,9 @@ export async function drainInjectionsIntoHistory(
 	return {
 		text: parts.map((part) => part.text).join("\n\n"),
 		parts,
-		lastInputWasMailbox: adoptedDeliveries.some(
-			(delivery) => delivery.recipientMessageId === parts.at(-1)?.messageId,
-		),
+		lastInputWasMailbox:
+			parts.at(-1)?.mailboxOrigin === "workflow" ||
+			adoptedDeliveries.some((delivery) => delivery.recipientMessageId === parts.at(-1)?.messageId),
 		onConsumed: async () => {
 			for (const delivery of adoptedDeliveries) await consumeAgentMessageDelivery(delivery);
 			for (const delivery of adoptedMailbox) await consumeMailboxDelivery(delivery);

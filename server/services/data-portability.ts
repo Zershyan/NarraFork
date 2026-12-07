@@ -1457,12 +1457,43 @@ export async function applyImport(token: string, options: ImportOptions): Promis
 			(name) => name !== "id" && incomingNarratorColumns.includes(name),
 		);
 		const absentNarratorFks = absentForeignKeyColumns("narrators");
-		const columnAssignments = narratorColumns
-			.map((name) => {
-				const value = columnValue(name, absentNarratorFks);
-				return `"${name}" = (SELECT ${value} FROM ${attachName}.narrators WHERE id = main.narrators.id)`;
-			})
-			.join(", ");
+		// 导入的历史不能把本机工作流指向其他目录，也不能改变自动通信主体和权限。
+		const workflowLocalColumns = new Set([
+			"cwd",
+			"workspace_context",
+			"workspace_revision",
+			"workspace_directories",
+			"default_device_id",
+			"status",
+			"substatus",
+			"last_stop_reason",
+			"owner_user_id",
+			"visibility",
+			"write_audience",
+			"hidden_from_lists",
+			"type",
+			"variant",
+			"traits",
+			"context_project_id",
+			"parent_narrator_id",
+			"acl_root_narrator_id",
+			"policy_source_narrator_id",
+			"runtime_registration_json",
+			"oauth_policy_snapshot_json",
+			"permission_mode",
+			"previous_permission_mode",
+		]);
+		const assignments = (columns: string[]) =>
+			columns
+				.map((name) => {
+					const value = columnValue(name, absentNarratorFks);
+					return `"${name}" = (SELECT ${value} FROM ${attachName}.narrators WHERE id = main.narrators.id)`;
+				})
+				.join(", ");
+		const columnAssignments = assignments(narratorColumns);
+		const workflowAssignments = assignments(
+			narratorColumns.filter((name) => !workflowLocalColumns.has(name)),
+		);
 
 		const transaction = sqlite.transaction(() => {
 			const counts: ImportResult = {
@@ -1555,7 +1586,11 @@ export async function applyImport(token: string, options: ImportOptions): Promis
 							| { task_backend: string | null }
 							| undefined
 					)?.task_backend;
-					sqlite.run(`UPDATE main.narrators SET ${columnAssignments} WHERE id = ?`, [id]);
+					const workflowBound = sqlite
+						.query("SELECT 1 FROM main.workflow_members WHERE narrator_id = ?")
+						.get(id);
+					const update = workflowBound ? workflowAssignments : columnAssignments;
+					if (update) sqlite.run(`UPDATE main.narrators SET ${update} WHERE id = ?`, [id]);
 					// The Dynamic Spec import's state (outline P2 PR 12b2) is not exported: it relates
 					// this machine's spec rows to its outline content. Kept while the incoming row keeps
 					// the session's task backend (an administrator's move back stays decided); dropped
@@ -2161,6 +2196,9 @@ export async function clearData(target: ClearTarget): Promise<ClearResult> {
 				sqlite.run(`DELETE FROM team_work_item_dependencies`);
 				sqlite.run(`DELETE FROM team_work_items`);
 				sqlite.run(`DELETE FROM project_teams`);
+				// 工作流记录只在本机有效；清空会话不改动磁盘上的工作树。
+				sqlite.run(`DELETE FROM workflow_operations`);
+				sqlite.run(`DELETE FROM workflows`);
 				// Exact peers first, then inheritance nodes; never reconnect children during clear.
 				sqlite.run(`DELETE FROM narrator_communication_peers`);
 				sqlite.run(`DELETE FROM narrator_communication_nodes`);

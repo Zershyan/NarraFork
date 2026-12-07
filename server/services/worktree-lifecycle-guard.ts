@@ -32,6 +32,12 @@ export interface LifecycleTarget {
 	 * requests' receipts, registry rows and any narrator cwd, still protects.
 	 */
 	retiringCreateRequestId?: string;
+	/** 仅在工作流持有该会话的生命周期准入时，免除原工作树的自有引用。 */
+	retiringWorkflowNarratorId?: string;
+	/** 与源工作树一起冻结的工作流主工作树路径。 */
+	workflowRepositoryPath?: string;
+	/** 迁入空目录时，用同次预约中已验证的源工作树判断上级仓库是否为独立使用者。 */
+	workflowMoveFrom?: string;
 }
 export interface ResourceClaim extends LifecycleTarget {
 	kind: "registry" | "narrator" | "receipt";
@@ -504,6 +510,9 @@ export function createLifecycleGuard(ports: LifecycleGuardPorts) {
 						...(target.path
 							? { path: frozenTargets ? target.path : await ports.canonicalPath(target.path) }
 							: {}),
+						...(target.workflowMoveFrom
+							? { workflowMoveFrom: await ports.canonicalPath(target.workflowMoveFrom) }
+							: {}),
 					};
 				}),
 			);
@@ -576,6 +585,13 @@ export function createLifecycleGuard(ports: LifecycleGuardPorts) {
 					if (!overlaps(target, canonical) && !(shadowPhysical && overlaps(target, shadowPhysical)))
 						continue;
 					if (
+						target.retiringWorkflowNarratorId === claim.id &&
+						claim.kind === "narrator" &&
+						target.path &&
+						canonical.path === target.path
+					)
+						continue;
+					if (
 						target.retiringCreateRequestId &&
 						claim.kind === "receipt" &&
 						target.path &&
@@ -601,14 +617,32 @@ export function createLifecycleGuard(ports: LifecycleGuardPorts) {
 						!(target.repositoryKey && target.repositoryKey === canonical.repositoryKey) &&
 						!(target.shadowKey && target.shadowKey === canonical.shadowKey);
 
-					if (
-						pathOnlyAncestor &&
-						claim.kind === "narrator" &&
-						targetPath &&
-						claimPath &&
-						(await distinctGitRoots(targetPath, claimPath))
-					)
-						continue;
+					if (pathOnlyAncestor && claim.kind === "narrator" && targetPath && claimPath) {
+						const source = target.workflowMoveFrom
+							? normalized.find(
+									(item) =>
+										item.path === target.workflowMoveFrom && item.retiringWorkflowNarratorId,
+								)
+							: target;
+						if (source?.path) {
+							const root =
+								source.retiringWorkflowNarratorId && source.workflowRepositoryPath
+									? held?.footprints?.get(identityKey(source.workflowRepositoryPath))
+									: undefined;
+							// 仓库上层的纯 cwd 引用，用已冻结的主工作树核验源是否为同仓独立工作树。
+							const proofPath =
+								root?.identity &&
+								!canonical.repositoryKey &&
+								!canonical.shadowKey &&
+								!canonical.scopeProjectId &&
+								localPathSemantics.contains(claimPath, root.canonical) &&
+								localPathSemantics.contains(root.canonical, source.path) &&
+								localPathSemantics.contains(root.canonical, targetPath)
+									? root.canonical
+									: claimPath;
+							if (await distinctGitRoots(source.path, proofPath)) continue;
+						}
+					}
 					// One independent reference is sufficient to refuse; diagnostics need
 					// not collect every user of a shared resource into the main-thread heap.
 					return { status: "protected", complete: true, claims: [canonical] };

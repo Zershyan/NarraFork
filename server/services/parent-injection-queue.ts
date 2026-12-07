@@ -27,6 +27,7 @@ import { insertEnvelope } from "./narrator-body-writes";
 import { dbTransactionWithSeqFloor } from "./narrator-refs/seq-floor-tx";
 import { claimNextRefSeq } from "./narrator-refs/seq-store";
 import type { ParentInboundMessage } from "./parent-inbound-queue";
+import { isWorkflowMailboxRow } from "./workflow-dispatch-provenance";
 
 export type PendingInjection = (
 	| { kind: "bg_agent"; task: CompletedBgSubagentNotification }
@@ -159,9 +160,9 @@ export async function pushPendingInjection(narratorId: string, entry: PendingInj
 /** Read-only compatibility projection. Real consumers claim/commit through agent-runtime/inbox. */
 export async function drainPendingInjections(narratorId: string): Promise<PendingInjection[]> {
 	await migrateLegacyParentInjections(narratorId);
-	return (await listInboxRows(narratorId, ["agent_message", "task_notice"])).map(
-		projectPendingInjection,
-	);
+	return (await listInboxRows(narratorId, ["agent_message", "task_notice"]))
+		.filter((row) => !isWorkflowMailboxRow(row))
+		.map(projectPendingInjection);
 }
 export function projectPendingInjection(
 	row: import("./agent-runtime/runtime-queue-port").RuntimeMailboxRow,

@@ -9,6 +9,7 @@ import {
 	runtimePublicationOutbox as outbox,
 } from "../../db/schema";
 import { generateId } from "../../lib/id";
+import { workflowMailboxSourceKey } from "../workflow-dispatch-provenance";
 import { MAILBOX_LIMITS as L } from "./limits";
 // The dialect-neutral kernel lives in mailbox-shared.ts so the PostgreSQL adapter never
 // runtime-imports this SQLite module. The re-export below keeps existing call sites stable.
@@ -43,6 +44,12 @@ import type {
 	RuntimeTx,
 } from "./mailbox-types";
 import { runAtomicWrite } from "./runtime-write";
+
+type HostWorkflowMailboxInput = Omit<
+	Extract<MailboxInput, { kind: "agent_message" }>,
+	"sourceToolCallId" | "sourceAttempt" | "sourceKey"
+> & { workflow: { checkId: string; edgeId: string } };
+type SqliteMailboxInput = MailboxInput | HostWorkflowMailboxInput;
 
 const pendingStates = ["queued", "claimed", "failed"] as const;
 const now = () => new Date().toISOString();
@@ -138,7 +145,7 @@ export function initializeLegacyMailbox(tx: RuntimeStoreDb, narratorId: string):
 	}
 	return rows.length <= L.pageSize;
 }
-function validate(input: MailboxInput) {
+function validate(input: SqliteMailboxInput) {
 	pointer(input.narratorId);
 	const inlineBytes = Buffer.byteLength(input.text);
 	const byteSize = input.payloadRef?.byteSize ?? inlineBytes;
@@ -214,9 +221,21 @@ export function createMailboxStore(db: RuntimeDb) {
 			? query.get()
 			: readQueryFirst(query, { ...options, executionPolicy: "worker-required", maxRows: 1 });
 	}
-	function enqueue(input: MailboxInput, tx?: RuntimeTx): EnqueueResult {
+	function enqueue(input: SqliteMailboxInput, tx?: RuntimeTx): EnqueueResult {
 		if (!tx) return runAtomicWrite(db, "mailbox.enqueue", (inner) => enqueue(input, inner));
-		const dedupeKey = mailboxDedupeKey(input);
+		const sourceKey =
+			"workflow" in input
+				? workflowMailboxSourceKey(pointer(input.workflow.checkId), pointer(input.workflow.edgeId))
+				: mailboxInputSourceKey(input);
+		const dedupeKey =
+			"workflow" in input
+				? JSON.stringify([
+						"workflow",
+						pointer(input.sourceNarratorId),
+						sourceKey,
+						pointer(input.narratorId),
+					])
+				: mailboxDedupeKey(input);
 		const existing = tx
 			.select()
 			.from(mailbox)
@@ -276,9 +295,11 @@ export function createMailboxStore(db: RuntimeDb) {
 				recipientMessageId:
 					input.kind !== "user_input" ? (input.recipientMessageId ?? generateId()) : generateId(),
 				sourceNarratorId: input.kind === "agent_message" ? input.sourceNarratorId : null,
-				sourceToolCallId: input.kind === "agent_message" ? input.sourceToolCallId : null,
-				sourceAttempt: input.kind === "agent_message" ? input.sourceAttempt : null,
-				sourceKey: mailboxInputSourceKey(input),
+				sourceToolCallId:
+					input.kind === "agent_message" && !("workflow" in input) ? input.sourceToolCallId : null,
+				sourceAttempt:
+					input.kind === "agent_message" && !("workflow" in input) ? input.sourceAttempt : null,
+				sourceKey,
 				...sizes,
 				projectedByteSize: input.projectedByteSize,
 				arrivalSeq,
@@ -589,7 +610,9 @@ export function createMailboxStore(db: RuntimeDb) {
 		});
 	}
 	return {
-		enqueue,
+		enqueue: (input: MailboxInput, tx?: RuntimeTx) => enqueue(input, tx),
+		// 此入口只接受同事务已验证的宿主投递；PG 与普通工具入队仍要求真实回执。
+		enqueueWorkflow: (input: HostWorkflowMailboxInput, tx: RuntimeTx) => enqueue(input, tx),
 		getByDelivery,
 		claimEligibleHead,
 		recoverForeignProcessClaims,
@@ -773,8 +796,8 @@ export function createMailboxStore(db: RuntimeDb) {
 				return materializeInTransaction(tx, claim, binding);
 			});
 		},
-		failClaim(claim: MailboxClaim, error: string) {
-			return runAtomicWrite(db, "mailbox.failClaim", (tx) => {
+		failClaim(claim: MailboxClaim, error: string, tx?: RuntimeTx) {
+			const fail = (tx: RuntimeTx) => {
 				const row = requireClaim(tx, claim);
 				return (
 					tx
@@ -791,7 +814,8 @@ export function createMailboxStore(db: RuntimeDb) {
 						.returning({ id: mailbox.id })
 						.all().length === 1
 				);
-			});
+			};
+			return tx ? fail(tx) : runAtomicWrite(db, "mailbox.failClaim", fail);
 		},
 		recoverClaims(narratorId: string, terminatedEpoch: string, proof: { ownerTerminated: true }) {
 			if (proof.ownerTerminated !== true)
@@ -960,8 +984,9 @@ export function createMailboxStore(db: RuntimeDb) {
 			reason: string,
 			expected?: { state: MailboxRow["state"]; revision: number },
 			options: MailboxCancelOptions = {},
+			tx?: RuntimeTx,
 		) {
-			return runAtomicWrite(db, "mailbox.cancel", (tx) => {
+			const cancel = (tx: RuntimeTx) => {
 				const updated = tx
 					.update(mailbox)
 					.set({
@@ -1002,11 +1027,12 @@ export function createMailboxStore(db: RuntimeDb) {
 						.run();
 				}
 				return updated.length === 1;
-			});
+			};
+			return tx ? cancel(tx) : runAtomicWrite(db, "mailbox.cancel", cancel);
 		},
 		/** Revert/cancel owner uses its exact claim; arbitrary UI cancellation cannot release another owner's payload. */
-		cancelClaim(claim: MailboxClaim, reason: string) {
-			return runAtomicWrite(db, "mailbox.cancelClaim", (tx) => {
+		cancelClaim(claim: MailboxClaim, reason: string, tx?: RuntimeTx) {
+			const cancel = (tx: RuntimeTx) => {
 				requireClaim(tx, claim);
 				return (
 					tx
@@ -1024,7 +1050,8 @@ export function createMailboxStore(db: RuntimeDb) {
 						.returning({ id: mailbox.id })
 						.all().length === 1
 				);
-			});
+			};
+			return tx ? cancel(tx) : runAtomicWrite(db, "mailbox.cancelClaim", cancel);
 		},
 		/** Legacy clear is a user-only projection, not DELETE WHERE narrator_id. Each call handles one page. */
 		cancelUserPage(narratorId: string, reason: string) {

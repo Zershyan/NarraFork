@@ -1,0 +1,165 @@
+import { useDebouncedValue } from "@mantine/hooks";
+import type { WorkflowGraph, WorkflowNavigationRoot } from "@shared/workflow";
+import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMemo, useRef, useSyncExternalStore } from "react";
+import { ApiError, getAuthSnapshot, subscribeAuth } from "../lib/api/client";
+import { type WorkflowAction, workflowsApi } from "../lib/api/workflows";
+import {
+	isRecentTabsScopeCurrent,
+	type RecentTabsScope,
+	requireRecentTabsScope,
+} from "../lib/recent-tabs-owner";
+import { workflowNavigationBatches } from "../lib/workflow-ui";
+
+export const workflowNavigationKey = ["workflow-navigation"] as const;
+const refreshInterval = 20_000;
+const graphKey = (scope: RecentTabsScope | null, rootId: string | undefined) =>
+	["workflow-graph", scope, rootId] as const;
+
+export function useWorkflowDirectory(cwd: string, enabled: boolean) {
+	const path = cwd.trim();
+	const [debouncedPath] = useDebouncedValue(path, 220);
+	const { generation, hasToken } = useSyncExternalStore(
+		subscribeAuth,
+		getAuthSnapshot,
+		getAuthSnapshot,
+	);
+	const current = enabled && hasToken && !!path && path === debouncedPath;
+	const query = useQuery({
+		queryKey: ["workflow-directory", generation, debouncedPath],
+		queryFn: ({ signal }) => workflowsApi.directory(debouncedPath, signal),
+		enabled: current,
+		staleTime: 0,
+		gcTime: 30_000,
+		retry: false,
+	});
+	return {
+		state: current && !query.isFetching && !query.isError ? query.data?.state : undefined,
+		checking: enabled && !!path && (!current || query.isFetching),
+		error: current && !query.isFetching ? query.error : null,
+		recheck: query.refetch,
+	};
+}
+
+export function useCreateWorkflow() {
+	const qc = useQueryClient();
+	return useMutation({
+		mutationFn: async (input: Parameters<typeof workflowsApi.create>[0]) => {
+			const { generation } = getAuthSnapshot();
+			const result = await workflowsApi.create(input);
+			if (getAuthSnapshot().generation !== generation)
+				throw new DOMException("Session changed", "AbortError");
+			return result;
+		},
+		meta: { suppressErrorToast: true },
+		onSuccess: () => {
+			void qc.invalidateQueries({ queryKey: ["narrators"] });
+			void qc.invalidateQueries({ queryKey: workflowNavigationKey });
+		},
+	});
+}
+
+export function useWorkflowNavigation(ids: readonly string[], scope: RecentTabsScope) {
+	const batches = useMemo(() => workflowNavigationBatches(ids), [ids]);
+	return useQueries({
+		queries: batches.map((batch) => ({
+			queryKey: [...workflowNavigationKey, scope, batch],
+			queryFn: async ({ signal }: { signal: AbortSignal }) => {
+				requireRecentTabsScope(scope);
+				try {
+					const result = await workflowsApi.navigation(batch, signal);
+					requireRecentTabsScope(scope);
+					return result;
+				} catch (error) {
+					if (error instanceof ApiError && error.data?.code === "WORKFLOW_UNSUPPORTED")
+						return { roots: [] };
+					throw error;
+				}
+			},
+			staleTime: 10_000,
+			gcTime: 30_000,
+			retry: false,
+			refetchInterval: refreshInterval,
+		})),
+		combine: combineNavigation,
+	});
+}
+
+function combineNavigation(
+	queries: Array<{
+		data?: { roots: WorkflowNavigationRoot[] };
+		isError: boolean;
+		error: Error | null;
+	}>,
+) {
+	const roots = new Map<string, WorkflowNavigationRoot>();
+	for (const query of queries) {
+		if (query.error instanceof ApiError && [401, 403, 404].includes(query.error.status)) continue;
+		for (const root of query.data?.roots ?? []) roots.set(root.id, root);
+	}
+	return { roots, failed: queries.some((query) => query.isError) };
+}
+
+export function useWorkflowGraph(
+	rootId: string | undefined,
+	scope: RecentTabsScope | null,
+	visible: boolean,
+) {
+	const lastOpened = useRef<{ rootId: string; scope: RecentTabsScope } | null>(null);
+	return useQuery({
+		queryKey: graphKey(scope, rootId),
+		queryFn: async ({ signal }) => {
+			requireRecentTabsScope(scope);
+			if (!rootId) throw new DOMException("No workflow selected", "AbortError");
+			const snapshot = lastOpened.current?.rootId === rootId && lastOpened.current.scope === scope;
+			// 打开时对账；轮询只读上次快照，不能反复扫描磁盘。
+			const graph = await workflowsApi.graph(rootId, signal, snapshot);
+			requireRecentTabsScope(scope);
+			lastOpened.current = { rootId, scope };
+			return graph;
+		},
+		enabled: !!rootId && !!scope,
+		refetchOnMount: "always",
+		staleTime: 5_000,
+		gcTime: 60_000,
+		retry: false,
+		refetchInterval: visible ? refreshInterval : false,
+	});
+}
+
+export function useWorkflowAction(rootId: string, scope: RecentTabsScope | null) {
+	const qc = useQueryClient();
+	return useMutation({
+		scope: { id: `workflow:${rootId}` },
+		meta: { suppressErrorToast: true },
+		mutationFn: async (action: WorkflowAction) => {
+			requireRecentTabsScope(scope);
+			const key = graphKey(scope, rootId);
+			const graph = await workflowsApi.action(rootId, action);
+			requireRecentTabsScope(scope);
+			await qc.cancelQueries({ queryKey: key });
+			requireRecentTabsScope(scope);
+			qc.setQueryData<WorkflowGraph>(key, (current) =>
+				current && current.revision > graph.revision ? current : graph,
+			);
+			if (action.kind !== "patch") void qc.invalidateQueries({ queryKey: workflowNavigationKey });
+			if (action.kind === "archive" || action.kind === "remove") {
+				void qc.invalidateQueries({ queryKey: ["narrators", action.childId] });
+			}
+			return graph;
+		},
+		onError: (error) => {
+			if (
+				isRecentTabsScopeCurrent(scope) &&
+				typeof error === "object" &&
+				error &&
+				"status" in error
+			) {
+				if (error.status === 403 || error.status === 404 || error.status === 409) {
+					void qc.invalidateQueries({ queryKey: graphKey(scope, rootId) });
+					void qc.invalidateQueries({ queryKey: workflowNavigationKey });
+				}
+			}
+		},
+	});
+}

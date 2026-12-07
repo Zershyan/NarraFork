@@ -30,9 +30,11 @@ import {
 	RECENT_TABS_LIVE_LIMIT,
 	type RecentTabsDelta as RecentTabsDeltaFrame,
 } from "@shared/recent-tabs";
+import type { WorkflowNavigationChild } from "@shared/workflow";
+import { IconSitemap } from "@tabler/icons-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useRouterState } from "@tanstack/react-router";
-import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useFolderDisplay } from "../../hooks/useFolderDisplay";
 import { useArchiveNarrator } from "../../hooks/useNarrator";
@@ -65,6 +67,7 @@ import {
 import { useRecentTabsWS } from "../../hooks/useRecentTabsWS";
 import { useSetupWizardGuard } from "../../hooks/useSetupWizardGuard";
 import { useUserPreferences } from "../../hooks/useUserPreferences";
+import { useWorkflowNavigation, workflowNavigationKey } from "../../hooks/useWorkflow";
 import { api } from "../../lib/api";
 import { copyTextToClipboard } from "../../lib/clipboard";
 import { clearFaviconAlert, setFaviconAlert } from "../../lib/favicon";
@@ -77,6 +80,7 @@ import { isRecentTabsScopeCurrent, type RecentTabsScope } from "../../lib/recent
 import { LeftTruncatedPathText } from "../common/TruncatedPath";
 import { CreateNarratorLazyModal } from "../narrator/CreateNarratorLazyModal";
 import type { CreateNarratorResult } from "../narrator/CreateNarratorModal";
+import { WorkflowLifecycleDialog } from "../narrator/workflow/WorkflowLifecycleDialog";
 import { PANEL_WINDOW_FEATURES, recentTabWindowHref } from "../window/panel-window";
 import { getNarratorStatusIconColor } from "./narrator-status-icon-logic";
 import {
@@ -95,6 +99,7 @@ import {
 import { RecentTabIcon as TabIcon } from "./RecentTabIcon";
 import { RecentTabPinDivider, TabContextMenu } from "./RecentTabMenu";
 import { RecentTabMoveToFolderModal } from "./RecentTabMoveToFolderModal";
+import { RecentWorkflowChildren, WorkflowDisclosure } from "./RecentWorkflowChildren";
 import {
 	createRecentTabDragModel,
 	type FolderViewOptions,
@@ -690,6 +695,16 @@ function ScopedRecentTabList({
 		[folderDisplays],
 	);
 	const newFolderTitle = t("newFolderName");
+	const workflowListId = useId();
+	const { t: tw } = useTranslation("narrators");
+	const [workflowExpanded, setWorkflowExpanded] = useState<Partial<Record<string, boolean>>>({});
+	const [workflowArchive, setWorkflowArchive] = useState<{
+		rootId: string;
+		child: WorkflowNavigationChild;
+	} | null>(null);
+	const handleWorkflowArchive = useCallback((rootId: string, child: WorkflowNavigationChild) => {
+		setWorkflowArchive({ rootId, child });
+	}, []);
 	const drag = useRecentTabsDrag({
 		scope,
 		tabs,
@@ -704,6 +719,11 @@ function ScopedRecentTabList({
 				newFolderTitle,
 			),
 		onFolderCreated: setPendingNameFolderId,
+		onDragReleased: (key) => {
+			const id = key.startsWith("narrator:") ? key.slice("narrator:".length) : "";
+			if (id && workflowNavigation.roots.get(id)?.children.length)
+				setWorkflowExpanded((current) => ({ ...current, [id]: true }));
+		},
 	});
 
 	useEffect(() => {
@@ -721,6 +741,18 @@ function ScopedRecentTabList({
 
 	// Rendering, hit testing and persistence share the same rows.
 	const { pinnedRows, unpinnedRows, folderViews } = drag.model;
+	const workflowIds = useMemo(() => {
+		const visible: string[] = [];
+		if (filter !== "narrator") return visible;
+		for (const row of [...pinnedRows, ...unpinnedRows]) {
+			const rendered =
+				row.kind === "tab" ? [row.tab] : (folderViews.get(row.tab.id)?.visible ?? []);
+			for (const tab of rendered) if (tab.type === "narrator") visible.push(tab.id);
+		}
+		return visible;
+	}, [filter, folderViews, pinnedRows, unpinnedRows]);
+	const workflowNavigation = useWorkflowNavigation(workflowIds, scope);
+	const activeWorkflowChildId = pathname.match(/\/narrators\/([^/]+)\/?$/)?.[1];
 	const topLevelCount = pinnedRows.length + unpinnedRows.length;
 	// Shown only when clearing would remove something: folders and their members are always
 	// kept, like pinned tabs and sessions that are busy or have news.
@@ -1158,22 +1190,51 @@ function ScopedRecentTabList({
 	const isFolderHeaderActive = (folder: RecentTab, hidden: RecentTab[]) =>
 		pendingKey ? pendingKey === tabSortId(folder) : hidden.some(isRowActive);
 
+	const renderTabRow = (tab: RecentTab) => {
+		const key = tabSortId(tab);
+		const workflow = tab.type === "narrator" ? workflowNavigation.roots.get(tab.id) : undefined;
+		const hasActiveChild = !!workflow?.children.some((child) => child.id === activeWorkflowChildId);
+		const expanded = key !== drag.draggingId && (workflowExpanded[tab.id] ?? hasActiveChild);
+		const controls = `${workflowListId}-${tab.id}`;
+		return (
+			<React.Fragment key={key}>
+				<DraggableTabItem
+					tab={tab}
+					active={isRowActive(tab) || (!pendingKey && !expanded && hasActiveChild)}
+					onRemove={handleRemove}
+					onSwipeMenu={handleSwipeMenu}
+					onNavigate={onNavigate}
+					onContextMenu={handleContextMenu}
+					onPrefetch={prefetchNarratorTab}
+					workflow={!!workflow}
+					disclosure={
+						workflow?.children.length ? (
+							<WorkflowDisclosure
+								controls={controls}
+								expanded={expanded}
+								toggle={() =>
+									setWorkflowExpanded((current) => ({ ...current, [tab.id]: !expanded }))
+								}
+							/>
+						) : undefined
+					}
+				/>
+				{workflow && (
+					<RecentWorkflowChildren
+						root={workflow}
+						expanded={expanded}
+						controls={controls}
+						activeId={activeWorkflowChildId}
+						onNavigate={onNavigate}
+						onArchive={handleWorkflowArchive}
+					/>
+				)}
+			</React.Fragment>
+		);
+	};
 	const renderRows = (rows: RecentTabRow[]) =>
 		rows.map((row) => {
-			if (row.kind === "tab") {
-				return (
-					<DraggableTabItem
-						key={tabSortId(row.tab)}
-						tab={row.tab}
-						active={isRowActive(row.tab)}
-						onRemove={handleRemove}
-						onSwipeMenu={handleSwipeMenu}
-						onNavigate={onNavigate}
-						onContextMenu={handleContextMenu}
-						onPrefetch={prefetchNarratorTab}
-					/>
-				);
-			}
+			if (row.kind === "tab") return renderTabRow(row.tab);
 			const folder = row.tab;
 			// The model builds a view for every folder row it returns.
 			const view = folderViews.get(folder.id) as NonNullable<ReturnType<typeof folderViews.get>>;
@@ -1198,15 +1259,7 @@ function ScopedRecentTabList({
 					{view.visible.map((member, index) => (
 						<React.Fragment key={tabSortId(member)}>
 							{index > 0 && index === firstUnpinned && <RecentTabFolderPinDivider />}
-							<DraggableTabItem
-								tab={member}
-								active={isRowActive(member)}
-								onRemove={handleRemove}
-								onSwipeMenu={handleSwipeMenu}
-								onNavigate={onNavigate}
-								onContextMenu={handleContextMenu}
-								onPrefetch={prefetchNarratorTab}
-							/>
+							{renderTabRow(member)}
 						</React.Fragment>
 					))}
 				</div>
@@ -1321,7 +1374,11 @@ function ScopedRecentTabList({
 					t={t}
 				/>
 			) : (
-				<DragOverlayTabItem tab={tab} active={isTabActive(tab, pathname, tabs)} />
+				<DragOverlayTabItem
+					tab={tab}
+					active={isTabActive(tab, pathname, tabs)}
+					workflow={tab.type === "narrator" && !!workflowNavigation.roots.get(tab.id)}
+				/>
 			);
 	}
 	const indicator = drag.indicator ?? externalDrop;
@@ -1436,6 +1493,26 @@ function ScopedRecentTabList({
 								</Button>
 							) : null)}
 
+						{workflowNavigation.failed && (
+							<Button
+								className="nf-nav-expanded-only"
+								size="compact-xs"
+								variant="subtle"
+								fullWidth
+								onClick={() => void qc.invalidateQueries({ queryKey: workflowNavigationKey })}
+							>
+								{tw("workflow.retryNavigation")}
+							</Button>
+						)}
+						{workflowArchive && (
+							<WorkflowLifecycleDialog
+								rootId={workflowArchive.rootId}
+								scope={scope}
+								target={workflowArchive.child}
+								kind="archive"
+								onClose={() => setWorkflowArchive(null)}
+							/>
+						)}
 						{ctxMenu && ctxTab && (
 							<TabContextMenu
 								x={ctxMenu.x}
@@ -1603,13 +1680,21 @@ function ScopedRecentTabList({
 }
 
 /** Rendered in DragOverlay while a tab is being dragged. */
-function DragOverlayTabItem({ tab, active }: { tab: RecentTab; active: boolean }) {
+function DragOverlayTabItem({
+	tab,
+	active,
+	workflow,
+}: {
+	tab: RecentTab;
+	active: boolean;
+	workflow: boolean;
+}) {
 	const iconColor = getNarratorStatusIconColor(tab);
 	return (
 		<div style={{ overflow: "hidden" }}>
 			<NavLink
 				active={active}
-				label={<RecentTabTitle tab={tab} />}
+				label={<RecentTabTitle tab={tab} workflow={workflow} />}
 				leftSection={
 					<span style={{ display: "flex" }}>
 						<TabIcon tab={tab} size={16} iconColor={iconColor} />
@@ -1656,8 +1741,9 @@ function TeamWaitingBadge({ tab }: { tab: RecentTab }) {
 	);
 }
 
-export function RecentTabTitle({ tab }: { tab: RecentTab }) {
+export function RecentTabTitle({ tab, workflow }: { tab: RecentTab; workflow?: boolean }) {
 	const { t } = useTranslation("nav");
+	const { t: tw } = useTranslation("narrators");
 	const { data: userPrefs } = useUserPreferences();
 	const showDirectory = userPrefs?.recentTabsShowDirectory ?? false;
 	// A coordinator's session sits next to its team's tab with the same title: label it.
@@ -1674,7 +1760,21 @@ export function RecentTabTitle({ tab }: { tab: RecentTab }) {
 		);
 	return (
 		<Stack gap={0} style={{ minWidth: 0 }}>
-			{coordinator ? (
+			{workflow ? (
+				<Group gap={4} wrap="nowrap" style={{ minWidth: 0 }}>
+					<Text size="sm" truncate title={tab.title} style={{ minWidth: 0 }}>
+						{tab.title}
+					</Text>
+					<span
+						title={tw("workflow.label")}
+						aria-label={tw("workflow.label")}
+						role="img"
+						style={{ display: "inline-flex", flexShrink: 0, color: "var(--mantine-color-dimmed)" }}
+					>
+						<IconSitemap size={13} aria-hidden />
+					</span>
+				</Group>
+			) : coordinator ? (
 				<Group gap={6} wrap="nowrap" style={{ minWidth: 0 }}>
 					<Text size="sm" truncate style={{ minWidth: 0 }}>
 						{tab.title}
@@ -1721,6 +1821,8 @@ interface TabItemBodyProps {
 	onNavigate?: () => void;
 	onContextMenu: (e: React.MouseEvent, tab: RecentTab) => void;
 	onPrefetch?: (tab: RecentTab) => void;
+	workflow?: boolean;
+	disclosure?: React.ReactNode;
 	/** True while dnd-kit is dragging this row — suppresses the swipe-to-close gesture. */
 	isDragging?: boolean;
 	/** Outer wrapper ref (dnd-kit's `setNodeRef`, or nothing in the static case). */
@@ -1747,6 +1849,8 @@ function TabItemBody({
 	onNavigate,
 	onContextMenu,
 	onPrefetch,
+	workflow,
+	disclosure,
 	isDragging = false,
 	outerRef,
 	outerStyle,
@@ -1851,7 +1955,7 @@ function TabItemBody({
 			data-tab-href={href ?? undefined}
 		>
 			<SwipeMenuHint swipeX={swipe.swipeX} label={t("swipeMenu")} />
-			<div style={swipe.style}>
+			<div style={swipe.style} className={workflow ? "nf-workflow-root-row" : undefined}>
 				<NavLink
 					active={active}
 					onClick={handleClick}
@@ -1862,7 +1966,7 @@ function TabItemBody({
 					onAuxClick={handleAuxClick}
 					onContextMenu={handleContextMenu}
 					{...swipe.handlers}
-					label={<RecentTabTitle tab={tab} />}
+					label={<RecentTabTitle tab={tab} workflow={workflow} />}
 					leftSection={
 						<span
 							style={{
@@ -1878,6 +1982,7 @@ function TabItemBody({
 					}
 					styles={ROW_STYLES}
 				/>
+				{disclosure}
 			</div>
 		</div>
 	);

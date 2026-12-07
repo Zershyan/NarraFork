@@ -30,6 +30,7 @@ import {
 import type { RequestRecordingDetail, SavedRecording } from "@shared/request-recording";
 import type { SubagentModelPools, SubagentModelUse } from "@shared/subagent-model-policy";
 import type { ToolEditPreview } from "@shared/tool-edit-preview";
+import type { WorkflowMembership } from "@shared/workflow";
 import type { WorkspaceContext } from "@shared/workspace-context";
 import i18next from "i18next";
 import { decodeBlockMessage, decodeBlockPage } from "../block-protocol";
@@ -154,6 +155,7 @@ export interface FastModeResolution {
 export type NarratorDetail = ApiEntity &
 	Partial<FastModeResolution> & {
 		navigationSummary?: NarratorNavigationSummary;
+		workflow?: WorkflowMembership | null;
 	};
 
 const panelStateReads = new WeakMap<

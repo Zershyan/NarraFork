@@ -167,12 +167,9 @@ function expected(
 	width: number,
 	input: Omit<HeaderAfterTitleInput, "rowWidth"> = DEFAULT_INPUT,
 ): NarratorHeaderLayoutSnapshot {
-	const { titleWidth, visibleToolCount, showTitleBadge, unmeasured } =
-		resolveHeaderLayoutAfterTitle({
-			...input,
-			rowWidth: width,
-		});
-	return { titleWidth, visibleToolCount, showTitleBadge, unmeasured };
+	const { titleWidth, visibleToolCount, showTitleBadge, compactTitleControl, unmeasured } =
+		resolveHeaderLayoutAfterTitle({ ...input, rowWidth: width });
+	return { titleWidth, visibleToolCount, showTitleBadge, compactTitleControl, unmeasured };
 }
 
 describe("NarratorHeaderLayout resize isolation", () => {
