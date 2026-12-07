@@ -3414,6 +3414,9 @@ function NarratorPanelBody({
 						readOnlyReason={
 							canOpenTerminals !== false && teamProjectReadOnly ? "teamProject" : undefined
 						}
+						workflowSummaryRootId={
+							narrator.workflow?.role === "worktree" ? narrator.workflow.rootId : undefined
+						}
 						common={{ narratorId, narrator, isWorkspacePreview, isMobileViewport }}
 						pendingPermissions={wsState.pendingPermissions}
 						attachedImages={attachedImages}

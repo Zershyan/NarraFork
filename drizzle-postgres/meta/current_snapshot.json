@@ -1,6 +1,6 @@
 {
-  "id": "006dfc67-963a-43b2-807a-e2435dbc32b1",
-  "prevId": "cb83a7fa-2759-4fc6-bf3f-1821bac10ed6",
+  "id": "2add658f-49d5-417c-8a42-9cb26b5412a5",
+  "prevId": "006dfc67-963a-43b2-807a-e2435dbc32b1",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -28273,6 +28273,157 @@
             "narrator_id"
           ],
           "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.workflow_context_summaries": {
+      "name": "workflow_context_summaries",
+      "schema": "",
+      "columns": {
+        "target_id": {
+          "name": "target_id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "source_id": {
+          "name": "source_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "actor_id": {
+          "name": "actor_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "source_version": {
+          "name": "source_version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "target_version": {
+          "name": "target_version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "model": {
+          "name": "model",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "status": {
+          "name": "status",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'pending'"
+        },
+        "failure": {
+          "name": "failure",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "attempt": {
+          "name": "attempt",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "queue_epoch": {
+          "name": "queue_epoch",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "queued_at": {
+          "name": "queued_at",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "idx_workflow_context_summary_queue": {
+          "name": "idx_workflow_context_summary_queue",
+          "columns": [
+            {
+              "expression": "status",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "queued_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "target_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "idx_workflow_context_summary_source": {
+          "name": "idx_workflow_context_summary_source",
+          "columns": [
+            {
+              "expression": "source_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "workflow_context_summaries_target_id_workflow_mem_2404e0d27c_fk": {
+          "name": "workflow_context_summaries_target_id_workflow_mem_2404e0d27c_fk",
+          "tableFrom": "workflow_context_summaries",
+          "tableTo": "workflow_members",
+          "columnsFrom": [
+            "target_id"
+          ],
+          "columnsTo": [
+            "narrator_id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "workflow_context_summaries_source_id_workflow_mem_be61e2142e_fk": {
+          "name": "workflow_context_summaries_source_id_workflow_mem_be61e2142e_fk",
+          "tableFrom": "workflow_context_summaries",
+          "tableTo": "workflow_members",
+          "columnsFrom": [
+            "source_id"
+          ],
+          "columnsTo": [
+            "narrator_id"
+          ],
+          "onDelete": "set null",
           "onUpdate": "no action"
         }
       },

@@ -42,6 +42,7 @@ import { narratorLoadingMetrics } from "../../lib/narrator-loading-metrics";
 import { queryClient } from "../../lib/query-client";
 import {
 	getRecentTabsScope,
+	isRecentTabsScopeCurrent,
 	type RecentTabsScope,
 	useRecentTabsScope,
 } from "../../lib/recent-tabs-owner";
@@ -106,11 +107,7 @@ import {
 } from "../../lib/safe-area";
 import { isTeamArrival, teamArrivalState } from "../../lib/team-session-link";
 import { useWcoTitlebarRows } from "../../lib/wco-titlebar";
-import {
-	readWorkflowView,
-	type WorkflowView,
-	workflowViewSearchValue,
-} from "../../lib/workflow-ui";
+import { readWorkflowView, rememberWorkflowView, type WorkflowView } from "../../lib/workflow-ui";
 
 export const Route = createFileRoute("/narrators/$narratorId")({
 	component: NarratorDetailPage,
@@ -296,7 +293,7 @@ function NarratorDetailPage() {
 	const workflowRootId = !narratorError
 		? (narrator?.workflow?.rootId ?? loadingWorkflowSelection?.rootId)
 		: undefined;
-	const workflowView = readWorkflowView(search?.workflowView);
+	const workflowView = readWorkflowView(search?.workflowView, recentScope?.userId, workflowRootId);
 	const visitOrigin = useMemo(
 		() => ({ narratorId, generation: getAuthSnapshot().generation }),
 		[narratorId],
@@ -431,20 +428,29 @@ function NarratorDetailPage() {
 	const { t: tn } = useTranslation("narrator");
 	const { t: tt } = useTranslation("terminal");
 	const navigate = useNavigate();
+	// 显式链接只决定本次显示，只有主动切换才保存偏好。
+	const rememberWorkflowLayout = useCallback(
+		(view: WorkflowView) => {
+			if (workflowRootId && isRecentTabsScopeCurrent(recentScope))
+				rememberWorkflowView(recentScope.userId, workflowRootId, view);
+		},
+		[recentScope, workflowRootId],
+	);
 	const onWorkflowView = useCallback(
 		(view: WorkflowView) => {
+			rememberWorkflowLayout(view);
 			void navigate({
 				to: "/narrators/$narratorId",
 				params: { narratorId },
 				search: (previous) => ({
 					...previous,
-					workflowView: workflowViewSearchValue(view),
+					workflowView: view,
 				}),
 				hash: location.hash,
 				replace: true,
 			});
 		},
-		[navigate, narratorId, location.hash],
+		[navigate, narratorId, location.hash, rememberWorkflowLayout],
 	);
 	const workflowTitleControl = useMemo(
 		() => ({
@@ -456,12 +462,13 @@ function NarratorDetailPage() {
 		[workflowView, onWorkflowView],
 	);
 	const openWorkflowSession = useCallback(
-		(id: string, title: string) => {
+		(id: string, title: string, { rememberLayout = true } = {}) => {
 			if (!recentScope || !workflowRootId) return;
 			if (id === narratorId) {
 				onWorkflowView("split");
 				return;
 			}
+			if (rememberLayout) rememberWorkflowLayout("split");
 			setWorkflowSelection({ scope: recentScope, rootId: workflowRootId, id, title });
 			void navigate({
 				to: "/narrators/$narratorId",
@@ -475,6 +482,7 @@ function NarratorDetailPage() {
 			narratorId,
 			navigate,
 			onWorkflowView,
+			rememberWorkflowLayout,
 			fromWorkspace,
 			from,
 			workspaceId,

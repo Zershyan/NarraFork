@@ -19,6 +19,7 @@ import {
 } from "../db/schema";
 import { AppError, NotFoundError, ValidationError } from "../lib/errors";
 import { generateId } from "../lib/id";
+import { FOLLOW_DEFAULT_MODEL, getSettingsRevision } from "../lib/settings";
 import { type NarratorPrincipal, narratorReadableWhere } from "./narrator-acl";
 import {
 	assertCommunicationAccessTx,
@@ -27,6 +28,7 @@ import {
 import { communicationWritePredicate } from "./narrator-communication/predicates";
 import { publishCommunicationChanged } from "./narrator-communication/service";
 import type { NarratorCreationTransaction as Tx } from "./narrator-service";
+import { getNarratorRuntimeModel } from "./narrator-session-state";
 import { workflowConflict } from "./workflow-git";
 
 export function requireWorkflowBackend(): void {
@@ -63,9 +65,18 @@ function rootWritePredicate(principal: NarratorPrincipal) {
 	return statement;
 }
 
+export function workflowSourceModelOf(source: { id: string; model: string | null }): string {
+	const model = source.model?.trim() || FOLLOW_DEFAULT_MODEL;
+	const observation = getNarratorRuntimeModel(source.id, model);
+	return observation?.settingsRevision === getSettingsRevision()
+		? (observation?.concreteValue ?? model)
+		: model;
+}
+
 const memberColumns = {
 	id: workflowMembers.narratorId,
 	rootId: workflowMembers.rootId,
+	model: narrators.model,
 	title: narrators.title,
 	branch: workflowMembers.branch,
 	label: workflowMembers.label,
@@ -78,6 +89,7 @@ const memberColumns = {
 function nodeOf(row: {
 	id: string;
 	rootId: string;
+	model: string | null;
 	title: string | null;
 	branch: string | null;
 	label: string | null;
@@ -91,6 +103,7 @@ function nodeOf(row: {
 		id: row.id,
 		role,
 		title: (role === "root" ? row.title : (row.label ?? row.title)) ?? row.id,
+		model: workflowSourceModelOf(row),
 		branch: row.branch,
 		status: row.status,
 		available: row.state === "active" && row.status !== "archived",

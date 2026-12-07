@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { WORKFLOW_LIMITS, type WorkflowEdge } from "@shared/workflow";
 import {
 	readWorkflowView,
+	rememberWorkflowView,
 	workflowCreateFields,
 	workflowDirections,
 	workflowDirectoryMatches,
@@ -10,7 +11,6 @@ import {
 	workflowPairVersion,
 	workflowPosition,
 	workflowRequestId,
-	workflowViewSearchValue,
 } from "./workflow-ui";
 
 describe("workflow UI contract", () => {
@@ -92,12 +92,28 @@ describe("workflow UI contract", () => {
 		});
 	});
 
-	test("默认打开流图，显式选择的视图可以恢复", () => {
-		expect(readWorkflowView(undefined)).toBe("graph");
-		expect(readWorkflowView(["session"])).toBe("graph");
-		for (const view of ["graph", "session", "split"] as const) {
-			expect(readWorkflowView(view)).toBe(view);
-			expect(readWorkflowView(workflowViewSearchValue(view))).toBe(view);
+	test("首次打开流图，视图偏好按用户及工作流隔离，显式链接优先", () => {
+		const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+		const storage = new Map<string, string>();
+		Object.defineProperty(globalThis, "localStorage", {
+			configurable: true,
+			value: {
+				getItem: (key: string) => storage.get(key) ?? null,
+				setItem: (key: string, value: string) => storage.set(key, value),
+			},
+		});
+		try {
+			expect(readWorkflowView(undefined, "user", "a")).toBe("graph");
+			rememberWorkflowView("user", "a", "split");
+			rememberWorkflowView("user", "b", "session");
+			expect(readWorkflowView(undefined, "user", "a")).toBe("split");
+			expect(readWorkflowView(["graph"], "user", "b")).toBe("session");
+			expect(readWorkflowView(undefined, "other", "a")).toBe("graph");
+			for (const view of ["graph", "session", "split"] as const)
+				expect(readWorkflowView(view, "user", "a")).toBe(view);
+		} finally {
+			if (original) Object.defineProperty(globalThis, "localStorage", original);
+			else Reflect.deleteProperty(globalThis, "localStorage");
 		}
 	});
 });

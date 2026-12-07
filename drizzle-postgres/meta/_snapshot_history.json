@@ -736,6 +736,14 @@
 			"prevId": "cb83a7fa-2759-4fc6-bf3f-1821bac10ed6",
 			"version": "7",
 			"snapshotDigest": "648310b1dc06cb29804881e1d5b77dfaa9dbc8cba9ab9c469ca6be2920831f22"
+		},
+		{
+			"idx": 92,
+			"tag": "0092_workflow_context_summaries",
+			"id": "2add658f-49d5-417c-8a42-9cb26b5412a5",
+			"prevId": "006dfc67-963a-43b2-807a-e2435dbc32b1",
+			"version": "7",
+			"snapshotDigest": "d168b2299686b1039173a65e3852c8ba2a750a0905bcb5288775edd83c7a2486"
 		}
 	]
 }

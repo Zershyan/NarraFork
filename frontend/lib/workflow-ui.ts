@@ -9,12 +9,31 @@ import {
 
 export type WorkflowView = "graph" | "session" | "split";
 
-export function readWorkflowView(value: unknown): WorkflowView {
-	return value === "session" || value === "split" ? value : "graph";
+function isWorkflowView(value: unknown): value is WorkflowView {
+	return value === "graph" || value === "session" || value === "split";
 }
 
-export function workflowViewSearchValue(view: WorkflowView): "session" | "split" | undefined {
-	return view === "graph" ? undefined : view;
+function workflowViewStorageKey(userId: string, rootId: string): string {
+	return `narrafork_workflow_view:${JSON.stringify([userId, rootId])}`;
+}
+
+export function readWorkflowView(value: unknown, userId?: string, rootId?: string): WorkflowView {
+	if (isWorkflowView(value)) return value;
+	try {
+		const saved = userId && rootId && localStorage.getItem(workflowViewStorageKey(userId, rootId));
+		if (isWorkflowView(saved)) return saved;
+	} catch {
+		// 无法读取缓存时使用默认流图。
+	}
+	return "graph";
+}
+
+export function rememberWorkflowView(userId: string, rootId: string, view: WorkflowView): void {
+	try {
+		localStorage.setItem(workflowViewStorageKey(userId, rootId), view);
+	} catch {
+		// 无法写入缓存不影响本次视图切换。
+	}
 }
 
 export function workflowDirectoryMatches(

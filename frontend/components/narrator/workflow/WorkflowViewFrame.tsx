@@ -95,7 +95,7 @@ export function WorkflowViewFrame({
 	scope: RecentTabsScope;
 	narratorId: string;
 	view: WorkflowView;
-	onOpenSession: (id: string, title: string) => void;
+	onOpenSession: (id: string, title: string, options?: { rememberLayout?: boolean }) => void;
 	titlebarRef: Ref<HTMLDivElement>;
 	graphHeader: ReactNode;
 	children: ReactNode;

@@ -23,6 +23,7 @@ export interface WorkflowNode {
 	title: string;
 	branch: string | null;
 	status: string;
+	model: string;
 	role: WorkflowMembership["role"];
 	available: boolean;
 	x: number;
@@ -109,9 +110,26 @@ export interface WorkflowWorktreeInput {
 	branch: string;
 	sourceId?: string;
 	inheritContext?: "fresh" | "compressed" | "full";
+	model?: string;
 	inheritModel?: boolean;
 	inheritPrompt?: boolean;
 	position?: { x: number; y: number };
+}
+
+export type WorkflowWorktreeResult = WorkflowGraph & { createdId: string };
+
+export interface WorkflowSummaryState {
+	status: "pending" | "running" | "succeeded" | "failed" | "skipped";
+	failure:
+		| "timeout"
+		| "generation_failed"
+		| "source_changed"
+		| "target_changed"
+		| "unavailable"
+		| "interrupted"
+		| null;
+	canRetry: boolean;
+	canSkip: boolean;
 }
 
 export interface WorkflowEdgeInput {

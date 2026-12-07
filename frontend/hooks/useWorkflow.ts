@@ -8,6 +8,7 @@ import {
 	isRecentTabsScopeCurrent,
 	type RecentTabsScope,
 	requireRecentTabsScope,
+	useRecentTabsScope,
 } from "../lib/recent-tabs-owner";
 import { workflowNavigationBatches } from "../lib/workflow-ui";
 
@@ -162,4 +163,37 @@ export function useWorkflowAction(rootId: string, scope: RecentTabsScope | null)
 			}
 		},
 	});
+}
+
+export function useWorkflowSummary(rootId: string, childId: string) {
+	const scope = useRecentTabsScope();
+	const qc = useQueryClient();
+	const queryKey = ["workflow-summary", scope, rootId, childId] as const;
+	const query = useQuery({
+		queryKey,
+		enabled: !!scope,
+		queryFn: async ({ signal }) => {
+			requireRecentTabsScope(scope);
+			const result = await workflowsApi.summary(rootId, childId, signal);
+			requireRecentTabsScope(scope);
+			return result.summary;
+		},
+		retry: false,
+		refetchInterval: ({ state }) => {
+			if (state.error instanceof ApiError && [401, 403, 404].includes(state.error.status))
+				return false;
+			return state.data?.status === "pending" || state.data?.status === "running" ? 1_500 : false;
+		},
+	});
+	const change = useMutation({
+		meta: { suppressErrorToast: true },
+		mutationFn: async (action: "retry" | "skip") => {
+			requireRecentTabsScope(scope);
+			const { summary } = await workflowsApi.changeSummary(rootId, childId, action);
+			await qc.cancelQueries({ queryKey, exact: true });
+			requireRecentTabsScope(scope);
+			qc.setQueryData(queryKey, summary);
+		},
+	});
+	return { query, change };
 }

@@ -23,6 +23,7 @@ import {
 	refreshWorkflow,
 	workflowDirectoryState,
 } from "../services/workflow-service";
+import { changeWorkflowSummary, readWorkflowSummary } from "../services/workflow-summary";
 
 export const workflowRoutes = new Hono();
 workflowRoutes.use("*", bodyLimit({ maxSize: 24 * 1024 }));
@@ -85,6 +86,25 @@ workflowRoutes.post("/:id/worktrees", async (c) => {
 		await addWorkflowWorktree(c.req.param("id"), input, narratorPrincipalOf(c), c.req.raw.signal),
 	);
 });
+
+workflowRoutes.get("/:id/worktrees/:childId/summary", (c) =>
+	c.json({
+		summary: readWorkflowSummary(c.req.param("id"), c.req.param("childId"), narratorPrincipalOf(c)),
+	}),
+);
+
+for (const action of ["retry", "skip"] as const) {
+	workflowRoutes.post(`/:id/worktrees/:childId/summary/${action}`, (c) =>
+		c.json({
+			summary: changeWorkflowSummary(
+				c.req.param("id"),
+				c.req.param("childId"),
+				narratorPrincipalOf(c),
+				action,
+			),
+		}),
+	);
+}
 
 for (const kind of ["archive", "remove"] as const) {
 	workflowRoutes.post(`/:id/worktrees/:childId/${kind}`, async (c) => {

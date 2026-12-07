@@ -50,7 +50,7 @@ type CanvasProps = {
 	scope: RecentTabsScope;
 	activeId: string;
 	initialViewport?: Viewport;
-	onOpenSession: (id: string, title: string) => void;
+	onOpenSession: (id: string, title: string, options?: { rememberLayout?: boolean }) => void;
 	onViewportChanged: (viewport: Viewport) => void;
 	refreshError: unknown;
 };
@@ -100,6 +100,10 @@ function WorkflowCanvasBody({
 	const [, renderPositions] = useState(0);
 	const positions = useWorkflowPositions<CanvasCard>(graph.rootId, scope);
 	const root = graph.nodes.find((member) => member.id === graph.rootId);
+	const worktreeSource =
+		dialog?.kind === "worktree"
+			? graph.nodes.find((member) => member.id === (dialog.source?.id ?? graph.rootId))
+			: undefined;
 	const canCreate =
 		graph.canWrite &&
 		graph.gitState === "ready" &&
@@ -410,12 +414,14 @@ function WorkflowCanvasBody({
 					onRemove={(member) => setDialog({ kind: "remove", member })}
 				/>
 			)}
-			{dialog?.kind === "worktree" && (
+			{dialog?.kind === "worktree" && worktreeSource && (
 				<WorkflowWorktreeDialog
 					rootId={graph.rootId}
 					scope={scope}
-					source={dialog.source}
+					source={worktreeSource}
+					derived={!!dialog.source}
 					position={dialog.position}
+					onCreated={(id, title) => onOpenSession(id, title, { rememberLayout: false })}
 					onClose={() => setDialog(null)}
 				/>
 			)}

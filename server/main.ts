@@ -218,6 +218,7 @@ import {
 	restoreNarratorsAfterPlannedUpdate,
 } from "./services/update-recovery-service";
 import { startWorkflowDispatch, stopWorkflowDispatch } from "./services/workflow-dispatch";
+import { startWorkflowSummaryQueue, stopWorkflowSummaryQueue } from "./services/workflow-summary";
 import {
 	drainNarratorWsReadTasks,
 	hasPendingNarratorWsReadTasks,
@@ -1394,7 +1395,11 @@ async function initializeDatabaseStartup(): Promise<void> {
 					.catch((err) =>
 						logger.warn("Startup task-notice wake reconciliation failed", { error: String(err) }),
 					);
-			if (httpLifecycle.accepting) startWorkflowDispatch(automaticResumeEnabled());
+			if (httpLifecycle.accepting) {
+				const resume = automaticResumeEnabled();
+				startWorkflowDispatch(resume);
+				startWorkflowSummaryQueue(resume);
+			}
 			const completions = recoveryHandles.flatMap((handle) => (handle ? [handle.completion] : []));
 			if (completions.length) startupReadiness.markRecovering();
 			else startupReadiness.markReady();
@@ -2035,6 +2040,7 @@ async function performGracefulShutdown(
 			stopNarratorRunAdmission,
 			stopRuntimePublications,
 			stopWorkflowDispatch,
+			stopWorkflowSummaryQueue,
 			stopInboxWakes,
 			stopBufferedFilePreparations,
 			stopOutlineLiveReplay,

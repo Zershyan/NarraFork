@@ -25,8 +25,7 @@ test("完整继承复用历史引用并为子会话的新消息保留独立序�
 	const target = await narratorService.create(
 		{ ownerUserId: userId },
 		{
-			inTransaction: (tx, child) =>
-				inheritWorkflowHistory(tx, snapshot, child.id, userId, "full", null),
+			inTransaction: (tx, child) => inheritWorkflowHistory(tx, snapshot, child.id, userId),
 		},
 	);
 	await narratorService.persistUserMessage(target.id, "新会话消息", [

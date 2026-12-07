@@ -7,6 +7,7 @@ import type {
 	WorkflowGraph,
 	WorkflowGraphMutation,
 	WorkflowNode,
+	WorkflowSummaryState,
 	WorkflowWorktreeInput,
 } from "@shared/workflow";
 import puppeteer, { type Browser, type Page } from "puppeteer-core";
@@ -17,16 +18,19 @@ const root: WorkflowNode = {
 	id: "root",
 	title: longTitle,
 	role: "root",
+	model: "openai:root-model",
 	status: "idle",
 	branch: "main",
 	x: 0,
 	y: 0,
 	available: true,
 };
+const emptyRoot: WorkflowNode = { ...root, id: "root-empty", title: "Workflow with no children" };
 const child: WorkflowNode = {
 	id: "child",
 	title: "Worker session",
 	role: "worktree",
+	model: "openai:base-model",
 	status: "idle",
 	branch: "feature/full-branch",
 	x: 300,
@@ -80,6 +84,7 @@ const executablePath =
 let browser: Browser | undefined;
 let server: ReturnType<typeof Bun.serve> | undefined;
 let current: WorkflowGraph;
+let summary: WorkflowSummaryState | null;
 const requests: { pathname: string; body: unknown }[] = [];
 const locate = (page: Page, text: string, dialog = false) =>
 	page.locator(
@@ -117,11 +122,7 @@ beforeAll(async () => {
 			if (pathname === "/api/user-preferences/recent-tabs" && request.method === "GET") {
 				const items =
 					url.searchParams.get("section") === "work"
-						? [
-								root,
-								{ id: "root-empty", title: "Workflow with no children" },
-								{ id: "plain", title: "Ordinary session" },
-							].map((item) => ({
+						? [root, emptyRoot, { id: "plain", title: "Ordinary session" }].map((item) => ({
 								type: "narrator",
 								id: item.id,
 								title: item.title,
@@ -138,12 +139,37 @@ beforeAll(async () => {
 					parent: null,
 					sep: "/",
 				});
-			if (pathname.startsWith("/api/settings")) return Response.json({ agent: {}, paths: {} });
+			if (pathname.startsWith("/api/settings"))
+				return Response.json({
+					agent: {
+						defaultModel: root.model,
+						customModels: [{ value: "openai:manual-model", label: "Manual fixture model" }],
+					},
+					paths: {},
+				});
 			if (pathname === "/api/projects/resolve-directory")
 				return Response.json({ status: "not_git" });
 			if (pathname.startsWith("/api/workflows")) {
 				const body: unknown = request.body && (await request.json());
 				requests.push({ pathname, body });
+				if (pathname.endsWith("/summary/retry")) {
+					summary = { status: "succeeded", failure: null, canRetry: false, canSkip: false };
+					return Response.json({ summary });
+				}
+				if (pathname.endsWith("/summary")) return Response.json({ summary });
+				if (pathname.endsWith("/worktrees") && request.method === "POST") {
+					const input = body as WorkflowWorktreeInput;
+					current = {
+						...current,
+						revision: current.revision + 1,
+						nodes: [
+							...current.nodes,
+							{ ...child, id: "derived", title: input.branch, branch: input.branch, x: 600 },
+						],
+					};
+					summary = { status: "running", failure: null, canRetry: false, canSkip: true };
+					return Response.json({ ...current, createdId: "derived" });
+				}
 				if (pathname.endsWith("/navigation"))
 					return Response.json({
 						roots: [
@@ -154,8 +180,19 @@ beforeAll(async () => {
 									.filter((node) => node.id !== root.id)
 									.map(({ id, title, status }) => ({ id, title, status })),
 							},
-							{ id: "root-empty", canWrite: true, children: [] },
+							{ id: emptyRoot.id, canWrite: true, children: [] },
 						],
+					});
+				if (pathname === `/api/workflows/${emptyRoot.id}`)
+					return Response.json({
+						...graph(),
+						rootId: emptyRoot.id,
+						nodes: [emptyRoot],
+						archived: [],
+						types: [],
+						edges: [],
+						checks: [],
+						deliveries: [],
 					});
 				if (pathname.endsWith("/directory")) {
 					const { cwd } = body as { cwd: string };
@@ -223,6 +260,7 @@ beforeAll(async () => {
 	browser = await puppeteer.launch({
 		executablePath,
 		headless: true,
+		pipe: true,
 		args: [
 			"--no-sandbox",
 			...(executablePath.toLowerCase().endsWith("msedge.exe")
@@ -241,8 +279,10 @@ afterAll(async () => {
 async function fixture<T>(run: (page: Page) => Promise<T>) {
 	if (!browser || !server) throw new Error("Missing workflow fixture");
 	current = graph();
+	summary = null;
 	requests.length = 0;
-	const page = await browser.newPage();
+	const context = await browser.createBrowserContext();
+	const page = await context.newPage();
 	const errors: unknown[] = [];
 	page.on("pageerror", (error) => errors.push(error));
 	page.setDefaultTimeout(5000);
@@ -257,7 +297,7 @@ async function fixture<T>(run: (page: Page) => Promise<T>) {
 		const visible = await page.evaluate(() => document.body.innerText.slice(0, 500));
 		throw new Error(`Workflow fixture visible text: ${visible}`, { cause });
 	} finally {
-		await page.close();
+		await context.close();
 	}
 }
 
@@ -414,36 +454,42 @@ test(
 			const header = "[data-narrator-header-layout]";
 			const control = "[data-workflow-view-control]";
 			const assertRow = async (expectTools: boolean) => {
-				await page.waitForSelector(`${header}[data-nf-titlebar-row] ${control}`);
-				const actual = await page.$eval(`${header}[data-nf-titlebar-row]`, (row) => {
-					const title = row.querySelector("[data-header-title-slot]");
-					const switcher = row.querySelector("[data-workflow-view-control]");
-					const tool = row.querySelector("[data-chat-tool]")?.getBoundingClientRect();
-					if (!title || !switcher) throw new Error("Missing title or workflow view switcher");
-					const dragRect = row.getBoundingClientRect();
-					const left = title.getBoundingClientRect();
-					const right = switcher.getBoundingClientRect();
-					const region = (element: Element) =>
-						getComputedStyle(element).getPropertyValue("-webkit-app-region");
-					return {
-						rows: document.querySelectorAll("[data-workflow-view] [data-narrator-header-layout]")
-							.length,
-						controls: document.querySelectorAll("[data-workflow-view-control]").length,
-						adjacent: title.nextElementSibling === switcher && right.left - left.right === 8,
-						inRow:
-							right.top >= dragRect.top &&
-							right.bottom <= dragRect.bottom &&
-							right.right <= innerWidth - 140,
-						rowDrags: region(row) === "drag",
-						controlDoesNotDrag: region(switcher) === "no-drag",
-						toolsAfterControl: !!tool && right.right <= tool.left,
-					};
-				});
-				expect(actual).toEqual({
+				const actual = await page.waitForFunction(
+					(selector, control) => {
+						const row = document.querySelector(selector);
+						const title = row?.querySelector("[data-header-title-slot]");
+						const switcher = row?.querySelector(control);
+						const tool = row?.querySelector("[data-chat-tool]")?.getBoundingClientRect();
+						if (!row || !title || !switcher) return false;
+						const dragRect = row.getBoundingClientRect();
+						const left = title.getBoundingClientRect();
+						const right = switcher.getBoundingClientRect();
+						if (
+							right.top < dragRect.top ||
+							right.bottom > dragRect.bottom ||
+							right.right > innerWidth - 140
+						)
+							return false;
+						const region = (element: Element) =>
+							getComputedStyle(element).getPropertyValue("-webkit-app-region");
+						return {
+							rows: document.querySelectorAll("[data-workflow-view] [data-narrator-header-layout]")
+								.length,
+							controls: document.querySelectorAll(control).length,
+							adjacent: title.nextElementSibling === switcher && right.left - left.right === 8,
+							rowDrags: region(row) === "drag",
+							controlDoesNotDrag: region(switcher) === "no-drag",
+							toolsAfterControl: !!tool && right.right <= tool.left,
+						};
+					},
+					{},
+					`${header}[data-nf-titlebar-row]`,
+					control,
+				);
+				expect(await actual.jsonValue()).toEqual({
 					rows: 1,
 					controls: 1,
 					adjacent: true,
-					inRow: true,
 					rowDrags: true,
 					controlDoesNotDrag: true,
 					toolsAfterControl: expectTools,
@@ -463,7 +509,7 @@ test(
 			await page.waitForSelector('[data-workflow-view-control="compact"]');
 			await assertRow(true);
 			await clickView(page, "graph");
-			expect(new URL(page.url()).searchParams.has("workflowView")).toBe(false);
+			expect(new URL(page.url()).searchParams.get("workflowView")).toBe("graph");
 			await page.goto(new URL("/narrators/root?workflowView=session", page.url()).href);
 			await visibleView(page, "session");
 			await page.reload();
@@ -475,6 +521,34 @@ test(
 	30_000,
 );
 
+test(
+	"工作流各自记住视图，显式链接不改写已记住的布局",
+	async () =>
+		fixture(async (page) => {
+			const first = `${rootRow} .mantine-NavLink-root`;
+			const second = `[data-tab-sort-id="narrator:${emptyRoot.id}"] .mantine-NavLink-root`;
+			await visibleView(page, "graph");
+			await clickView(page, "split");
+			await page.click(second);
+			await page.waitForSelector(`[data-workflow-card="${emptyRoot.id}"]`);
+			await visibleView(page, "graph");
+			await clickView(page, "session");
+			await page.click(first);
+			await visibleView(page, "split");
+			expect(new URL(page.url()).searchParams.has("workflowView")).toBe(false);
+			await page.reload();
+			await visibleView(page, "split");
+
+			await page.goto(new URL("/narrators/root?workflowView=graph", page.url()).href);
+			await visibleView(page, "graph");
+			await page.click(second);
+			await visibleView(page, "session");
+			await page.waitForSelector(`[data-chat-probe="${emptyRoot.id}"]`);
+			await page.click(first);
+			await visibleView(page, "split");
+		}),
+	30_000,
+);
 test(
 	"graph and split modes retain the viewport, edit individual directions, and guard archived deletion",
 	async () =>
@@ -638,11 +712,31 @@ test(
 );
 
 test(
-	"creating a worktree from a card submits its source and explicit inheritance settings",
+	"a derived worktree shows the inherited model, restores the manual choice, and retries its summary in the new session",
 	async () =>
 		fixture(async (page) => {
 			await visibleView(page, "graph");
+			const layoutKey = `narrafork_workflow_view:${JSON.stringify(["fixture-user", "root"])}`;
+			await page.evaluate((key) => localStorage.setItem(key, "graph"), layoutKey);
+			const field = (label: string) =>
+				`xpath///input[@id=//label[normalize-space(text())=${JSON.stringify(label)}]/@for]`;
+			const inherit = () =>
+				page.locator('xpath///label[normalize-space(.)="Inherit model settings"]').click();
+			const modelField = field("Model");
+			const model = async () => {
+				const handle = await page.waitForSelector(modelField);
+				if (!handle) throw new Error("Missing worktree model picker");
+				return handle.evaluate((element) => {
+					const input = element as HTMLInputElement;
+					return { value: input.value, disabled: input.disabled };
+				});
+			};
 			await page.waitForSelector('[data-workflow-card="child"]');
+			await locate(page, "New worktree").click();
+			await inherit();
+			expect(await model()).toEqual({ value: root.model, disabled: true });
+			await locate(page, "Cancel", true).click();
+			await page.waitForSelector('[role="dialog"]', { hidden: true });
 			await page.click(
 				'[data-workflow-card="child"] button[aria-label="Actions for Worker session"]',
 			);
@@ -651,21 +745,37 @@ test(
 					'xpath///*[@role="menuitem"][normalize-space(.)="Create worktree from this session"]',
 				)
 				.click();
+			await page.locator(field("New branch name")).fill("feature/derived");
+			await page.locator(modelField).click();
 			await page
-				.locator('xpath///input[@id=//label[normalize-space(text())="New branch name"]/@for]')
-				.fill("feature/derived");
-			await page.locator('xpath///label[normalize-space(.)="Inherit model settings"]').click();
+				.locator('xpath///*[@role="option"][normalize-space(.)="Manual fixture model"]')
+				.click();
+			await inherit();
+			expect(await model()).toEqual({ value: child.model, disabled: true });
+			await inherit();
+			expect(await model()).toEqual({ value: "Manual fixture model", disabled: false });
+			await page.locator(field("Conversation context")).click();
+			await page.locator('xpath///*[@role="option"][normalize-space(.)="Summary"]').click();
 			await locate(page, "New worktree", true).click();
 			await page.waitForSelector('[role="dialog"]', { hidden: true });
-			const input = requests.find((entry) => entry.pathname.endsWith("/worktrees"))
-				?.body as WorkflowWorktreeInput;
-			expect(input).toMatchObject({
+			await visibleView(page, "split");
+			await page.waitForSelector('[data-chat-probe="derived"]');
+			await page.locator('::-p-text("Generating the source session summary…")').wait();
+			expect(await page.evaluate((key) => localStorage.getItem(key), layoutKey)).toBe("graph");
+			expect(requests.find((entry) => entry.pathname.endsWith("/worktrees"))?.body).toMatchObject({
 				branch: "feature/derived",
 				sourceId: "child",
-				inheritContext: "fresh",
-				inheritModel: true,
-				inheritPrompt: false,
+				inheritContext: "compressed",
+				inheritModel: false,
+				model: "openai:manual-model",
 			});
+			summary = { status: "failed", failure: "timeout", canRetry: true, canSkip: true };
+			await page
+				.locator('::-p-text("The summary request timed out. The worktree is ready to use.")')
+				.wait();
+			await locate(page, "Retry summary").click();
+			await page.locator('::-p-text("The summary was added to this session")').wait();
+			expect(requests.filter((entry) => entry.pathname.endsWith("/worktrees"))).toHaveLength(1);
 		}),
 	25_000,
 );

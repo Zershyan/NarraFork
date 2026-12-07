@@ -1,11 +1,20 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
+import type { WorkflowGraph } from "@shared/workflow";
 import { eq } from "drizzle-orm";
 import { db } from "../db";
-import { narrators, users, workflowMembers } from "../db/schema";
+import {
+	narratorMessageRefs,
+	narrators,
+	users,
+	workflowContextSummaries,
+	workflowMembers,
+} from "../db/schema";
+import * as agent from "../lib/agent";
 import { generateId } from "../lib/id";
 import { safeSpawn } from "../lib/spawn";
+import { drainCommunicationWork } from "./agent-runtime/async-work";
 import { transitionNarratorArchiveGroup } from "./narrator-archive";
 import { listCommunicationTargets } from "./narrator-communication/reader";
 import { communicationReachableTx } from "./narrator-communication/store";
@@ -22,6 +31,12 @@ import {
 	createWorkflow,
 	refreshWorkflow,
 } from "./workflow-service";
+import {
+	changeWorkflowSummary,
+	readWorkflowSummary,
+	startWorkflowSummaryQueue,
+	stopWorkflowSummaryQueue,
+} from "./workflow-summary";
 
 const signal = () => AbortSignal.timeout(20_000);
 const workspaceDir = join(process.cwd(), ".narrafork");
@@ -70,8 +85,27 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+	stopWorkflowSummaryQueue();
+	await drainCommunicationWork();
 	if (parent) await rm(parent, { recursive: true, force: true });
 });
+
+const summaryState = (rootId: string, childId: string) =>
+	readWorkflowSummary(rootId, childId, actor);
+const summaryRefs = (childId: string) =>
+	db.select().from(narratorMessageRefs).where(eq(narratorMessageRefs.narratorId, childId)).all();
+const say = (id: string, text: string) =>
+	narratorService.persistUserMessage(id, text, [{ type: "text", text }]);
+
+async function waitForSummary(rootId: string, childId: string, status: "succeeded" | "failed") {
+	const deadline = Date.now() + 5_000;
+	while (Date.now() < deadline) {
+		const state = summaryState(rootId, childId);
+		if (state?.status === status) return state;
+		await Bun.sleep(20);
+	}
+	throw new Error(`摘要没有进入 ${status}：${JSON.stringify(summaryState(rootId, childId))}`);
+}
 
 describe("工作流 Git 生命周期", () => {
 	test("目录规则只接受空目录配地址或现有 Git 根", async () => {
@@ -168,6 +202,202 @@ describe("工作流 Git 生命周期", () => {
 		expect(row).toEqual({ cwd: await realpath(moved), revision: 1 });
 	}, 25_000);
 
+	test("派生不等待模型，独立请求使用手选模型并只写入一次摘要", async () => {
+		const root = await createWorkflow({ cwd: repoPath, requestId: generateId() }, actor, signal());
+		await say(root.id, "来源会话中的原始消息");
+		const input = {
+			branch: "派生-摘要",
+			requestId: generateId(),
+			inheritContext: "compressed" as const,
+			model: "openai:chosen-worktree-model",
+		};
+		const generation = Promise.withResolvers<{ text: string }>();
+		const started = Promise.withResolvers<AbortSignal | undefined>();
+		const summarize = spyOn(agent, "summaryGenerate").mockImplementation(
+			(_text, _prompt, _tracking, modelSignal) => {
+				started.resolve(modelSignal);
+				return generation.promise;
+			},
+		);
+		try {
+			startWorkflowSummaryQueue(true);
+			const request = new AbortController();
+			const added = await addWorkflowWorktree(root.id, input, actor, request.signal);
+			const id = added.createdId;
+			request.abort();
+			expect(added.nodes).toContainEqual(
+				expect.objectContaining({ id, branch: input.branch, model: input.model }),
+			);
+			expect(await git(repoPath, "branch", "--list", input.branch)).toContain(input.branch);
+			const modelSignal = await started.promise;
+			expect(modelSignal?.aborted).toBe(false);
+			expect(summaryState(root.id, id)?.status).toBe("running");
+			expect(summaryRefs(id)).toEqual([]);
+			expect((await addWorkflowWorktree(root.id, input, actor, signal())).createdId).toBe(id);
+			expect(summarize.mock.calls[0]?.[0]).toContain("来源会话中的原始消息");
+			expect(summarize.mock.calls[0]?.[2]).toMatchObject({ narratorId: id, userId: actor.userId });
+			expect(summarize.mock.calls[0]?.[5]).toBe(input.model);
+			generation.resolve({ text: "项目上下文摘要" });
+			await waitForSummary(root.id, id, "succeeded");
+			expect(summarize).toHaveBeenCalledTimes(1);
+			expect(summaryRefs(id)).toEqual([expect.objectContaining({ isCompact: 1 })]);
+			expect(await narratorService.getById(id)).toMatchObject({
+				contextSummary: "项目上下文摘要",
+				messageVersion: 1,
+			});
+		} finally {
+			generation.resolve({ text: "完成" });
+			summarize.mockRestore();
+		}
+	}, 25_000);
+
+	test("恢复工作树发布后用基会话模型生成，超时后在同一会话重试", async () => {
+		const inherited = "openai:source-worktree-model";
+		const root = await createWorkflow(
+			{ cwd: repoPath, requestId: generateId(), model: inherited },
+			actor,
+			signal(),
+		);
+		await say(root.id, "已有消息");
+		const input = {
+			branch: "recover-summary",
+			requestId: generateId(),
+			inheritContext: "compressed" as const,
+			inheritModel: true,
+			model: "openai:ignored",
+		};
+		const summarize = spyOn(agent, "summaryGenerate")
+			.mockRejectedValueOnce(new DOMException("摘要超时", "TimeoutError"))
+			.mockResolvedValue({ text: "模拟会话摘要" });
+		const publish = spyOn(narratorService, "create").mockRejectedValueOnce(new Error("发布中断"));
+		try {
+			startWorkflowSummaryQueue(true);
+			await expect(addWorkflowWorktree(root.id, input, actor, signal())).rejects.toThrow(
+				"发布中断",
+			);
+			expect(summarize).not.toHaveBeenCalled();
+			const checkouts = await git(repoPath, "worktree", "list", "--porcelain");
+			const { createdId } = await addWorkflowWorktree(root.id, input, actor, signal());
+			expect(await waitForSummary(root.id, createdId, "failed")).toMatchObject({
+				failure: "timeout",
+				canRetry: true,
+			});
+			expect(await narratorService.getById(createdId)).toMatchObject({
+				model: inherited,
+				contextSummary: null,
+			});
+			await say(root.id, "首次失败后才发送的消息");
+			expect(changeWorkflowSummary(root.id, createdId, actor, "retry").status).toBe("pending");
+			await waitForSummary(root.id, createdId, "succeeded");
+			expect(summarize.mock.calls.map((call) => call[5])).toEqual([inherited, inherited]);
+			expect(summarize.mock.calls[1]?.[0]).toContain("首次失败后才发送的消息");
+			expect(await git(repoPath, "worktree", "list", "--porcelain")).toBe(checkouts);
+		} finally {
+			publish.mockRestore();
+			summarize.mockRestore();
+		}
+	}, 25_000);
+
+	test("重启不重发已认领的摘要，也可关闭旧任务的自动恢复", async () => {
+		const root = await createWorkflow({ cwd: repoPath, requestId: generateId() }, actor, signal());
+		await say(root.id, "恢复场景");
+		const create = (branch: string) =>
+			addWorkflowWorktree(
+				root.id,
+				{
+					branch,
+					requestId: generateId(),
+					inheritContext: "compressed",
+					model: "openai:restart-model",
+				},
+				actor,
+				signal(),
+			);
+		const running = await create("running-summary");
+		const pending = await create("pending-summary");
+		db.update(workflowContextSummaries)
+			.set({ status: "running", attempt: 1, queueEpoch: "previous-run" })
+			.where(eq(workflowContextSummaries.targetId, running.createdId))
+			.run();
+		db.update(workflowContextSummaries)
+			.set({ queueEpoch: "previous-run" })
+			.where(eq(workflowContextSummaries.targetId, pending.createdId))
+			.run();
+		const summarize = spyOn(agent, "summaryGenerate").mockResolvedValue({ text: "手动重试摘要" });
+		try {
+			startWorkflowSummaryQueue(false);
+			for (const { createdId } of [running, pending]) {
+				expect(await waitForSummary(root.id, createdId, "failed")).toMatchObject({
+					failure: "interrupted",
+					canRetry: true,
+				});
+			}
+			expect(summarize).not.toHaveBeenCalled();
+			const fresh = await create("fresh-after-restart");
+			await waitForSummary(root.id, fresh.createdId, "succeeded");
+			changeWorkflowSummary(root.id, running.createdId, actor, "retry");
+			await waitForSummary(root.id, running.createdId, "succeeded");
+			expect(summarize).toHaveBeenCalledTimes(2);
+		} finally {
+			summarize.mockRestore();
+		}
+	}, 25_000);
+
+	test("目标已开始聊天、摘要被跳过或来源权限被撤回时拒绝迟到结果", async () => {
+		const root = await createWorkflow({ cwd: repoPath, requestId: generateId() }, actor, signal());
+		const base = await addWorkflowWorktree(
+			root.id,
+			{ branch: "base-summary", requestId: generateId() },
+			actor,
+			signal(),
+		);
+		await say(base.createdId, "只授权给当事人的原始信息");
+		startWorkflowSummaryQueue(true);
+		for (const guard of ["target_changed", "skipped", "unavailable"] as const) {
+			const reply = Promise.withResolvers<{ text: string }>();
+			const started = Promise.withResolvers<void>();
+			const summarize = spyOn(agent, "summaryGenerate").mockImplementation(() => {
+				started.resolve();
+				return reply.promise;
+			});
+			try {
+				const { createdId } = await addWorkflowWorktree(
+					root.id,
+					{
+						branch: `guard-${guard}`,
+						sourceId: base.createdId,
+						requestId: generateId(),
+						model: "openai:guard-model",
+						inheritContext: "compressed",
+					},
+					actor,
+					signal(),
+				);
+				await started.promise;
+				if (guard === "target_changed") await say(createdId, "我的第一条消息");
+				if (guard === "skipped")
+					expect(changeWorkflowSummary(root.id, createdId, actor, "skip").status).toBe("skipped");
+				if (guard === "unavailable")
+					db.update(narrators)
+						.set({ ownerUserId: null })
+						.where(eq(narrators.id, base.createdId))
+						.run();
+				reply.resolve({ text: "不应被写入的迟到结果" });
+				if (guard !== "skipped") {
+					expect(await waitForSummary(root.id, createdId, "failed")).toMatchObject({
+						failure: guard,
+						canRetry: false,
+					});
+				}
+				await drainCommunicationWork();
+				expect(await narratorService.getById(createdId)).toMatchObject({ contextSummary: null });
+				expect(summaryRefs(createdId).every((ref) => !ref.isCompact)).toBe(true);
+			} finally {
+				reply.resolve({ text: "完成" });
+				summarize.mockRestore();
+			}
+		}
+	}, 30_000);
 	test("建支、禁止独立删除、允许仓库上层目录有会话时归档，脏目录拒删并保留分支", async () => {
 		const now = new Date().toISOString();
 		db.insert(narrators)
@@ -277,7 +507,7 @@ describe("工作流 Git 生命周期", () => {
 			actor,
 			signal(),
 		);
-		let graph = await addWorkflowWorktree(
+		let graph: WorkflowGraph = await addWorkflowWorktree(
 			root.id,
 			{ branch: "second", requestId: generateId() },
 			actor,

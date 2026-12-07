@@ -29,6 +29,7 @@ import {
 } from "./interaction/use-status-bar-props";
 import { useNarratorPanelCompact } from "./panels/compact-context";
 import { PermissionRulePolicySync } from "./permission/PermissionRuleResultNotice";
+import { WorkflowSummaryNotice } from "./workflow/WorkflowSummaryNotice";
 
 /**
  * Context shared by several of the interaction area's sub-regions (status bar,
@@ -63,6 +64,7 @@ export interface NarratorInteractionAreaProps {
 	 * team coordinator whose project the viewer only reads (messaging it needs project write).
 	 */
 	readOnlyReason?: "teamProject";
+	workflowSummaryRootId?: string;
 
 	// ── Attachments ──
 	// imagePreviewUrls, formatFileSize and openImageViewer are no longer passed in:
@@ -357,6 +359,13 @@ function NarratorEditableInteractionArea(props: NarratorInteractionAreaProps) {
 
 			{/* Upload / send progress while attachments upload. */}
 			<UploadProgressBar sendingState={props.sendingState} cancelSending={props.cancelSending} />
+			{!props.common.isWorkspacePreview && props.workflowSummaryRootId && (
+				<WorkflowSummaryNotice
+					key={props.common.narratorId}
+					rootId={props.workflowSummaryRootId}
+					childId={props.common.narratorId}
+				/>
+			)}
 			{/* Input */}
 			{props.common.isWorkspacePreview ? null : props.readOnly ? (
 				<ReadOnlyComposerNotice

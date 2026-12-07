@@ -2197,6 +2197,7 @@ export async function clearData(target: ClearTarget): Promise<ClearResult> {
 				sqlite.run(`DELETE FROM team_work_items`);
 				sqlite.run(`DELETE FROM project_teams`);
 				// 工作流记录只在本机有效；清空会话不改动磁盘上的工作树。
+				sqlite.run(`DELETE FROM workflow_context_summaries`);
 				sqlite.run(`DELETE FROM workflow_operations`);
 				sqlite.run(`DELETE FROM workflows`);
 				// Exact peers first, then inheritance nodes; never reconnect children during clear.

@@ -35,6 +35,7 @@ export const workflowWorktreeSchema = z.strictObject({
 	branch: z.string().trim().max(GIT_BRANCH_NAME_MAX).refine(isValidGitBranchName),
 	sourceId: id.optional(),
 	inheritContext: z.enum(["fresh", "compressed", "full"]).optional(),
+	model: workflowCreateSchema.shape.model,
 	inheritModel: z.boolean().optional(),
 	inheritPrompt: z.boolean().optional(),
 	position: position.optional(),

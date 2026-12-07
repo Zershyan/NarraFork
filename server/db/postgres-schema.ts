@@ -1124,6 +1124,37 @@ export const workflowMembers = pgTable(
 	],
 );
 
+export const workflowContextSummaries = pgTable(
+	"workflow_context_summaries",
+	{
+		targetId: text("target_id").primaryKey().notNull(),
+		sourceId: text("source_id"),
+		actorId: text("actor_id").notNull(),
+		sourceVersion: integer("source_version").notNull(),
+		targetVersion: integer("target_version").notNull(),
+		model: text("model").notNull(),
+		status: text("status").notNull().default("pending"),
+		failure: text("failure"),
+		attempt: integer("attempt").notNull().default(0),
+		queueEpoch: text("queue_epoch").notNull(),
+		queuedAt: text("queued_at").notNull(),
+	},
+	(table) => [
+		index("idx_workflow_context_summary_queue").on(table.status, table.queuedAt, table.targetId),
+		index("idx_workflow_context_summary_source").on(table.sourceId),
+		foreignKey({
+			name: "workflow_context_summaries_target_id_workflow_mem_2404e0d27c_fk",
+			columns: [table.targetId],
+			foreignColumns: [workflowMembers.narratorId],
+		}).onDelete("cascade"),
+		foreignKey({
+			name: "workflow_context_summaries_source_id_workflow_mem_be61e2142e_fk",
+			columns: [table.sourceId],
+			foreignColumns: [workflowMembers.narratorId],
+		}).onDelete("set null"),
+	],
+);
+
 export const workflowEdgeTypes = pgTable(
 	"workflow_edge_types",
 	{
@@ -4915,8 +4946,8 @@ export const teamWorkEvents = pgTable(
 );
 // biome-ignore format: coverage is parsed as strict JSON by parity tooling.
 export const POSTGRES_SCHEMA_COVERAGE = {
-  "tableCount": 160,
-  "columnCount": 2051,
+  "tableCount": 161,
+  "columnCount": 2062,
   "tables": [
     {
       "exportName": "permissionRuleRequests",
@@ -11181,6 +11212,152 @@ export const POSTGRES_SCHEMA_COVERAGE = {
           "columns": [
             "rootId",
             "state"
+          ],
+          "unique": false
+        }
+      ],
+      "checks": [],
+      "checkDefinitions": [],
+      "foreignKeys": [],
+      "uniqueConstraints": [],
+      "primaryKeys": []
+    },
+    {
+      "exportName": "workflowContextSummaries",
+      "name": "workflow_context_summaries",
+      "columns": [
+        {
+          "property": "targetId",
+          "name": "target_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": true,
+          "unique": false,
+          "references": {
+            "table": "workflowMembers",
+            "column": "narratorId",
+            "onDelete": "cascade",
+            "constraintName": "workflow_context_summaries_target_id_workflow_mem_2404e0d27c_fk"
+          },
+          "emitAsTableConstraint": true
+        },
+        {
+          "property": "sourceId",
+          "name": "source_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": false,
+          "primary": false,
+          "unique": false,
+          "references": {
+            "table": "workflowMembers",
+            "column": "narratorId",
+            "onDelete": "set null",
+            "constraintName": "workflow_context_summaries_source_id_workflow_mem_be61e2142e_fk"
+          },
+          "emitAsTableConstraint": true
+        },
+        {
+          "property": "actorId",
+          "name": "actor_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "sourceVersion",
+          "name": "source_version",
+          "kind": "integer",
+          "pgType": "integer",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "targetVersion",
+          "name": "target_version",
+          "kind": "integer",
+          "pgType": "integer",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "model",
+          "name": "model",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "status",
+          "name": "status",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false,
+          "defaultValue": "\"pending\"",
+          "defaultExpression": "\"pending\""
+        },
+        {
+          "property": "failure",
+          "name": "failure",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": false,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "attempt",
+          "name": "attempt",
+          "kind": "integer",
+          "pgType": "integer",
+          "notNull": true,
+          "primary": false,
+          "unique": false,
+          "defaultValue": "0",
+          "defaultExpression": "0"
+        },
+        {
+          "property": "queueEpoch",
+          "name": "queue_epoch",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "queuedAt",
+          "name": "queued_at",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_workflow_context_summary_queue",
+          "columns": [
+            "status",
+            "queuedAt",
+            "targetId"
+          ],
+          "unique": false
+        },
+        {
+          "name": "idx_workflow_context_summary_source",
+          "columns": [
+            "sourceId"
           ],
           "unique": false
         }

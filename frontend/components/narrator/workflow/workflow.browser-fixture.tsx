@@ -20,8 +20,8 @@ import { getRecentTabsScope } from "../../../lib/recent-tabs-owner";
 import { useWcoTitlebarRows } from "../../../lib/wco-titlebar";
 import {
 	readWorkflowView,
+	rememberWorkflowView,
 	type WorkflowView,
-	workflowViewSearchValue,
 } from "../../../lib/workflow-ui";
 import common from "../../../locales/en/common.json";
 import errors from "../../../locales/en/errors.json";
@@ -33,6 +33,7 @@ import { RecentTabList } from "../../nav/RecentTabs";
 import { CreateNarratorModal } from "../CreateNarratorModal";
 import { NarratorHeaderLayout } from "../header/NarratorHeaderLayout";
 import { NarratorPanelHeaderTitle } from "../header/NarratorPanelHeaderTitle";
+import { WorkflowSummaryNotice } from "./WorkflowSummaryNotice";
 import {
 	WORKFLOW_VIEW_WIDTHS,
 	WorkflowViewControl,
@@ -53,19 +54,29 @@ function FixturePage() {
 	const scope = getRecentTabsScope();
 	if (!scope) throw new Error("Missing workflow fixture scope");
 	const { narratorId } = useParams({ strict: false });
-	const view = readWorkflowView((useLocation().search as { workflowView?: unknown }).workflowView);
+	const id = narratorId ?? "root";
+	const rootId = id === "plain" ? undefined : id === "root-empty" ? id : "root";
+	const view = readWorkflowView(
+		(useLocation().search as { workflowView?: unknown }).workflowView,
+		scope.userId,
+		rootId,
+	);
 	const navigate = useNavigate();
 	const [createOpened, setCreateOpened] = useState(false);
-	const id = narratorId ?? "root";
 	const titlebarRef = useWcoTitlebarRows(id !== "plain");
 	const [headerDrags, setHeaderDrags] = useState(0);
-	const onView = (view: WorkflowView) =>
+	const rememberView = (view: WorkflowView) => {
+		if (rootId) rememberWorkflowView(scope.userId, rootId, view);
+	};
+	const onView = (view: WorkflowView) => {
+		rememberView(view);
 		void navigate({
 			to: "/narrators/$narratorId",
 			params: { narratorId: id },
-			search: (previous) => ({ ...previous, workflowView: workflowViewSearchValue(view) }),
+			search: (previous) => ({ ...previous, workflowView: view }),
 			replace: true,
 		});
+	};
 	return (
 		<div className="fixture-shell">
 			<aside>
@@ -73,21 +84,23 @@ function FixturePage() {
 				<RecentTabList filter="narrator" />
 			</aside>
 			<main className="fixture-main" data-header-drags={headerDrags}>
-				{id === "plain" ? (
+				{!rootId ? (
 					<div data-chat-probe={id}>Chat: {id}</div>
 				) : (
 					<WorkflowViewFrame
-						rootId="root"
+						key={rootId}
+						rootId={rootId}
 						scope={scope}
 						narratorId={id}
 						view={view}
-						onOpenSession={(narratorId) =>
+						onOpenSession={(narratorId, _, options) => {
+							if (options?.rememberLayout !== false) rememberView("split");
 							void navigate({
 								to: "/narrators/$narratorId",
 								params: { narratorId },
 								search: { workflowView: "split" },
-							})
-						}
+							});
+						}}
 						titlebarRef={titlebarRef}
 						graphHeader={
 							<WorkflowGraphHeader
@@ -137,6 +150,7 @@ function FixturePage() {
 							)}
 						</NarratorHeaderLayout>
 						<div data-chat-probe={id}>Chat: {id}</div>
+						{id === "derived" && <WorkflowSummaryNotice rootId={rootId} childId={id} />}
 					</WorkflowViewFrame>
 				)}
 			</main>

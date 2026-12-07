@@ -133,6 +133,7 @@ export interface NarratorPanelSnapshot {
 	effectiveFastMode?: boolean;
 	fastModeSource?: import("../../lib/api/narrators").FastModeSource;
 	fastModeSourceNarratorId?: string | null;
+	workflow?: import("@shared/workflow").WorkflowMembership | null;
 	variant?: string | null;
 	type?: string | null;
 	turnStartedAt?: string | null;

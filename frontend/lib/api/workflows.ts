@@ -5,11 +5,15 @@ import type {
 	WorkflowGraph,
 	WorkflowGraphMutation,
 	WorkflowNavigationRoot,
+	WorkflowSummaryState,
 	WorkflowWorktreeInput,
+	WorkflowWorktreeResult,
 } from "@shared/workflow";
 import { request } from "./client";
 
 const rootPath = (rootId: string) => `/workflows/${encodeURIComponent(rootId)}`;
+const summaryPath = (rootId: string, childId: string) =>
+	`${rootPath(rootId)}/worktrees/${encodeURIComponent(childId)}/summary`;
 const graphMaxBytes = 4 * 1024 * 1024;
 
 export type WorkflowAction =
@@ -40,6 +44,16 @@ export const workflowsApi = {
 			signal,
 			maxResponseBytes: graphMaxBytes,
 		}),
+	summary: (rootId: string, childId: string, signal: AbortSignal) =>
+		request<{ summary: WorkflowSummaryState | null }>(summaryPath(rootId, childId), {
+			signal,
+			maxResponseBytes: 4096,
+		}),
+	changeSummary: (rootId: string, childId: string, action: "retry" | "skip") =>
+		request<{ summary: WorkflowSummaryState }>(`${summaryPath(rootId, childId)}/${action}`, {
+			method: "POST",
+			maxResponseBytes: 4096,
+		}),
 	action: (rootId: string, action: WorkflowAction) => {
 		const root = rootPath(rootId);
 		switch (action.kind) {
@@ -55,7 +69,7 @@ export const workflowsApi = {
 					maxResponseBytes: graphMaxBytes,
 				});
 			case "worktree":
-				return request<WorkflowGraph>(`${root}/worktrees`, {
+				return request<WorkflowWorktreeResult>(`${root}/worktrees`, {
 					method: "POST",
 					body: JSON.stringify(action.input),
 					maxResponseBytes: graphMaxBytes,

@@ -1,5 +1,6 @@
 import { realpath } from "node:fs/promises";
 import { basename, join } from "node:path";
+import { FOLLOW_PARENT_MODEL } from "@shared/model-inheritance";
 import {
 	WORKFLOW_LIMITS as L,
 	WORKFLOW_ARCHIVE_DIR,
@@ -8,15 +9,15 @@ import {
 	type WorkflowCreateResult,
 	type WorkflowDirectoryState,
 	type WorkflowWorktreeInput,
+	type WorkflowWorktreeResult,
 } from "@shared/workflow";
 import { and, eq, ne } from "drizzle-orm";
 import { db } from "../db";
-import { type narrators, workflowMembers, workflows } from "../db/schema";
+import { narrators, workflowMembers, workflows } from "../db/schema";
 import { localPathSemantics as paths } from "../lib/agent/execution/path-semantics";
 import { AppError, NotFoundError, ValidationError } from "../lib/errors";
 import { hotSafe } from "../lib/hot-safe";
 import { logger } from "../lib/logger";
-import { getUserLanguage } from "../lib/prompt-i18n";
 import { normalizeAutoModelValueForSave } from "../lib/settings";
 import { getExecutionOwner } from "./agent-runtime/ownership";
 import {
@@ -63,8 +64,9 @@ import {
 	assertWorkflowMemberTx,
 	readWorkflowGraph,
 	requireWorkflowBackend,
+	workflowSourceModelOf,
 } from "./workflow-graph";
-import { inheritWorkflowHistory, summarizeWorkflowHistory } from "./workflow-history";
+import { inheritWorkflowHistory } from "./workflow-history";
 import { bumpWorkflowEdges } from "./workflow-membership";
 import {
 	claimWorkflowOperation,
@@ -75,6 +77,7 @@ import {
 	workflowRequestFailed,
 	workflowUnknown,
 } from "./workflow-operations";
+import { enqueueWorkflowSummary, wakeWorkflowSummaryQueue } from "./workflow-summary";
 import { withWorkspaceRepositoryLock } from "./workspace-context-service";
 import { revalidateLifecycleTarget, withLifecycleContext } from "./worktree-lifecycle-guard";
 
@@ -339,9 +342,9 @@ async function createChild(input: {
 	requestId?: string;
 	source?: Narrator;
 	inheritContext?: WorkflowWorktreeInput["inheritContext"];
+	model?: string;
 	inheritModel?: boolean;
 	inheritPrompt?: boolean;
-	summary?: string | null;
 	signal: AbortSignal;
 	discovery?: boolean;
 }) {
@@ -354,7 +357,7 @@ async function createChild(input: {
 			ownerUserId: input.discovery ? (root.ownerUserId ?? actor.userId) : actor.userId,
 			visibility: "private",
 			writeAudience: "owner",
-			model: input.inheritModel ? (source?.model ?? undefined) : undefined,
+			model: input.model,
 			reasoningEffort: input.inheritModel ? source?.reasoningEffort : undefined,
 			fastModeOverride: input.inheritModel ? source?.fastModeOverride : undefined,
 			systemPrompt: input.inheritPrompt ? (source?.systemPrompt ?? undefined) : undefined,
@@ -369,15 +372,8 @@ async function createChild(input: {
 					assertCommunicationAccessTx(tx, source.id, principal, "write");
 					assertWorkflowMemberTx(tx, root.id, source.id, true);
 				}
-				if (source && input.inheritContext && input.inheritContext !== "fresh") {
-					inheritWorkflowHistory(
-						tx,
-						source,
-						row.id,
-						actor.userId,
-						input.inheritContext,
-						input.summary ?? null,
-					);
+				if (source && input.inheritContext === "full") {
+					inheritWorkflowHistory(tx, source, row.id, actor.userId);
 				}
 				tx.insert(workflowMembers)
 					.values({
@@ -390,6 +386,22 @@ async function createChild(input: {
 						...(input.position ?? defaultPosition(input.index)),
 					})
 					.run();
+				if (source && input.inheritContext === "compressed") {
+					const latest = tx
+						.select({ version: narrators.messageVersion })
+						.from(narrators)
+						.where(eq(narrators.id, source.id))
+						.get();
+					if (!latest) throw new NotFoundError("Narrator", source.id);
+					enqueueWorkflowSummary(tx, {
+						targetId: row.id,
+						sourceId: source.id,
+						actorId: actor.userId,
+						sourceVersion: latest.version,
+						targetVersion: row.messageVersion,
+						model: workflowSourceModelOf(row),
+					});
+				}
 				advanceWorkflowRevision(tx, root.id);
 				if (input.requestId) completeWorkflowOperation(tx, input.requestId, row.id);
 			},
@@ -570,18 +582,27 @@ export async function addWorkflowWorktree(
 	input: WorkflowWorktreeInput,
 	candidate: NarratorPrincipal,
 	signal: AbortSignal,
-) {
-	await withWorkflowRepository(rootId, candidate, signal, async (binding) => {
+): Promise<WorkflowWorktreeResult> {
+	const createdId = await withWorkflowRepository(rootId, candidate, signal, async (binding) => {
 		const { actor, root, repo } = binding;
 		const sourceId = input.sourceId ?? root.id;
 		const proposal = workflowProposal([rootId, input]);
 		const known = getWorkflowOperation(input.requestId, actor.userId, rootId, "add", proposal);
-		if (known?.state === "succeeded") return;
+		if (known?.state === "succeeded") {
+			if (!known.resultId) throw workflowUnknown();
+			return known.resultId;
+		}
 		if (known?.state === "failed") throw workflowRequestFailed();
-		await withNarratorMutationAdmission(
+		return withNarratorMutationAdmission(
 			sourceId,
 			async () => {
 				const source = await loadNarratorForAccess(sourceId, actor, "write", { signal });
+				const model = input.inheritModel
+					? workflowSourceModelOf(source)
+					: normalizeAutoModelValueForSave(input.model);
+				if (model === FOLLOW_PARENT_MODEL) {
+					throw new ValidationError("Only subagents can follow a parent model");
+				}
 				const member = findMember(rootId, sourceId);
 				assertWorkflowMemberTx(db, rootId, sourceId, true);
 				if (!source.cwd || !paths.equals(source.cwd, member.path)) throw workflowUnknown();
@@ -613,21 +634,11 @@ export async function addWorkflowWorktree(
 					if (adopted) {
 						if (input.inheritContext && input.inheritContext !== "fresh") throw workflowUnknown();
 						completeWorkflowOperation(db, input.requestId, adopted.narratorId);
-						return;
+						return adopted.narratorId;
 					}
 					if (members.length >= L.members)
 						throw workflowConflict("Workflow member limit reached", "WORKFLOW_LIMIT");
-					if (input.inheritContext === "full" || input.inheritContext === "compressed")
-						requireIdle(source);
-					const summary =
-						input.inheritContext === "compressed"
-							? await summarizeWorkflowHistory(
-									source,
-									actor.userId,
-									await getUserLanguage(actor.userId),
-									signal,
-								)
-							: null;
+					if (input.inheritContext === "full") requireIdle(source);
 					const bound = await readWorkflowRepository(member.path, signal);
 					if (
 						!bound ||
@@ -647,7 +658,7 @@ export async function addWorkflowWorktree(
 								}),
 							signal,
 						));
-					await createChild({
+					const child = await createChild({
 						root,
 						checkout: created,
 						actor,
@@ -656,20 +667,40 @@ export async function addWorkflowWorktree(
 						requestId: input.requestId,
 						source,
 						inheritContext: input.inheritContext,
+						model,
 						inheritModel: input.inheritModel,
 						inheritPrompt: input.inheritPrompt,
-						summary,
 						signal,
 					});
+					return child.id;
 				} catch (error) {
 					failWorkflowOperation(input.requestId, potentialChange ? "unknown" : "failed");
+					if (
+						potentialChange &&
+						error instanceof AppError &&
+						error.code === "WORKFLOW_REQUEST_FAILED"
+					)
+						throw workflowUnknown();
 					throw error;
 				}
 			},
 			{ failIfBusy: true },
 		);
 	});
-	return readWorkflowGraph(rootId, candidate);
+	if (input.inheritContext === "compressed") wakeWorkflowSummaryQueue();
+	const graph = readWorkflowGraph(rootId, candidate);
+	if (
+		!graph.nodes.some((node) => node.id === createdId) &&
+		!graph.archived.some((node) => node.id === createdId)
+	) {
+		assertCommunicationAccessTx(
+			db,
+			createdId,
+			currentCommunicationPrincipalTx(db, candidate.userId),
+			"read",
+		);
+	}
+	return { ...graph, createdId };
 }
 
 export async function changeWorkflowWorktree(

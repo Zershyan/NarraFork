@@ -1,8 +1,8 @@
-import { and, desc, eq, notInArray } from "drizzle-orm";
+import { and, desc, eq, notInArray, sql } from "drizzle-orm";
 import { narratorMessages, narrators, narratorMessageRefs as refs } from "../db/schema";
+import { measureMessageCharacters, measureSummaryCharacters } from "../lib/context-characters";
 import { AppError } from "../lib/errors";
 import { generateId } from "../lib/id";
-import type { Locale } from "../lib/prompt-i18n";
 import { newEnvelopeColumns } from "./narrator-block-sync";
 import { insertEnvelope } from "./narrator-body-writes";
 import {
@@ -17,31 +17,23 @@ const MAX_SHARED_REFS = 500;
 
 type Source = Pick<typeof narrators.$inferSelect, "id" | "messageVersion" | "contextSummary">;
 
-export async function summarizeWorkflowHistory(
-	source: Source,
-	actorId: string,
-	locale: Locale,
-	signal: AbortSignal,
+export function attachWorkflowSummary(
+	tx: NarratorCreationTransaction,
+	childId: string,
+	summary: string,
 ) {
-	const { narratorContext } = await import("./narrator-context");
-	return narratorContext.generateContextSummary(source.id, locale, {
-		userId: actorId,
-		throwOnFailure: true,
-		signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
-	});
-}
-
-function attachWorkflowSummary(tx: NarratorCreationTransaction, childId: string, summary: string) {
 	const id = generateId();
+	const createdAt = new Date().toISOString();
+	const blocks = [{ type: "compact", status: "compacted", summary }];
 	insertEnvelope(tx, {
 		...newEnvelopeColumns(childId),
 		id,
 		narratorId: childId,
 		role: "system",
-		contentJson: [{ type: "compact", status: "compacted", summary }],
-		contextCharsJson: { segments: [] },
+		contentJson: blocks,
+		contextCharsJson: measureMessageCharacters("system", blocks),
 		contentText: "[工作流会话上下文摘要]",
-		createdAt: new Date().toISOString(),
+		createdAt,
 	});
 	tx.insert(refs)
 		.values({
@@ -52,6 +44,17 @@ function attachWorkflowSummary(tx: NarratorCreationTransaction, childId: string,
 			isCompact: 1,
 		})
 		.run();
+	return tx
+		.update(narrators)
+		.set({
+			contextSummary: summary,
+			contextSummaryChars: measureSummaryCharacters(summary),
+			messageVersion: sql`${narrators.messageVersion} + 1`,
+			updatedAt: createdAt,
+		})
+		.where(eq(narrators.id, childId))
+		.returning({ version: narrators.messageVersion })
+		.get().version;
 }
 
 export function inheritWorkflowHistory(
@@ -59,8 +62,6 @@ export function inheritWorkflowHistory(
 	source: Source,
 	childId: string,
 	actorId: string,
-	mode: "full" | "compressed",
-	summary: string | null,
 ): void {
 	assertCommunicationAccessTx(tx, source.id, currentCommunicationPrincipalTx(tx, actorId), "write");
 	const latest = tx
@@ -70,11 +71,6 @@ export function inheritWorkflowHistory(
 		.get();
 	if (latest?.version !== source.messageVersion) {
 		throw new AppError("Source conversation changed; refresh and retry", 409, "WORKFLOW_CONFLICT");
-	}
-	if (mode === "compressed") {
-		if (!summary) throw new AppError("No context summary was generated", 409, "WORKFLOW_CONFLICT");
-		attachWorkflowSummary(tx, childId, summary);
-		return;
 	}
 	const pending = tx
 		.select({ id: narratorMessages.id })

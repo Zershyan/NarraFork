@@ -1996,6 +1996,42 @@ export const workflowMembers = sqliteTable(
 	],
 );
 
+export const workflowContextSummaries = sqliteTable(
+	"workflow_context_summaries",
+	{
+		targetId: text("target_id")
+			.primaryKey()
+			.references(() => workflowMembers.narratorId, { onDelete: "cascade" }),
+		sourceId: text("source_id").references(() => workflowMembers.narratorId, {
+			onDelete: "set null",
+		}),
+		actorId: text("actor_id").notNull(),
+		sourceVersion: integer("source_version").notNull(),
+		targetVersion: integer("target_version").notNull(),
+		model: text("model").notNull(),
+		status: text("status", { enum: ["pending", "running", "succeeded", "failed", "skipped"] })
+			.notNull()
+			.default("pending"),
+		failure: text("failure", {
+			enum: [
+				"timeout",
+				"generation_failed",
+				"source_changed",
+				"target_changed",
+				"unavailable",
+				"interrupted",
+			],
+		}),
+		attempt: integer("attempt").notNull().default(0),
+		queueEpoch: text("queue_epoch").notNull(),
+		queuedAt: text("queued_at").notNull(),
+	},
+	(table) => [
+		index("idx_workflow_context_summary_queue").on(table.status, table.queuedAt, table.targetId),
+		index("idx_workflow_context_summary_source").on(table.sourceId),
+	],
+);
+
 export const workflowEdgeTypes = sqliteTable(
 	"workflow_edge_types",
 	{
