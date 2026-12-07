@@ -1,0 +1,70 @@
+import { GIT_BRANCH_NAME_MAX, isValidGitBranchName } from "@shared/git-branches";
+import { WORKFLOW_LIMITS } from "@shared/workflow";
+import { z } from "zod";
+
+const id = z
+	.string()
+	.min(1)
+	.max(128)
+	.regex(/^[\w-]+$/u);
+const requestId = id.min(16);
+const directory = z.string().trim().min(1).max(4096);
+const coordinate = z.number().min(-WORKFLOW_LIMITS.coordinate).max(WORKFLOW_LIMITS.coordinate);
+const position = z.strictObject({ x: coordinate, y: coordinate });
+
+export const workflowNavigationSchema = z.strictObject({
+	ids: z.array(id).max(WORKFLOW_LIMITS.navigationRoots),
+});
+
+export const workflowDirectorySchema = z.strictObject({
+	cwd: directory,
+	deviceId: id.optional(),
+});
+
+export const workflowCreateSchema = workflowDirectorySchema.extend({
+	gitUrl: z.string().trim().max(2048).optional(),
+	title: z.string().trim().min(1).max(200).optional(),
+	model: z.string().trim().min(1).max(256).optional(),
+	startInPlanMode: z.boolean().optional(),
+	contextProjectId: id.optional(),
+	requestId,
+});
+
+export const workflowWorktreeSchema = z.strictObject({
+	requestId,
+	branch: z.string().trim().max(GIT_BRANCH_NAME_MAX).refine(isValidGitBranchName),
+	sourceId: id.optional(),
+	inheritContext: z.enum(["fresh", "compressed", "full"]).optional(),
+	inheritModel: z.boolean().optional(),
+	inheritPrompt: z.boolean().optional(),
+	position: position.optional(),
+});
+
+export const workflowOperationSchema = z.strictObject({ requestId });
+
+export const workflowGraphMutationSchema = z.discriminatedUnion("kind", [
+	z.strictObject({
+		kind: z.literal("positions"),
+		positions: z.array(position.extend({ id })).min(1).max(WORKFLOW_LIMITS.members),
+	}),
+	z.strictObject({
+		kind: z.literal("addType"),
+		name: z.string().trim().min(1).max(WORKFLOW_LIMITS.typeName),
+	}),
+	z.strictObject({
+		kind: z.literal("edges"),
+		expectedRevision: z.number().int().nonnegative(),
+		firstId: id,
+		secondId: id,
+		directions: z
+			.array(
+				z.strictObject({
+					fromId: id,
+					toId: id,
+					typeId: id.nullable(),
+					prompt: z.string().trim().min(1).max(WORKFLOW_LIMITS.prompt),
+				}),
+			)
+			.max(2),
+	}),
+]);

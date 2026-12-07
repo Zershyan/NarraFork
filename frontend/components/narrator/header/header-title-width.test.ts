@@ -141,6 +141,33 @@ describe("resolveHeaderLayoutAfterTitle — tools fit AFTER full title", () => {
 		expect(narrow.titleWidth + 206).toBe(350);
 	});
 
+	test("工作流切换器和更多菜单在窄标题行中仍能显示", () => {
+		const input = {
+			titleFullWidth: 200,
+			showBack: true,
+			showTitleActions: true,
+			titleControl: { fullWidth: 180, compactWidth: 24 },
+			surfacedToolCount: 10,
+		};
+		expect(resolveHeaderLayoutAfterTitle({ ...input, rowWidth: 600 })).toMatchObject({
+			titleWidth: 200,
+			compactTitleControl: false,
+			visibleToolCount: 2,
+		});
+		expect(resolveHeaderLayoutAfterTitle({ ...input, rowWidth: 220 })).toMatchObject({
+			titleWidth: 52,
+			compactTitleControl: true,
+			visibleToolCount: 0,
+		});
+		expect(
+			resolveHeaderLayoutAfterTitle({ ...input, rowWidth: 405, showToolbar: false }),
+		).toMatchObject({
+			titleWidth: 111,
+			compactTitleControl: false,
+			visibleToolCount: 0,
+		});
+	});
+
 	test("narrow row still prioritizes title over tools", () => {
 		const narrow = resolveHeaderLayoutAfterTitle({
 			rowWidth: 320,

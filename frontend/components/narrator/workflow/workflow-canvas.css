@@ -1,0 +1,67 @@
+.nf-workflow-canvas {
+	display: flex;
+	flex-direction: column;
+	height: 100%;
+	min-width: 0;
+}
+
+.nf-workflow-flow {
+	flex: 1;
+	min-height: 0;
+	isolation: isolate;
+}
+
+.nf-workflow-card {
+	width: 238px;
+	border: 1px solid var(--mantine-color-default-border);
+	border-radius: var(--mantine-radius-sm);
+	background: var(--mantine-color-body);
+	color: var(--mantine-color-text);
+	box-shadow: var(--mantine-shadow-xs);
+}
+
+.nf-workflow-card[data-current="true"] {
+	border-color: var(--mantine-color-indigo-5);
+}
+
+.nf-workflow-card[data-selected="true"] {
+	outline: 2px solid var(--mantine-color-indigo-5);
+	outline-offset: 2px;
+}
+
+.nf-workflow-card-title {
+	padding: 4px 8px;
+}
+
+.nf-workflow-card .react-flow__handle {
+	width: 9px;
+	height: 9px;
+	border-color: var(--mantine-color-body);
+	background: var(--mantine-color-indigo-5);
+}
+
+.nf-workflow-card .react-flow__handle.target {
+	background: var(--mantine-color-teal-6);
+}
+
+.nf-workflow-card .react-flow__handle:not(.connectable) {
+	opacity: 0;
+	pointer-events: none;
+}
+
+.nf-workflow-direction-label {
+	position: absolute;
+	pointer-events: auto;
+	max-width: 10rem;
+	overflow: hidden;
+	white-space: nowrap;
+	text-overflow: ellipsis;
+	padding: 0.1rem 0.35rem;
+	border: 1px solid var(--mantine-color-default-border);
+	border-radius: var(--mantine-radius-xs);
+	background: var(--mantine-color-body);
+	color: var(--mantine-color-text);
+	font: inherit;
+	font-size: var(--mantine-font-size-xs);
+	cursor: pointer;
+}

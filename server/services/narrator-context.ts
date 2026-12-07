@@ -269,11 +269,15 @@ export const narratorContext = {
 	async generateContextSummary(
 		narratorId: string,
 		locale: Locale = "en",
-		options?: { throwOnFailure?: boolean; userId?: string | null },
+		options?: { throwOnFailure?: boolean; userId?: string | null; signal?: AbortSignal },
 	): Promise<string> {
-		const narrator = await narratorService.getById(narratorId);
+		const signal = options?.signal;
+		signal?.throwIfAborted();
+		const narrator = await narratorService.getById(narratorId, undefined, { signal });
 		const messages = projectAskUserQuestionMessagesForModel(
-			await narratorService.getModelHistorySinceLastCompact(narratorId, SUMMARY_MAX_MESSAGES),
+			await narratorService.getModelHistorySinceLastCompact(narratorId, SUMMARY_MAX_MESSAGES, {
+				signal,
+			}),
 		);
 
 		if (messages.length === 0 && !narrator.contextSummary) return "No conversation history.";
@@ -310,14 +314,23 @@ export const narratorContext = {
 		try {
 			const summarySuffix = getPrompt("compactSuffix", locale);
 			const summaryUserText = `<conversation>\n${conversationText}\n</conversation>\n\n${summarySuffix}`;
-			const result = await summaryGenerate(summaryUserText, summaryPrompt, {
-				narratorId,
-				kind: "fork_summary",
-				userId: options?.userId,
-			});
+			const result = await summaryGenerate(
+				summaryUserText,
+				summaryPrompt,
+				{
+					narratorId,
+					kind: "fork_summary",
+					userId: options?.userId,
+				},
+				signal,
+			);
 
+			if (options?.throwOnFailure && (!result.text.trim() || result.outputTruncated)) {
+				throw new Error("Context summary is incomplete");
+			}
 			return result.text || "Failed to generate summary.";
 		} catch (err) {
+			signal?.throwIfAborted();
 			logger.error("Context summary generation failed", { narratorId, error: String(err) });
 			if (options?.throwOnFailure) {
 				throw err;

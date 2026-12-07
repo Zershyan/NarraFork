@@ -202,6 +202,7 @@ html[data-nf-wco] [data-nf-titlebar-row]
 		textarea,
 		[role="button"],
 		[role="tab"],
+		[data-nf-titlebar-control],
 		.dv-tab,
 		.dv-tabs-overflow-dropdown-root,
 		.dv-tabs-overflow-dropdown-default

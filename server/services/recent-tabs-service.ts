@@ -39,7 +39,7 @@ import {
 	type RecentTabType,
 } from "@shared/recent-tabs";
 import { and, asc, desc, eq, gt, inArray, isNull, ne, notInArray, or, sql } from "drizzle-orm";
-import { db } from "../db";
+import { activeDatabaseBackend, db } from "../db";
 import {
 	narrators,
 	projects,
@@ -49,6 +49,7 @@ import {
 	userRecentTabs,
 	userRecentTabsMeta,
 	users,
+	workflowMembers,
 } from "../db/schema";
 import { readQuery } from "../db/worker-read";
 import { userPreferencesLock } from "../lib/async-mutex";
@@ -1253,6 +1254,21 @@ function withoutHiddenNarratorTabs(inputs: RecentTabUpsertInput[]): RecentTabUps
 			.all()
 			.map((row) => row.id),
 	);
+	if (activeDatabaseBackend === "sqlite") {
+		for (const { id } of db
+			.select({ id: workflowMembers.narratorId })
+			.from(workflowMembers)
+			.where(
+				and(
+					inArray(workflowMembers.narratorId, narratorIds),
+					ne(workflowMembers.narratorId, workflowMembers.rootId),
+				),
+			)
+			.limit(narratorIds.length)
+			.all()) {
+			hidden.add(id);
+		}
+	}
 	if (hidden.size === 0) return inputs;
 	return inputs.filter(
 		(input) => (input.type !== "narrator" && input.type !== "subagent") || !hidden.has(input.id),

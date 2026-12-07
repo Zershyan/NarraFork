@@ -8,6 +8,7 @@ import {
 } from "../../db/schema";
 import { AppError } from "../../lib/errors";
 import { generateId } from "../../lib/id";
+import { workflowDirectionTx } from "../workflow-membership";
 
 export type CommunicationTx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 export type CommunicationExecutor = Pick<
@@ -81,6 +82,8 @@ export function communicationReachableTx(
 		)
 			return false;
 	}
+	const direction = workflowDirectionTx(tx, source, target);
+	if (direction !== undefined) return direction;
 	// Exact peer authorizes only these initialized endpoints, even when one forest is damaged.
 	const [endpointLo, endpointHi] = canonicalCommunicationPair(source, target);
 	const pair = { endpointLo, endpointHi };
@@ -138,6 +141,7 @@ export function insertCommunicationPeerTx(
 	assertLiveCommunicationEndpointTx(tx, source);
 	if (source === target) return false;
 	assertLiveCommunicationEndpointTx(tx, target);
+	if (workflowDirectionTx(tx, source, target) !== undefined) return false;
 	// Invalid forests must not masquerade as same-group. Their exact peer can still be managed.
 	if (communicationRootTx(tx, source) === communicationRootTx(tx, target)) return false;
 	const [endpointLo, endpointHi] = canonicalCommunicationPair(source, target);

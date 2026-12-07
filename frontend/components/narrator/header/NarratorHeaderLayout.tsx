@@ -18,7 +18,7 @@ import {
 /** Only fields the header actually paints; unused per-pixel slack is not state. */
 export type NarratorHeaderLayoutSnapshot = Pick<
 	HeaderAfterTitleLayout,
-	"titleWidth" | "visibleToolCount" | "showTitleBadge" | "unmeasured"
+	"titleWidth" | "visibleToolCount" | "showTitleBadge" | "compactTitleControl" | "unmeasured"
 >;
 
 type Props = Omit<HeaderAfterTitleInput, "rowWidth" | "showPin"> & {
@@ -27,9 +27,9 @@ type Props = Omit<HeaderAfterTitleInput, "rowWidth" | "showPin"> & {
 };
 
 function snapshot(input: HeaderAfterTitleInput): NarratorHeaderLayoutSnapshot {
-	const { titleWidth, visibleToolCount, showTitleBadge, unmeasured } =
+	const { titleWidth, visibleToolCount, showTitleBadge, compactTitleControl, unmeasured } =
 		resolveHeaderLayoutAfterTitle(input);
-	return { titleWidth, visibleToolCount, showTitleBadge, unmeasured };
+	return { titleWidth, visibleToolCount, showTitleBadge, compactTitleControl, unmeasured };
 }
 
 function sameLayout(a: NarratorHeaderLayoutSnapshot, b: NarratorHeaderLayoutSnapshot): boolean {
@@ -37,6 +37,7 @@ function sameLayout(a: NarratorHeaderLayoutSnapshot, b: NarratorHeaderLayoutSnap
 		a.titleWidth === b.titleWidth &&
 		a.visibleToolCount === b.visibleToolCount &&
 		a.showTitleBadge === b.showTitleBadge &&
+		a.compactTitleControl === b.compactTitleControl &&
 		a.unmeasured === b.unmeasured
 	);
 }
@@ -56,6 +57,9 @@ export function NarratorHeaderLayout({
 	showMenu = false,
 	showTitleActions = false,
 	titleBadgeWidth = 0,
+	fixedTitleExtraWidth = 0,
+	titleControl,
+	showToolbar = true,
 	showClose = false,
 	onHeaderPointerDown,
 	children,
@@ -76,6 +80,9 @@ export function NarratorHeaderLayout({
 			showMenu,
 			showTitleActions,
 			titleBadgeWidth,
+			fixedTitleExtraWidth,
+			titleControl,
+			showToolbar,
 			showClose,
 			showPin,
 		}),
@@ -104,6 +111,9 @@ export function NarratorHeaderLayout({
 			showMenu,
 			showTitleActions,
 			titleBadgeWidth,
+			fixedTitleExtraWidth,
+			titleControl,
+			showToolbar,
 			showClose,
 			showPin,
 		});
@@ -117,6 +127,9 @@ export function NarratorHeaderLayout({
 		showMenu,
 		showTitleActions,
 		titleBadgeWidth,
+		fixedTitleExtraWidth,
+		titleControl,
+		showToolbar,
 		showClose,
 		showPin,
 	]);
@@ -131,20 +144,23 @@ export function NarratorHeaderLayout({
 		const read = () => {
 			if (active) measure();
 		};
-		if (typeof ResizeObserver === "undefined") {
-			window.addEventListener("resize", read);
-			return () => {
-				active = false;
-				window.removeEventListener("resize", read);
-			};
-		}
-		const observer = new ResizeObserver(read);
-		observer.observe(row);
+		const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(read);
+		observer?.observe(row);
+		if (!observer) window.addEventListener("resize", read);
+		// 标题栏标记会改变可用宽度，但不一定改变行本身的外框。
+		const titlebar =
+			titleControl && typeof MutationObserver !== "undefined" ? new MutationObserver(read) : null;
+		titlebar?.observe(row, {
+			attributes: true,
+			attributeFilter: ["data-nf-titlebar-row", "data-nf-titlebar-start", "data-nf-titlebar-end"],
+		});
 		return () => {
 			active = false;
-			observer.disconnect();
+			observer?.disconnect();
+			titlebar?.disconnect();
+			if (!observer) window.removeEventListener("resize", read);
 		};
-	}, [measure]);
+	}, [measure, titleControl]);
 
 	return (
 		<div
@@ -166,7 +182,12 @@ export function NarratorHeaderLayout({
 				handleHeaderPointerDown
 					? (event) => {
 							const target = event.target as HTMLElement;
-							if (target.closest("button, a, input, select, textarea, [role='button']")) return;
+							if (
+								target.closest(
+									"button, a, input, select, textarea, [role='button'], [data-nf-titlebar-control]",
+								)
+							)
+								return;
 							handleHeaderPointerDown(event);
 						}
 					: undefined

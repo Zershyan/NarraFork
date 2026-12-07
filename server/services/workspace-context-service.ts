@@ -47,6 +47,7 @@ import {
 } from "./narrator-session-state";
 import { resolveOAuthNarratorRuntimePolicy } from "./oauth-narrator-runtime-policy";
 import { syncNarratorProjectLinksSafely } from "./project-index";
+import { assertWorkflowWorkspaceFixed } from "./workflow-membership";
 import { transitionWorkspaceContext, workspaceConflict } from "./workspace-context-transition";
 import { withWorkspaceAdmission } from "./worktree-lifecycle-guard";
 
@@ -697,6 +698,7 @@ export const workspaceContextService = {
 	},
 	/** Device selection uses the same CAS and publication protocol as cwd selection. */
 	async switchDevice(id: string, deviceId: string | null, options: WorkspaceSwitchOptions) {
+		assertWorkflowWorkspaceFixed(id);
 		const previous = await this.get(id);
 		const targetDeviceId = deviceId ?? "local";
 		const checkAdmission = () => {
@@ -823,6 +825,7 @@ export const workspaceContextService = {
 		request: SwitchWorkingDirectoryRequest,
 		options: WorkspaceSwitchOptions,
 	) {
+		assertWorkflowWorkspaceFixed(id);
 		const result = await transitionWorkspaceContext(request, {
 			read: () => this.getForDirectorySwitch(id),
 			checkAdmission: () => assertSwitchAdmission(id, options),

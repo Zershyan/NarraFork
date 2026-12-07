@@ -1,0 +1,419 @@
+import {
+	WORKFLOW_LIMITS as L,
+	type WorkflowEdgeInput,
+	type WorkflowGraph,
+	type WorkflowGraphMutation,
+	type WorkflowNavigationRoot,
+	type WorkflowNode,
+} from "@shared/workflow";
+import { and, asc, desc, eq, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
+import { activeDatabaseBackend, db } from "../db";
+import {
+	narrators,
+	workflowChecks,
+	workflowDeliveries,
+	workflowEdges,
+	workflowEdgeTypes,
+	workflowMembers,
+	workflows,
+} from "../db/schema";
+import { AppError, NotFoundError, ValidationError } from "../lib/errors";
+import { generateId } from "../lib/id";
+import { type NarratorPrincipal, narratorReadableWhere } from "./narrator-acl";
+import {
+	assertCommunicationAccessTx,
+	currentCommunicationPrincipalTx,
+} from "./narrator-communication/access";
+import { communicationWritePredicate } from "./narrator-communication/predicates";
+import { publishCommunicationChanged } from "./narrator-communication/service";
+import type { NarratorCreationTransaction as Tx } from "./narrator-service";
+import { workflowConflict } from "./workflow-git";
+
+export function requireWorkflowBackend(): void {
+	if (activeDatabaseBackend !== "sqlite") {
+		throw new AppError(
+			"The workflow adapter is not available on this backend",
+			503,
+			"WORKFLOW_UNSUPPORTED",
+		);
+	}
+}
+
+function accessibleRoot(id: string, candidate: NarratorPrincipal) {
+	const principal = currentCommunicationPrincipalTx(db, candidate.userId);
+	assertCommunicationAccessTx(db, id, principal, "read");
+	const root = db
+		.select({ workflow: workflows, title: narrators.title, status: narrators.status })
+		.from(workflows)
+		.innerJoin(narrators, eq(narrators.id, workflows.rootId))
+		.where(eq(workflows.rootId, id))
+		.get();
+	if (!root) throw new NotFoundError("Workflow", id);
+	return { principal, ...root };
+}
+
+function rootWritePredicate(principal: NarratorPrincipal) {
+	const writable = communicationWritePredicate("narrators", principal);
+	const parts = writable.sql.split("?");
+	const statement = sql.empty();
+	for (const [index, part] of parts.entries()) {
+		if (index) statement.append(sql`${writable.params[index - 1]}`);
+		statement.append(sql.raw(part));
+	}
+	return statement;
+}
+
+const memberColumns = {
+	id: workflowMembers.narratorId,
+	rootId: workflowMembers.rootId,
+	title: narrators.title,
+	branch: workflowMembers.branch,
+	label: workflowMembers.label,
+	status: narrators.status,
+	state: workflowMembers.state,
+	x: workflowMembers.x,
+	y: workflowMembers.y,
+};
+
+function nodeOf(row: {
+	id: string;
+	rootId: string;
+	title: string | null;
+	branch: string | null;
+	label: string | null;
+	status: string;
+	state: string;
+	x: number;
+	y: number;
+}): WorkflowNode {
+	const role = row.id === row.rootId ? "root" : "worktree";
+	return {
+		id: row.id,
+		role,
+		title: (role === "root" ? row.title : (row.label ?? row.title)) ?? row.id,
+		branch: row.branch,
+		status: row.status,
+		available: row.state === "active" && row.status !== "archived",
+		x: row.x,
+		y: row.y,
+	};
+}
+
+export function readWorkflowNavigation(
+	ids: string[],
+	candidate: NarratorPrincipal,
+): WorkflowNavigationRoot[] {
+	if (activeDatabaseBackend !== "sqlite" || ids.length === 0) return [];
+	const principal = currentCommunicationPrincipalTx(db, candidate.userId);
+	const writable = rootWritePredicate(principal);
+	const roots = db
+		.select({
+			id: workflows.rootId,
+			canWrite: sql<boolean>`CASE WHEN ${writable} THEN 1 ELSE 0 END`.mapWith(Boolean),
+		})
+		.from(workflows)
+		.innerJoin(narrators, eq(narrators.id, workflows.rootId))
+		.where(
+			and(
+				inArray(workflows.rootId, ids),
+				ne(narrators.status, "archived"),
+				narratorReadableWhere(principal),
+			),
+		)
+		.limit(L.navigationRoots)
+		.all()
+		.map((row): WorkflowNavigationRoot => ({ ...row, children: [] }));
+	if (!roots.length) return [];
+	const byId = new Map(roots.map((root) => [root.id, root]));
+	const children = db
+		.select({
+			id: workflowMembers.narratorId,
+			rootId: workflowMembers.rootId,
+			title: workflowMembers.label,
+			status: narrators.status,
+		})
+		.from(workflowMembers)
+		.innerJoin(narrators, eq(narrators.id, workflowMembers.narratorId))
+		.where(
+			and(
+				inArray(workflowMembers.rootId, [...byId.keys()]),
+				eq(workflowMembers.state, "active"),
+				isNotNull(workflowMembers.registration),
+				ne(narrators.status, "archived"),
+				narratorReadableWhere(principal),
+			),
+		)
+		.orderBy(
+			asc(workflowMembers.rootId),
+			asc(workflowMembers.label),
+			asc(workflowMembers.narratorId),
+		)
+		.limit(L.navigationRoots * (L.members - 1))
+		.all();
+	for (const { id, rootId, title, status } of children) {
+		const list = byId.get(rootId)?.children;
+		if (list && list.length < L.members - 1) list.push({ id, title: title ?? id, status });
+	}
+	return roots;
+}
+
+export function readWorkflowGraph(id: string, candidate: NarratorPrincipal): WorkflowGraph {
+	requireWorkflowBackend();
+	const { principal, status, workflow } = accessibleRoot(id, candidate);
+	const writable = rootWritePredicate(principal);
+	const canWrite = !!db
+		.select({ id: narrators.id })
+		.from(narrators)
+		.where(and(eq(narrators.id, id), writable))
+		.get();
+	const rows = db
+		.select(memberColumns)
+		.from(workflowMembers)
+		.innerJoin(narrators, eq(narrators.id, workflowMembers.narratorId))
+		.where(and(eq(workflowMembers.rootId, id), narratorReadableWhere(principal)))
+		.orderBy(asc(workflowMembers.label), asc(workflowMembers.narratorId))
+		.limit(L.members)
+		.all();
+	const visible = rows.filter(
+		(row) =>
+			row.id !== id &&
+			(row.state === "archived" || row.state === "removing" || row.status === "archived"),
+	);
+	const archived = visible.map(nodeOf);
+	const archivedIds = new Set(archived.map((node) => node.id));
+	const nodes = rows
+		.filter((row) => row.state !== "missing" && !archivedIds.has(row.id))
+		.map(nodeOf);
+	const nodeIds = nodes.map((node) => node.id);
+	const edges = nodeIds.length
+		? db
+				.select({
+					id: workflowEdges.id,
+					fromId: workflowEdges.fromId,
+					toId: workflowEdges.toId,
+					typeId: workflowEdges.typeId,
+					prompt: workflowEdges.prompt,
+					revision: workflowEdges.revision,
+				})
+				.from(workflowEdges)
+				.where(
+					and(
+						eq(workflowEdges.rootId, id),
+						inArray(workflowEdges.fromId, nodeIds),
+						inArray(workflowEdges.toId, nodeIds),
+					),
+				)
+				.orderBy(asc(workflowEdges.id))
+				.limit(L.edges)
+				.all()
+		: [];
+	const types = db
+		.select({ id: workflowEdgeTypes.id, name: workflowEdgeTypes.name })
+		.from(workflowEdgeTypes)
+		.where(eq(workflowEdgeTypes.rootId, id))
+		.orderBy(asc(workflowEdgeTypes.name), asc(workflowEdgeTypes.id))
+		.limit(L.types)
+		.all();
+	const readableIds = [...nodeIds, ...archivedIds];
+	const checks = readableIds.length
+		? db
+				.select({
+					id: workflowChecks.id,
+					narratorId: workflowChecks.narratorId,
+					status: workflowChecks.status,
+					sent: workflowChecks.sent,
+					error: workflowChecks.error,
+					createdAt: workflowChecks.createdAt,
+				})
+				.from(workflowChecks)
+				.where(and(eq(workflowChecks.rootId, id), inArray(workflowChecks.narratorId, readableIds)))
+				.orderBy(desc(workflowChecks.createdAt), desc(workflowChecks.id))
+				.limit(12)
+				.all()
+		: [];
+	const deliveries = checks.length
+		? db
+				.select({
+					checkId: workflowDeliveries.checkId,
+					edgeId: workflowDeliveries.edgeId,
+					recipientId: workflowDeliveries.recipientId,
+					state: workflowDeliveries.state,
+				})
+				.from(workflowDeliveries)
+				.where(
+					and(
+						inArray(
+							workflowDeliveries.checkId,
+							checks.map((check) => check.id),
+						),
+						inArray(workflowDeliveries.recipientId, readableIds),
+					),
+				)
+				.limit(96)
+				.all()
+		: [];
+	return {
+		rootId: id,
+		revision: workflow.revision,
+		gitState: workflow.gitState,
+		canWrite: canWrite && status !== "archived",
+		nodes,
+		archived,
+		edges,
+		types,
+		checks,
+		deliveries,
+	};
+}
+
+export function assertWorkflowMemberTx(
+	tx: Pick<Tx, "select">,
+	rootId: string,
+	id: string,
+	active: boolean,
+) {
+	const found = tx
+		.select({ state: workflowMembers.state, status: narrators.status })
+		.from(workflowMembers)
+		.innerJoin(narrators, eq(narrators.id, workflowMembers.narratorId))
+		.where(and(eq(workflowMembers.rootId, rootId), eq(workflowMembers.narratorId, id)))
+		.get();
+	if (!found) throw new NotFoundError("Workflow member", id);
+	if (active && (found.state !== "active" || found.status === "archived")) {
+		throw workflowConflict("Workflow member is not active", "WORKFLOW_MEMBER_INACTIVE");
+	}
+	return found;
+}
+
+export function advanceWorkflowRevision(tx: Tx, rootId: string) {
+	tx.update(workflows)
+		.set({ revision: sql`${workflows.revision} + 1` })
+		.where(eq(workflows.rootId, rootId))
+		.run();
+}
+
+function applyEdgeChanges(
+	tx: Tx,
+	rootId: string,
+	pair: [string, string],
+	directions: WorkflowEdgeInput[],
+) {
+	const [a, b] = pair;
+	const pairEdges = tx
+		.select()
+		.from(workflowEdges)
+		.where(
+			and(
+				eq(workflowEdges.rootId, rootId),
+				or(
+					and(eq(workflowEdges.fromId, a), eq(workflowEdges.toId, b)),
+					and(eq(workflowEdges.fromId, b), eq(workflowEdges.toId, a)),
+				),
+			),
+		)
+		.limit(2)
+		.all();
+	const desired = new Map(directions.map((direction) => [direction.fromId, direction]));
+	if (
+		desired.size !== directions.length ||
+		directions.some(
+			({ fromId, toId }) => !((fromId === a && toId === b) || (fromId === b && toId === a)),
+		)
+	) {
+		throw new ValidationError("Invalid workflow edge directions");
+	}
+	const edgeCount =
+		tx
+			.select({ count: sql<number>`count(*)` })
+			.from(workflowEdges)
+			.where(eq(workflowEdges.rootId, rootId))
+			.get()?.count ?? 0;
+	if (edgeCount - pairEdges.length + desired.size > L.edges) {
+		throw workflowConflict("Workflow edge limit reached", "WORKFLOW_LIMIT");
+	}
+	for (const input of directions) {
+		if (
+			input.typeId &&
+			!tx
+				.select({ id: workflowEdgeTypes.id })
+				.from(workflowEdgeTypes)
+				.where(and(eq(workflowEdgeTypes.rootId, rootId), eq(workflowEdgeTypes.id, input.typeId)))
+				.get()
+		) {
+			throw new ValidationError("Unknown workflow edge type");
+		}
+	}
+	for (const edge of pairEdges) {
+		const input = desired.get(edge.fromId);
+		if (!input) tx.delete(workflowEdges).where(eq(workflowEdges.id, edge.id)).run();
+		else if (input.prompt !== edge.prompt || input.typeId !== edge.typeId) {
+			tx.update(workflowEdges)
+				.set({ prompt: input.prompt, typeId: input.typeId, revision: edge.revision + 1 })
+				.where(eq(workflowEdges.id, edge.id))
+				.run();
+		}
+		desired.delete(edge.fromId);
+	}
+	for (const direction of desired.values())
+		tx.insert(workflowEdges)
+			.values({ id: generateId(), rootId, ...direction })
+			.run();
+}
+
+export function mutateWorkflowGraph(
+	rootId: string,
+	candidate: NarratorPrincipal,
+	input: WorkflowGraphMutation,
+) {
+	requireWorkflowBackend();
+	const changedEndpoints = db.transaction((tx) => {
+		const actor = currentCommunicationPrincipalTx(tx, candidate.userId);
+		assertCommunicationAccessTx(tx, rootId, actor, "write");
+		const root = tx
+			.select({ revision: workflows.revision })
+			.from(workflows)
+			.where(eq(workflows.rootId, rootId))
+			.get();
+		if (!root) throw new NotFoundError("Workflow", rootId);
+		assertWorkflowMemberTx(tx, rootId, rootId, true);
+		if (input.kind === "positions") {
+			for (const { id, x, y } of input.positions) {
+				assertCommunicationAccessTx(tx, id, actor, "write");
+				assertWorkflowMemberTx(tx, rootId, id, true);
+				tx.update(workflowMembers).set({ x, y }).where(eq(workflowMembers.narratorId, id)).run();
+			}
+			return [];
+		}
+		if (input.kind === "addType") {
+			const nameFold = input.name.normalize("NFKC").toLowerCase();
+			const existing = tx
+				.select({ nameFold: workflowEdgeTypes.nameFold })
+				.from(workflowEdgeTypes)
+				.where(eq(workflowEdgeTypes.rootId, rootId))
+				.limit(L.types)
+				.all();
+			if (existing.some((type) => type.nameFold === nameFold)) return [];
+			if (existing.length >= L.types)
+				throw workflowConflict("Workflow type limit reached", "WORKFLOW_LIMIT");
+			tx.insert(workflowEdgeTypes)
+				.values({ id: generateId(), rootId, name: input.name, nameFold })
+				.run();
+			advanceWorkflowRevision(tx, rootId);
+			return [];
+		}
+		if (input.expectedRevision !== root.revision)
+			throw workflowConflict("Workflow rules changed; refresh and retry");
+		if (input.firstId === input.secondId)
+			throw new ValidationError("A workflow edge needs two distinct members");
+		const pair = [input.firstId, input.secondId] as [string, string];
+		for (const id of pair) {
+			assertCommunicationAccessTx(tx, id, actor, "write");
+			assertWorkflowMemberTx(tx, rootId, id, input.directions.length > 0);
+		}
+		applyEdgeChanges(tx, rootId, pair, input.directions);
+		advanceWorkflowRevision(tx, rootId);
+		return pair;
+	});
+	publishCommunicationChanged(changedEndpoints);
+	return readWorkflowGraph(rootId, candidate);
+}

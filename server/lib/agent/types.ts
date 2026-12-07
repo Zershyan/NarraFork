@@ -1003,6 +1003,8 @@ export interface RuntimeSettingsOverride {
 export interface AgentInputPart {
 	text: string;
 	messageId?: string;
+	/** 仅由宿主为已物化的收件设置，不接受用户或模型提供的来源。 */
+	mailboxOrigin?: "workflow" | "send";
 }
 
 export interface AgentAfterToolsInput {

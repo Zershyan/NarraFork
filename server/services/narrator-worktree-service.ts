@@ -193,6 +193,7 @@ export interface WorktreeServicePorts<Principal> {
 		need: "read" | "write",
 		signal: AbortSignal,
 	): Promise<void>;
+	assertOrdinaryPath?: (path: string, repositoryKey: string) => void;
 	/** Shared with directory switching; holds revision admission for the entire mutation. */
 	withRevision<T>(narratorId: string, expectedRevision: number, fn: () => Promise<T>): Promise<T>;
 	/** Shared with ALL existing Git writes, fail-fast rather than an unbounded queue. */
@@ -1431,6 +1432,7 @@ export class NarratorWorktreeService<Principal> {
 		// Everything below works on Git's own spelling of the checkout, so a request that
 		// differs only in trailing separators cannot miss the owner row it must retire.
 		const worktreePath = entry?.path ?? requestedPath;
+		this.ports.assertOrdinaryPath?.(worktreePath, target.workspace.repositoryKey ?? "");
 		const present = await this.directoryPresent(worktreePath);
 		const inspection = await retirement.inspect({
 			target,
@@ -2090,6 +2092,7 @@ export class NarratorWorktreeService<Principal> {
 			identity.runtimeGeneration !== backend.runtimeGeneration
 		)
 			error("WORKTREE_SYMLINK_PATH", "Symlink/junction destination identities are not supported");
+		this.ports.assertOrdinaryPath?.(identity.canonicalPath, target.workspace.repositoryKey ?? "");
 		await this.ports.authorizeDestination?.(
 			principal,
 			narratorId,

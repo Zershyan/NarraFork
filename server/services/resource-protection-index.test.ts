@@ -522,15 +522,68 @@ describe("resource protection reverse index", () => {
 			alias = join(root, "alias");
 		await mkdir(one);
 		await mkdir(two);
-		await symlink(one, alias);
+		const linkType = process.platform === "win32" ? "junction" : "dir";
+		await symlink(one, alias, linkType);
 		narrator("alias", alias);
 		await bootstrap();
 		await rm(alias);
-		await symlink(two, alias);
+		await symlink(two, alias, linkType);
 		const before = changes();
 		expect((await claims([{ path: two }])).some((claim) => claim.id === "alias")).toBe(true);
 		expect(changes()).toBe(before);
 	});
+
+	for (const crossDrive of [false, true]) {
+		test.skipIf(process.platform !== "win32")(
+			crossDrive
+				? "离线盘别名曾指向待核验路径时仍拒绝操作"
+				: "离线盘的旧别名不阻断其他盘，恢复后重新核验",
+			async () => {
+				const drive = parse(root).root.toLowerCase() === "z:\\" ? "Y:\\" : "Z:\\";
+				const alias = join(drive, "workspace-alias");
+				let physical = crossDrive ? root : join(drive, "workspace");
+				let errorCode: "ENOENT" | "EACCES" | null = null;
+				const onDrive = (path: unknown): path is string =>
+					typeof path === "string" && parse(path).root.toLowerCase() === drive.toLowerCase();
+				const driveError = (path: string) =>
+					Object.assign(new Error(`模拟盘错误：${errorCode}`), { code: errorCode, path });
+				const { realpath, lstat } = fs;
+				const directory = await lstat(root);
+				const resolveDrive = spyOn(fs, "realpath").mockImplementation((async (path) => {
+					if (!onDrive(path)) return realpath(path);
+					if (errorCode) throw driveError(path);
+					return physical;
+				}) as typeof fs.realpath);
+				const statDrive = spyOn(fs, "lstat").mockImplementation((async (path) => {
+					if (!onDrive(path)) return lstat(path);
+					if (errorCode) throw driveError(path);
+					return directory;
+				}) as typeof fs.lstat);
+				try {
+					narrator("old-alias", alias);
+					await bootstrap();
+					const before = changes();
+					errorCode = "ENOENT";
+					if (crossDrive) {
+						await expectFailure(claims([{ path: root }]), "ENOENT");
+					} else {
+						expect(await claims([{ path: root }])).toEqual([]);
+						errorCode = "EACCES";
+						await expectFailure(claims([{ path: root }]), "EACCES");
+						errorCode = null;
+						physical = root;
+						expect(await claims([{ path: root }])).toContainEqual(
+							expect.objectContaining({ id: "old-alias" }),
+						);
+					}
+					expect(changes()).toBe(before);
+				} finally {
+					statDrive.mockRestore();
+					resolveDrive.mockRestore();
+				}
+			},
+		);
+	}
 	test("revision changes during canonicalization cannot publish stale clean rows", async () => {
 		narrator("n", root);
 		await bootstrap();

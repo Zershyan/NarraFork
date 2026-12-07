@@ -567,6 +567,10 @@ import {
 } from "../services/tool-input-stream-source";
 import { usageHistoryService } from "../services/usage-history-service";
 import { syncNarratorDraftToRecentTabs } from "../services/user-preferences-service";
+import {
+	assertWorkflowArchiveAllowed,
+	getWorkflowMembership,
+} from "../services/workflow-membership";
 import { assertWorkspaceHistoryRevertSupported } from "../services/workspace-context-service";
 import {
 	broadcastToNarrator,
@@ -1004,6 +1008,7 @@ narratorRoutes.use("*", async (_c, next) => {
  * person; whatever the request goes on to start does not inherit them (see team-records.ts).
  */
 function unarchiveAsCaller(c: Context, id: string) {
+	assertWorkflowArchiveAllowed(id);
 	return runAsTeamStatusActor(personActor(c.get("user")?.sub), () =>
 		narratorService.updateStatus(id, "idle"),
 	);
@@ -2337,6 +2342,7 @@ narratorRoutes.get("/:id", async (c) => {
 		// Legacy clients remain compatible; Git facts are loaded by the opt-in endpoint.
 		gitSummary: null,
 		navigationSummary,
+		workflow: getWorkflowMembership(id),
 		messageCount,
 		...(modelInheritance && { modelInheritance }),
 		modelSummary: buildRuntimeModelSummary({

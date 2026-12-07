@@ -212,6 +212,7 @@ export async function startNarratorRun(req: StartNarratorRunRequest): Promise<Ru
 		const run: RunControl = {
 			startedAt: Date.now(),
 			inboxWake: req.inboxWake,
+			recovered: req.recovered,
 			cancel: new AbortController(),
 			timedOut: false,
 			terminal,

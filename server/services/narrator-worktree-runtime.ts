@@ -17,6 +17,7 @@ import { unknownWorktreeScope } from "./narrator-worktree-resource-store";
 import { narratorWorktreeResourceRegistry } from "./narrator-worktree-resources";
 import { createWorktreeRetirementPorts } from "./narrator-worktree-retirement";
 import { NarratorWorktreeService } from "./narrator-worktree-service";
+import { assertOrdinaryWorktreePath } from "./workflow-membership";
 import { withWorkspaceRepositoryLock, workspaceContextService } from "./workspace-context-service";
 
 /**
@@ -70,6 +71,7 @@ export const narratorWorktreeService = new NarratorWorktreeService<NarratorPrinc
 	authorize: (principal, narratorId, need, signal) =>
 		resolveWorktreeAuthorization(principal, narratorId, need, signal),
 	retirement: createWorktreeRetirementPorts(),
+	assertOrdinaryPath: assertOrdinaryWorktreePath,
 	authorizeDestination: async (principal, narratorId, source, destination, need, signal) => {
 		const target = await authorizeGitDestinationForPrincipal(
 			principal,

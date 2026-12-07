@@ -58,6 +58,8 @@ export interface UseRecentTabsDragOptions {
 	folderTitleFor?: (targetKey: string, sourceKey: string) => string;
 	/** A drop made a folder: the caller asks for its name. */
 	onFolderCreated?: (folderId: string) => void;
+	/** Only a pointer release, not Escape or internal cancellation. */
+	onDragReleased?: (key: string) => void;
 }
 
 /** A drag is cancelled when its source changes shape under it (moved into a folder elsewhere, …). */
@@ -500,7 +502,8 @@ export function useRecentTabsDrag(options: UseRecentTabsDragOptions) {
 	);
 	const onDragEnd = useCallback(
 		async (event: DragEndEvent) => {
-			if (!activeRef.current) return;
+			const releasedKey = activeRef.current;
+			if (!releasedKey) return;
 			if (!isRecentTabsScopeCurrent(scope)) {
 				onDragCancel();
 				return;
@@ -525,6 +528,7 @@ export function useRecentTabsDrag(options: UseRecentTabsDragOptions) {
 				}
 			} finally {
 				clear();
+				optionsRef.current.onDragReleased?.(releasedKey);
 			}
 			if (task) await task;
 		},

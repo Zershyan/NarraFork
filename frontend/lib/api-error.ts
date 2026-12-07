@@ -12,7 +12,7 @@
  */
 
 import { readErrorPayload } from "@shared/error-catalog";
-import { ApiError } from "./api";
+import { ApiError } from "./api/client";
 
 export interface DescribedApiError {
 	/** Localized, user-facing sentence. Never empty. */
