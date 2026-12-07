@@ -5493,6 +5493,9 @@ async function* agentLoopInMetadataSnapshot(
 						toolLoadingStrategy,
 						signal: attemptAbort.signal,
 						stickySessionKey: config.narratorId,
+						...(config.reflectionLoop
+							? { transportSessionKey: `reflection:${config.narratorId}:${requestId}` }
+							: {}),
 						reasoningEffort: config.reasoningEffort,
 						serviceTier: requestServiceTier,
 						metadata: config.metadata,

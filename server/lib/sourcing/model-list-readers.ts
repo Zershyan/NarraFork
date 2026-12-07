@@ -14,6 +14,7 @@ export type ModelListSource =
 	| "codex"
 	| "tokendance"
 	| "command-code"
+	| "antigravity"
 	| "nug"
 	| "plugin";
 
@@ -28,6 +29,7 @@ const singletonSources: Partial<Record<SourceGroupView["templateId"], ModelListS
 	codex: "codex",
 	tokendance: "tokendance",
 	"command-code": "command-code",
+	antigravity: "antigravity",
 	nug: "nug",
 	plugin: "plugin",
 };

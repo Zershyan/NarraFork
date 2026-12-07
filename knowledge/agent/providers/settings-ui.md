@@ -64,7 +64,7 @@ verified_at: 2c639f086aef21d60357f1e002e62767938833e8
 ## 关键规则
 - 建立连接：`AddProviderPage` + `provider-catalog.ts`（预设取自 `GET /api/sourcing/templates`）。
 - 排布与状态：`ProviderOverviewView` + `ProviderConfigView` 排布，`ProviderCard`、`ProviderStatusBadge` 显示状态。
-- 协议族区块：`CustomApiProviderSection`（Anthropic/OpenAI/Gemini 等都是它的协议选项）、`NUGProvidersSection`、`CodexSection`、`CommandCodeSection`、`TokenDanceSection`、`PluginProviderSection`。
+- 协议族区块：`CustomApiProviderSection`（Anthropic/OpenAI/Gemini 等都是它的协议选项）、`NUGProvidersSection`、`CodexSection`、`CommandCodeSection`、`TokenDanceSection`、`AntigravitySection`、`PluginProviderSection`。
 - 已退役：`AnthropicProvidersSection.tsx`、`GeminiSection.tsx`、`OpenAIProvidersSection.tsx`、`ProviderDetailPanel.tsx` 的文件内容为空导出。
 - 草稿重放与保存见 `provider-settings-rebase.ts`、`provider-settings-save.ts`、`provider-create-flow.ts`。
 - 本机导入：`/api/provider-import/local/{detect,scan,resolve}`（管理员）扫描本机 claude、codex、opencode、deepseek-harness 的配置，`resolve` 一次最多 32 个 id（`local-provider-import.ts`、`shared/local-provider-import.ts`、`LocalProviderImport.tsx`）。

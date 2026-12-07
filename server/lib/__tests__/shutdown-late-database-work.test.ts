@@ -253,6 +253,7 @@ function sandbox(options: {
 			persistBrowserSessionsForUpdate: settled,
 			closeBrowser: settled,
 			clearCodexResponsesWebSocketSessions: settled,
+			disposeAgySessionPool: settled,
 			closeEditTextWorkers: settled,
 			closeEditorDocumentService: settled,
 			closeFileChangePhysicalAudits: settled,

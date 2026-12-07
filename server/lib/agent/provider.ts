@@ -11,6 +11,7 @@ import type {
 	ReasoningProviderMetadata,
 	WebSearchAction,
 } from "@shared/agent-protocol/types";
+import { ANTIGRAVITY_PROVIDER } from "@shared/antigravity";
 import type { ContextInputCharacters } from "@shared/context-usage";
 import type { NativeMediaInput } from "@shared/media-attachments";
 import type { ProviderReadiness } from "@shared/provider-readiness";
@@ -40,6 +41,9 @@ import { getSourceGroup } from "../sourcing/source-groups";
 import { getServiceTemplate } from "../sourcing/templates";
 import { getTokenDanceCatalogModels, getTokenDanceRuntimeConfig } from "../tokendance-runtime";
 import type { UsageData } from "../usage-tracking";
+import { cachedAgyModels } from "./agy/agy-models";
+import { AntigravityProvider } from "./agy/agy-provider";
+import { getAgySessionPool } from "./agy/agy-session-pool";
 import { AnthropicProvider } from "./anthropic-provider";
 import { CodexProvider } from "./codex-provider";
 import { buildCommandCodeProvider } from "./commandcode-provider";
@@ -474,6 +478,33 @@ builtinProviderSources.register("CommandCode", {
 	],
 });
 
+builtinProviderSources.register(ANTIGRAVITY_PROVIDER, {
+	resolve: (provider) => {
+		if (
+			provider !== ANTIGRAVITY_PROVIDER ||
+			settings.antigravity?.disabled ||
+			settings.agent.disabledProviders?.includes(ANTIGRAVITY_PROVIDER)
+		)
+			return null;
+		if (!getAgySessionPool().resolveExecutable()) return null;
+		return new AntigravityProvider();
+	},
+	listReadiness: () => [
+		{
+			id: `builtin:${ANTIGRAVITY_PROVIDER}`,
+			prefix: ANTIGRAVITY_PROVIDER,
+			name: "Antigravity",
+			ready:
+				!settings.antigravity?.disabled &&
+				!settings.agent.disabledProviders?.includes(ANTIGRAVITY_PROVIDER) &&
+				cachedAgyModels(undefined, {
+					disabled: settings.antigravity?.disabled,
+					configuredPath: settings.antigravity?.executablePath,
+				}).length > 0,
+		},
+	],
+});
+
 /** API families expose the same instances used to construct their adapters. */
 function registerCredentialProviderSource<
 	T extends {
@@ -621,6 +652,7 @@ export async function listProviderReadiness(): Promise<ProviderReadiness[]> {
 		"codex",
 		"tokendance",
 		"tutorial",
+		ANTIGRAVITY_PROVIDER,
 		...builtin.map((entry) => entry.prefix),
 	]);
 	return [...builtin, ...external.filter((entry) => !reserved.has(entry.prefix))];
@@ -659,6 +691,18 @@ function defaultModelForProvider(provider: string): string | null {
 		const codexCustom = custom.find((m) => m.provider === "codex")?.value;
 		const normalized = prefixProviderModel("codex", codexCustom);
 		return normalized ?? "codex:gpt-5.5";
+	}
+	if (provider === ANTIGRAVITY_PROVIDER) {
+		const configured = prefixProviderModel(
+			ANTIGRAVITY_PROVIDER,
+			settings.antigravity?.defaultModel,
+		);
+		if (configured) return configured;
+		const first = cachedAgyModels(undefined, {
+			disabled: settings.antigravity?.disabled,
+			configuredPath: settings.antigravity?.executablePath,
+		})[0]?.id;
+		return first ? `${ANTIGRAVITY_PROVIDER}:${first}` : null;
 	}
 
 	const openaiDefault = prefixProviderModel(
