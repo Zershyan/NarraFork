@@ -4,6 +4,7 @@ import {
 	type WorkflowDirectoryState,
 	type WorkflowEdge,
 	type WorkflowEdgeInput,
+	type WorkflowGraph,
 	type WorkflowNode,
 } from "@shared/workflow";
 
@@ -150,4 +151,130 @@ export function workflowDirections(
 			result.push({ fromId, toId, typeId: draft.typeId, prompt: draft.prompt.trim() });
 	}
 	return result;
+}
+
+type WorkflowConnectionCatalog = Pick<WorkflowGraph, "nodes" | "edges" | "types">;
+export type WorkflowSessionPair = readonly [firstId: string, secondId: string];
+
+export function isWorkflowConnectionMember(node: Pick<WorkflowNode, "available" | "status">) {
+	return node.available && node.status !== "archived";
+}
+
+export function workflowConnectionMembers(nodes: readonly WorkflowNode[]) {
+	return nodes.filter(isWorkflowConnectionMember);
+}
+
+export function workflowConnectionLabels(nodes: readonly WorkflowNode[]): Map<string, string> {
+	const titles = new Map<string, number>();
+	const branches = new Map<string, number>();
+	const branchKey = (node: WorkflowNode) => JSON.stringify([node.title, node.branch]);
+	for (const node of nodes) {
+		titles.set(node.title, (titles.get(node.title) ?? 0) + 1);
+		const key = branchKey(node);
+		branches.set(key, (branches.get(key) ?? 0) + 1);
+	}
+	return new Map(
+		nodes.map((node) => {
+			if (titles.get(node.title) === 1) return [node.id, node.title];
+			const detail =
+				node.branch && node.branch !== node.title && branches.get(branchKey(node)) === 1
+					? node.branch
+					: node.id;
+			return [node.id, `${node.title} · ${detail}`];
+		}),
+	);
+}
+
+function savedWorkflowDirections(edges: readonly WorkflowEdge[], members: readonly WorkflowNode[]) {
+	const ids = new Set(members.map((member) => member.id));
+	return edges.filter(
+		({ fromId, toId, prompt }) =>
+			fromId !== toId && ids.has(fromId) && ids.has(toId) && !!prompt.trim(),
+	);
+}
+
+const searchKey = (text: string) => text.normalize("NFKC").toLowerCase();
+
+export function workflowPromptChoices(graph: WorkflowConnectionCatalog, untyped: string) {
+	const members = workflowConnectionMembers(graph.nodes);
+	const labels = workflowConnectionLabels(members);
+	const names = new Map(graph.types.map(({ id, name }) => [id, name]));
+	return savedWorkflowDirections(graph.edges, members).map((edge) => {
+		const from = labels.get(edge.fromId) ?? edge.fromId;
+		const to = labels.get(edge.toId) ?? edge.toId;
+		const type = (edge.typeId && names.get(edge.typeId)) || untyped;
+		return {
+			id: edge.id,
+			from,
+			to,
+			type,
+			prompt: edge.prompt,
+			search: searchKey(`${from} ${to} ${type} ${edge.prompt}`),
+		};
+	});
+}
+
+export function filterWorkflowPrompts(
+	choices: ReturnType<typeof workflowPromptChoices>,
+	query: string,
+) {
+	const words = searchKey(query).trim().split(/\s+/u);
+	return choices.filter((choice) => words.every((word) => choice.search.includes(word)));
+}
+
+function orderedPair(a: string, b: string): WorkflowSessionPair {
+	return a < b ? [a, b] : [b, a];
+}
+
+export function sameWorkflowPair(a: WorkflowSessionPair, b: WorkflowSessionPair): boolean {
+	return (a[0] === b[0] && a[1] === b[1]) || (a[0] === b[1] && a[1] === b[0]);
+}
+
+export function workflowCloneSources(graph: Pick<WorkflowGraph, "nodes" | "edges">) {
+	const members = workflowConnectionMembers(graph.nodes);
+	const labels = workflowConnectionLabels(members);
+	const pairs = new Map<string, WorkflowSessionPair>();
+	for (const edge of savedWorkflowDirections(graph.edges, members)) {
+		const pair = orderedPair(edge.fromId, edge.toId);
+		pairs.set(JSON.stringify(pair), pair);
+	}
+	return Array.from(pairs, ([id, pair]) => ({
+		id,
+		pair,
+		first: labels.get(pair[0]) ?? pair[0],
+		second: labels.get(pair[1]) ?? pair[1],
+	})).sort((a, b) => a.first.localeCompare(b.first) || a.second.localeCompare(b.second));
+}
+
+export type WorkflowDirectionDrafts = readonly [WorkflowDirectionDraft, WorkflowDirectionDraft];
+
+export function workflowDirectionDraft(
+	edge: WorkflowEdge | undefined,
+	enabled = false,
+): WorkflowDirectionDraft {
+	return { enabled: !!edge || enabled, typeId: edge?.typeId ?? null, prompt: edge?.prompt ?? "" };
+}
+
+type CloneDirection = {
+	kind: "add" | "overwrite" | "keep" | "empty";
+	draft: WorkflowDirectionDraft;
+};
+
+export function workflowCloneDrafts(
+	edges: readonly WorkflowEdge[],
+	source: WorkflowSessionPair,
+	target: WorkflowSessionPair,
+): readonly [CloneDirection, CloneDirection] | null {
+	if (source[0] === source[1] || target[0] === target[1] || sameWorkflowPair(source, target))
+		return null;
+	const [outgoing, incoming] = workflowPairEdges(edges, ...source);
+	const [oldOutgoing, oldIncoming] = workflowPairEdges(edges, ...target);
+	if (!outgoing?.prompt.trim() && !incoming?.prompt.trim()) return null;
+	const copy = (edge?: WorkflowEdge, existing?: WorkflowEdge): CloneDirection => {
+		if (edge?.prompt.trim()) {
+			return { kind: existing ? "overwrite" : "add", draft: workflowDirectionDraft(edge) };
+		}
+		return { kind: existing ? "keep" : "empty", draft: workflowDirectionDraft(existing) };
+	};
+	return [copy(outgoing, oldOutgoing), copy(incoming, oldIncoming)];
 }

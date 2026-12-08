@@ -6304,7 +6304,9 @@ narratorRoutes.patch("/:id/title", async (c) => {
 	const parsed = updateNarratorTitleSchema.safeParse(await c.req.json());
 	if (!parsed.success) throw new ValidationError(parsed.error.message);
 	await narratorService.getById(id, undefined, { signal: c.req.raw.signal });
-	await persistTitle(id, parsed.data.title);
+	if (!(await persistTitle(id, parsed.data.title))) {
+		throw new AppError("Could not save the session title", 500, "NARRATOR_TITLE_UPDATE_FAILED");
+	}
 	return c.json({ ok: true, title: parsed.data.title });
 });
 

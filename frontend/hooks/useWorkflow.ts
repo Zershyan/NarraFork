@@ -1,9 +1,17 @@
 import { useDebouncedValue } from "@mantine/hooks";
 import type { WorkflowGraph, WorkflowNavigationRoot } from "@shared/workflow";
-import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useRef, useSyncExternalStore } from "react";
+import {
+	type QueryClient,
+	useMutation,
+	useQueries,
+	useQuery,
+	useQueryClient,
+} from "@tanstack/react-query";
+import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { ApiError, getAuthSnapshot, subscribeAuth } from "../lib/api/client";
+import { narratorsApi } from "../lib/api/narrators";
 import { type WorkflowAction, workflowsApi } from "../lib/api/workflows";
+import { narratorWSManager } from "../lib/narrator-ws-manager";
 import {
 	isRecentTabsScopeCurrent,
 	type RecentTabsScope,
@@ -16,6 +24,16 @@ export const workflowNavigationKey = ["workflow-navigation"] as const;
 const refreshInterval = 20_000;
 const graphKey = (scope: RecentTabsScope | null, rootId: string | undefined) =>
 	["workflow-graph", scope, rootId] as const;
+
+function refreshWorkflowTitles(qc: QueryClient, rootId: string, scope: RecentTabsScope) {
+	return Promise.all([
+		qc.invalidateQueries({ queryKey: graphKey(scope, rootId), exact: true }),
+		qc.invalidateQueries({
+			queryKey: [...workflowNavigationKey, scope],
+			predicate: ({ queryKey }) => Array.isArray(queryKey[2]) && queryKey[2].includes(rootId),
+		}),
+	]);
+}
 
 export function useWorkflowDirectory(cwd: string, enabled: boolean) {
 	const path = cwd.trim();
@@ -106,8 +124,9 @@ export function useWorkflowGraph(
 	scope: RecentTabsScope | null,
 	visible: boolean,
 ) {
+	const qc = useQueryClient();
 	const lastOpened = useRef<{ rootId: string; scope: RecentTabsScope } | null>(null);
-	return useQuery({
+	const query = useQuery({
 		queryKey: graphKey(scope, rootId),
 		queryFn: async ({ signal }) => {
 			requireRecentTabsScope(scope);
@@ -125,6 +144,71 @@ export function useWorkflowGraph(
 		gcTime: 60_000,
 		retry: false,
 		refetchInterval: visible ? refreshInterval : false,
+	});
+	const membersKey =
+		query.isFetchedAfterMount && query.isSuccess
+			? [...query.data.nodes, ...query.data.archived]
+					.map(({ id }) => id)
+					.sort()
+					.join(",")
+			: "";
+	useEffect(() => {
+		if (!rootId || !membersKey || !isRecentTabsScopeCurrent(scope)) return;
+		const ids = membersKey.split(",");
+		const refresh = (narratorId?: unknown) => {
+			if (
+				!isRecentTabsScopeCurrent(scope) ||
+				narratorWSManager.getConnectionAuthGeneration() !== scope.authGeneration
+			)
+				return;
+			void refreshWorkflowTitles(qc, rootId, scope);
+			if (typeof narratorId === "string") {
+				void qc.invalidateQueries({ queryKey: ["narrators", narratorId], exact: true });
+			}
+		};
+		const listener = narratorWSManager.addListener(
+			{ narratorIds: ids, types: ["title_updated"] },
+			(data) => refresh(data.narratorId),
+		);
+		const subscription = narratorWSManager.subscribe(ids, { kind: "activity" });
+		const unsubscribeConnection = narratorWSManager.onConnectionChange((connected, reconnected) => {
+			if (connected && reconnected) refresh();
+		});
+		return () => {
+			unsubscribeConnection();
+			narratorWSManager.removeListener(listener);
+			narratorWSManager.unsubscribe(subscription);
+		};
+	}, [membersKey, qc, rootId, scope]);
+	return query;
+}
+
+export function useRenameWorkflowSession(rootId: string, memberId: string, scope: RecentTabsScope) {
+	const qc = useQueryClient();
+	return useMutation({
+		scope: { id: `workflow:${rootId}` },
+		meta: { suppressErrorToast: true },
+		mutationFn: async (title: string) => {
+			requireRecentTabsScope(scope);
+			const result = await narratorsApi.updateNarratorTitle(memberId, title);
+			if (!result.ok) throw new Error("The session title was not saved");
+			requireRecentTabsScope(scope);
+			const key = graphKey(scope, rootId);
+			await qc.cancelQueries({ queryKey: key, exact: true });
+			requireRecentTabsScope(scope);
+			qc.setQueryData<WorkflowGraph>(
+				key,
+				(graph) =>
+					graph && {
+						...graph,
+						nodes: graph.nodes.map((node) =>
+							node.id === memberId ? { ...node, title: result.title } : node,
+						),
+					},
+			);
+			void refreshWorkflowTitles(qc, rootId, scope);
+			void qc.invalidateQueries({ queryKey: ["narrators", memberId], exact: true });
+		},
 	});
 }
 
@@ -165,13 +249,13 @@ export function useWorkflowAction(rootId: string, scope: RecentTabsScope | null)
 	});
 }
 
-export function useWorkflowSummary(rootId: string, childId: string) {
+export function useWorkflowSummary(rootId: string, childId: string, visible: boolean) {
 	const scope = useRecentTabsScope();
 	const qc = useQueryClient();
 	const queryKey = ["workflow-summary", scope, rootId, childId] as const;
 	const query = useQuery({
 		queryKey,
-		enabled: !!scope,
+		enabled: visible && !!scope,
 		queryFn: async ({ signal }) => {
 			requireRecentTabsScope(scope);
 			const result = await workflowsApi.summary(rootId, childId, signal);

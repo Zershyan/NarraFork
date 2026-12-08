@@ -1,4 +1,5 @@
 import { Alert, Button, Group, Loader, Stack, Text } from "@mantine/core";
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useWorkflowSummary } from "../../../hooks/useWorkflow";
 import { ApiError } from "../../../lib/api/client";
@@ -6,7 +7,9 @@ import { describeApiError } from "../../../lib/api-error";
 
 export function WorkflowSummaryNotice({ rootId, childId }: { rootId: string; childId: string }) {
 	const { t } = useTranslation("narrators");
-	const { query, change } = useWorkflowSummary(rootId, childId);
+	const [closed, setClosed] = useState(false);
+	const { query, change } = useWorkflowSummary(rootId, childId, !closed);
+	if (closed) return null;
 	if (query.error instanceof ApiError && [401, 403, 404].includes(query.error.status)) return null;
 	const summary = query.data;
 	if (summary?.status === "skipped" || (!summary && !query.isError)) return null;
@@ -22,6 +25,9 @@ export function WorkflowSummaryNotice({ rootId, childId }: { rootId: string; chi
 			role={failed ? "alert" : "status"}
 			icon={pending ? <Loader size="xs" /> : undefined}
 			title={t("workflow.summary.title")}
+			withCloseButton
+			closeButtonLabel={t("workflow.summary.close")}
+			onClose={() => setClosed(true)}
 		>
 			<Stack gap={4}>
 				{summary && (

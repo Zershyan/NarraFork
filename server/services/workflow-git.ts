@@ -2,6 +2,7 @@ import { constants } from "node:fs";
 import { lstat, mkdir, open, opendir, realpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
+	isValidWorkflowWorktreeName,
 	WORKFLOW_ARCHIVE_DIR,
 	WORKFLOW_LIMITS,
 	WORKFLOW_WORKTREE_DIR,
@@ -333,18 +334,28 @@ export async function listWorkflowCheckouts(repo: WorkflowRepository, signal: Ab
 	return checkouts;
 }
 
-export function workflowCheckoutPath(repo: WorkflowRepository, branch: string) {
-	return join(repo.cwd, WORKFLOW_WORKTREE_DIR, worktreeDirectoryName(branch));
+export function workflowCheckoutPath(repo: WorkflowRepository, branch: string, name?: string) {
+	if (name !== undefined && !isValidWorkflowWorktreeName(name)) {
+		throw new ValidationError("Invalid worktree directory name", "WORKFLOW_INVALID_WORKTREE_NAME");
+	}
+	return join(repo.cwd, WORKFLOW_WORKTREE_DIR, name ?? worktreeDirectoryName(branch));
 }
 
 export async function addWorkflowCheckout(
 	repo: WorkflowRepository,
 	source: string,
 	branch: string,
+	destination: string,
 	signal: AbortSignal,
 	beforeAdd: () => Promise<void>,
 ) {
-	const destination = workflowCheckoutPath(repo, branch);
+	const worktreeDir = join(repo.cwd, WORKFLOW_WORKTREE_DIR);
+	if (
+		!paths.equals(dirname(destination), worktreeDir) ||
+		!isValidWorkflowWorktreeName(basename(destination))
+	) {
+		throw new ValidationError("Invalid worktree directory name", "WORKFLOW_INVALID_WORKTREE_NAME");
+	}
 	const sourceConfig = await checkoutConfig(source, signal);
 	const config = source === repo.cwd ? sourceConfig : await checkoutConfig(repo.cwd, signal);
 	const existing = await git(
@@ -363,7 +374,7 @@ export async function addWorkflowCheckout(
 	).trim();
 	if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(sha))
 		throw workflowConflict("Invalid source commit");
-	await realDirectory(join(repo.cwd, WORKFLOW_WORKTREE_DIR), true);
+	await realDirectory(worktreeDir, true);
 	await beforeAdd();
 	signal.throwIfAborted();
 	requireSuccess(

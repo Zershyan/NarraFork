@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { basename } from "node:path";
+import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
 	WorkflowCreateInput,
@@ -24,6 +24,7 @@ const root: WorkflowNode = {
 	x: 0,
 	y: 0,
 	available: true,
+	canRename: false,
 };
 const emptyRoot: WorkflowNode = { ...root, id: "root-empty", title: "Workflow with no children" };
 const child: WorkflowNode = {
@@ -36,8 +37,15 @@ const child: WorkflowNode = {
 	x: 300,
 	y: 0,
 	available: true,
+	canRename: true,
 };
-const archived: WorkflowNode = { ...child, id: "old", title: "Old worker", status: "archived" };
+const archived: WorkflowNode = {
+	...child,
+	id: "old",
+	title: "Old worker",
+	status: "archived",
+	canRename: false,
+};
 const graph = (): WorkflowGraph => ({
 	rootId: root.id,
 	revision: 1,
@@ -85,7 +93,18 @@ let browser: Browser | undefined;
 let server: ReturnType<typeof Bun.serve> | undefined;
 let current: WorkflowGraph;
 let summary: WorkflowSummaryState | null;
-const requests: { pathname: string; body: unknown }[] = [];
+let failRename: boolean;
+const requests: { pathname: string; body: unknown; search?: string }[] = [];
+const titleTopic = (id: string) => `workflow-fixture-title:${id}`;
+const inputField = (label: string) =>
+	`xpath///input[@id=//label[normalize-space(text())=${JSON.stringify(label)}]/@for]`;
+
+function patchMember(id: string, changes: Partial<WorkflowNode>) {
+	current = {
+		...current,
+		nodes: current.nodes.map((node) => (node.id === id ? { ...node, ...changes } : node)),
+	};
+}
 const locate = (page: Page, text: string, dialog = false) =>
 	page.locator(
 		`xpath///${dialog ? "*[@role='dialog']//" : ""}button[normalize-space(.)=${JSON.stringify(text)}]`,
@@ -110,9 +129,14 @@ beforeAll(async () => {
 	server = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
-		async fetch(request) {
+		async fetch(request, http) {
 			const url = new URL(request.url);
 			const { pathname } = url;
+			if (pathname === "/ws/narrator") {
+				return http.upgrade(request, { data: undefined })
+					? undefined
+					: new Response(null, { status: 400 });
+			}
 			if (pathname.startsWith("/narrators/"))
 				return new Response(
 					`<!doctype html><html><head><base href="/">${css.map((path) => `<link rel="stylesheet" href="${path}">`).join("")}<style>.fixture-shell{display:grid;grid-template-columns:185px minmax(0,1fr)}.fixture-main{padding:var(--mantine-spacing-md)}html{--app-shell-content-size:100vh}[data-workflow-view]{height:100vh !important}</style></head><body><div id="root"></div><script type="module" src="${script}"></script></body></html>`,
@@ -149,9 +173,23 @@ beforeAll(async () => {
 				});
 			if (pathname === "/api/projects/resolve-directory")
 				return Response.json({ status: "not_git" });
+			const session = /^\/api\/narrators\/([\w-]+)(\/title)?$/.exec(pathname);
+			if (session) {
+				const [, id, titleRoute] = session;
+				const member = current.nodes.find((node) => node.id === id);
+				if (member && titleRoute && request.method === "PATCH") {
+					const body = (await request.json()) as { title: string };
+					requests.push({ pathname, body });
+					if (failRename) return Response.json({ error: "Title save failed" }, { status: 500 });
+					patchMember(id, { title: body.title });
+					return Response.json({ ok: true, title: body.title });
+				}
+				if (!titleRoute && request.method === "GET")
+					return Response.json({ id, title: member?.title ?? id });
+			}
 			if (pathname.startsWith("/api/workflows")) {
 				const body: unknown = request.body && (await request.json());
-				requests.push({ pathname, body });
+				requests.push({ pathname, body, search: url.search });
 				if (pathname.endsWith("/summary/retry")) {
 					summary = { status: "succeeded", failure: null, canRetry: false, canSkip: false };
 					return Response.json({ summary });
@@ -164,7 +202,13 @@ beforeAll(async () => {
 						revision: current.revision + 1,
 						nodes: [
 							...current.nodes,
-							{ ...child, id: "derived", title: input.branch, branch: input.branch, x: 600 },
+							{
+								...child,
+								id: "derived",
+								title: input.title ?? input.branch,
+								branch: input.branch,
+								x: 600,
+							},
 						],
 					};
 					summary = { status: "running", failure: null, canRetry: false, canSkip: true };
@@ -233,14 +277,29 @@ beforeAll(async () => {
 					if (input.kind === "edges") {
 						if (input.expectedRevision !== current.revision)
 							return Response.json({ code: "WORKFLOW_CONFLICT" }, { status: 409 });
+						const pair = new Set([input.firstId, input.secondId]);
+						const existing = current.edges.filter(
+							(edge) => pair.has(edge.fromId) && pair.has(edge.toId),
+						);
 						current = {
 							...current,
 							revision: current.revision + 1,
-							edges: input.directions.map((edge) => ({
-								id: edge.fromId === child.id ? "from" : "to",
-								revision: 2,
-								...edge,
-							})),
+							edges: [
+								...current.edges.filter((edge) => !existing.includes(edge)),
+								...input.directions.map((edge) => {
+									const prior = existing.find(
+										({ fromId, toId }) => fromId === edge.fromId && toId === edge.toId,
+									);
+									return {
+										...edge,
+										id: prior?.id ?? `${edge.fromId}-to-${edge.toId}`,
+										revision: prior
+											? prior.revision +
+												Number(prior.prompt !== edge.prompt || prior.typeId !== edge.typeId)
+											: 1,
+									};
+								}),
+							],
 						};
 					}
 					if (input.kind === "addType")
@@ -255,6 +314,15 @@ beforeAll(async () => {
 			if (pathname.startsWith("/api/")) return Response.json({});
 			const asset = outputs.get(pathname);
 			return asset ? new Response(asset) : new Response("Not found", { status: 404 });
+		},
+		websocket: {
+			message(socket, raw) {
+				const frame = JSON.parse(String(raw)) as { type: string; narratorIds?: string[] };
+				for (const id of frame.narratorIds ?? []) {
+					if (frame.type === "subscribe") socket.subscribe(titleTopic(id));
+					if (frame.type === "unsubscribe") socket.unsubscribe(titleTopic(id));
+				}
+			},
 		},
 	});
 	browser = await puppeteer.launch({
@@ -276,10 +344,11 @@ afterAll(async () => {
 	server?.stop(true);
 });
 
-async function fixture<T>(run: (page: Page) => Promise<T>) {
+async function fixture<T>(run: (page: Page) => Promise<T>, initial = graph()) {
 	if (!browser || !server) throw new Error("Missing workflow fixture");
-	current = graph();
+	current = initial;
 	summary = null;
+	failRename = false;
 	requests.length = 0;
 	const context = await browser.createBrowserContext();
 	const page = await context.newPage();
@@ -287,6 +356,7 @@ async function fixture<T>(run: (page: Page) => Promise<T>) {
 	page.on("pageerror", (error) => errors.push(error));
 	page.setDefaultTimeout(5000);
 	await page.setViewport({ width: 1100, height: 740 });
+	await page.emulateMediaFeatures([{ name: "prefers-color-scheme", value: "light" }]);
 	try {
 		await page.goto(`${server.url}narrators/root`);
 		const result = await run(page);
@@ -326,6 +396,43 @@ async function clickView(page: Page, view: "graph" | "session" | "split") {
 	await visibleView(page, view);
 }
 
+function positionSaves() {
+	return requests
+		.map(({ body }) => body)
+		.filter((body) => (body as { kind?: string } | null)?.kind === "positions");
+}
+
+function nextPositionSave(page: Page) {
+	return page.waitForResponse(
+		(response) =>
+			response.request().method() === "PATCH" &&
+			response.request().postData()?.includes('"kind":"positions"') === true,
+	);
+}
+
+async function cardPoint(page: Page, id: string) {
+	return page.$eval(`[data-workflow-card="${id}"]`, (card) => {
+		const rect = card.getBoundingClientRect();
+		return { x: rect.left + rect.width / 4, y: rect.top + rect.height / 3 };
+	});
+}
+
+function waitForCardY(page: Page, id: string, y: number, aligned: boolean, x?: number) {
+	return page.waitForFunction(
+		(cardId, targetY, expected, targetX) => {
+			const node = document.querySelector<HTMLElement>(`.react-flow__node[data-id="${cardId}"]`);
+			if (!node?.style.transform) return false;
+			const matrix = new DOMMatrixReadOnly(node.style.transform);
+			const near = Math.abs(matrix.m42 - targetY) < 0.1;
+			return near === expected && (targetX === null || Math.abs(matrix.m41 - targetX) < 0.1);
+		},
+		{},
+		id,
+		y,
+		aligned,
+		x ?? null,
+	);
+}
 async function dragRoot(page: Page, cancel: boolean) {
 	const anchor = await page.$eval(`${rootRow} .mantine-NavLink-root`, (element) => {
 		const rect = element.getBoundingClientRect();
@@ -557,7 +664,7 @@ test(
 			await clickView(page, "session");
 			expect(await page.$(".react-flow")).toBeNull();
 			await clickView(page, "graph");
-			await page.waitForSelector('[data-workflow-direction="from"]', { visible: true });
+			await inspectWorkflowDirections(page, false);
 			const placement = await page.$eval(".react-flow__pane", (element) => {
 				const rect = element.getBoundingClientRect();
 				return { x: rect.left + 40, y: rect.top + 95 };
@@ -669,19 +776,17 @@ test(
 			await page.waitForSelector(menu, { hidden: true });
 			await page.mouse.move(card.x - 45, card.y);
 			await page.mouse.down();
-			await page.mouse.move(card.x - 20, card.y + 55, { steps: 6 });
-			expect(
-				requests.some((entry) => (entry.body as { kind?: string } | null)?.kind === "positions"),
-			).toBe(false);
-			await Promise.all([
-				page.waitForResponse(
-					(res) => res.request().postData()?.includes('"kind":"positions"') === true,
-				),
-				page.mouse.up(),
+			await page.mouse.move(card.x - 20, card.y + 6, { steps: 6 });
+			expect(await page.$("[data-workflow-guide]")).toBeNull();
+			expect(positionSaves()).toHaveLength(0);
+			await Promise.all([nextPositionSave(page), page.mouse.up()]);
+			expect(positionSaves()).toEqual([
+				{
+					kind: "positions",
+					positions: [{ id: "child", x: expect.any(Number), y: expect.any(Number) }],
+				},
 			]);
-			expect(
-				requests.filter((entry) => (entry.body as { kind?: string } | null)?.kind === "positions"),
-			).toHaveLength(1);
+			expect(current.nodes.find((node) => node.id === "child")?.y).not.toBe(root.y);
 			const source = await center('[data-workflow-card="root"] [data-handleid="out-right"]');
 			const target = await center('[data-workflow-card="child"] [data-handleid="in-left"]');
 			await page.mouse.move(source.x, source.y);
@@ -712,17 +817,15 @@ test(
 );
 
 test(
-	"a derived worktree shows the inherited model, restores the manual choice, and retries its summary in the new session",
+	"派生工作树可独立命名，保留手选模型并在新会话重试摘要",
 	async () =>
 		fixture(async (page) => {
 			await visibleView(page, "graph");
 			const layoutKey = `narrafork_workflow_view:${JSON.stringify(["fixture-user", "root"])}`;
 			await page.evaluate((key) => localStorage.setItem(key, "graph"), layoutKey);
-			const field = (label: string) =>
-				`xpath///input[@id=//label[normalize-space(text())=${JSON.stringify(label)}]/@for]`;
 			const inherit = () =>
 				page.locator('xpath///label[normalize-space(.)="Inherit model settings"]').click();
-			const modelField = field("Model");
+			const modelField = inputField("Model");
 			const model = async () => {
 				const handle = await page.waitForSelector(modelField);
 				if (!handle) throw new Error("Missing worktree model picker");
@@ -745,7 +848,16 @@ test(
 					'xpath///*[@role="menuitem"][normalize-space(.)="Create worktree from this session"]',
 				)
 				.click();
-			await page.locator(field("New branch name")).fill("feature/derived");
+			await page.locator(inputField("New branch name")).fill("feature/derived");
+			await page.waitForSelector(inputField("Worktree directory name"), { hidden: true });
+			await locate(page, "Advanced options", true).click();
+			const directory = page.locator(inputField("Worktree directory name"));
+			await directory.fill("../outside");
+			await page.waitForSelector('[role="dialog"] button[type="submit"]:disabled');
+			await directory.fill("derived-checkout");
+			await page.locator(inputField("Session title")).fill("Derived review session");
+			await locate(page, "Advanced options", true).click();
+			await page.waitForSelector(inputField("Worktree directory name"), { hidden: true });
 			await page.locator(modelField).click();
 			await page
 				.locator('xpath///*[@role="option"][normalize-space(.)="Manual fixture model"]')
@@ -754,16 +866,19 @@ test(
 			expect(await model()).toEqual({ value: child.model, disabled: true });
 			await inherit();
 			expect(await model()).toEqual({ value: "Manual fixture model", disabled: false });
-			await page.locator(field("Conversation context")).click();
+			await page.locator(inputField("Conversation context")).click();
 			await page.locator('xpath///*[@role="option"][normalize-space(.)="Summary"]').click();
 			await locate(page, "New worktree", true).click();
 			await page.waitForSelector('[role="dialog"]', { hidden: true });
 			await visibleView(page, "split");
 			await page.waitForSelector('[data-chat-probe="derived"]');
+			await page.waitForSelector('[data-workflow-card="derived"] [title="Derived review session"]');
 			await page.locator('::-p-text("Generating the source session summary…")').wait();
 			expect(await page.evaluate((key) => localStorage.getItem(key), layoutKey)).toBe("graph");
 			expect(requests.find((entry) => entry.pathname.endsWith("/worktrees"))?.body).toMatchObject({
 				branch: "feature/derived",
+				worktreeName: "derived-checkout",
+				title: "Derived review session",
 				sourceId: "child",
 				inheritContext: "compressed",
 				inheritModel: false,
@@ -775,7 +890,544 @@ test(
 				.wait();
 			await locate(page, "Retry summary").click();
 			await page.locator('::-p-text("The summary was added to this session")').wait();
+			await page.click('button[aria-label="Dismiss summary notice"]');
+			await page.waitForSelector('button[aria-label="Dismiss summary notice"]', { hidden: true });
+			await page.waitForSelector('[data-chat-probe="derived"]');
 			expect(requests.filter((entry) => entry.pathname.endsWith("/worktrees"))).toHaveLength(1);
+			expect(requests.some(({ pathname }) => pathname.endsWith("/summary/skip"))).toBe(false);
 		}),
 	25_000,
 );
+
+test(
+	"流图改名复用会话标题，保存失败保留输入并同步外部更名",
+	async () =>
+		fixture(async (page) => {
+			const card = '[data-workflow-card="child"]';
+			const label = (title: string) => `${card} [title=${JSON.stringify(title)}]`;
+			const side = '[data-workflow-child="child"]';
+			const menuItem = (title: string) =>
+				`xpath///*[@role="menuitem"][normalize-space(.)=${JSON.stringify(title)}]`;
+			await page.waitForSelector(label(child.title));
+			await page.click(disclosure);
+			await page.waitForSelector(side, { visible: true });
+			await page.click(`${card} button[aria-label="Actions for Worker session"]`);
+			await page.locator(menuItem("Rename session")).click();
+			const input = inputField("Session title");
+			const value = async () => {
+				const inputHandle = await page.waitForSelector(input);
+				return inputHandle?.evaluate((node) => (node as HTMLInputElement).value);
+			};
+			expect(await value()).toBe(child.title);
+			await locate(page, "Cancel", true).click();
+			await page.waitForSelector('[role="dialog"]', { hidden: true });
+			await page.click(card, { button: "right" });
+			await page.click('[data-context-menu-item="rename"]');
+			const renamed = "Renamed worker session";
+			await page.locator(input).fill(renamed);
+			failRename = true;
+			await locate(page, "Save", true).click();
+			await page.waitForSelector('[role="dialog"] [role="alert"]');
+			expect(await value()).toBe(renamed);
+			expect(await page.$(label(renamed))).toBeNull();
+			failRename = false;
+			await locate(page, "Save", true).click();
+			await page.waitForSelector('[role="dialog"]', { hidden: true });
+			await page.waitForSelector(label(renamed));
+			await page.waitForFunction(
+				(selector, title) => document.querySelector(selector)?.textContent?.includes(title),
+				{},
+				side,
+				renamed,
+			);
+			expect(
+				requests.filter(({ pathname }) => pathname === "/api/narrators/child/title").at(-1)?.body,
+			).toEqual({ title: renamed });
+			expect(await page.$(`${card} [title=${JSON.stringify(child.branch)}]`)).not.toBeNull();
+			await page.click(`${card} button[aria-label="Open session: ${renamed}"]`);
+			await visibleView(page, "split");
+			await page.waitForSelector(
+				'[data-workflow-session-pane] [data-narrator-header-layout] [title="Renamed worker session"]',
+			);
+
+			await clickView(page, "session");
+			const external = "Title from the session page";
+			const requestStart = requests.length;
+			patchMember(child.id, { title: external, canRename: false });
+			const frame = JSON.stringify({
+				type: "title_updated",
+				narratorId: child.id,
+				title: external,
+			});
+			const deadline = Date.now() + 5_000;
+			while (!server?.publish(titleTopic(child.id), frame)) {
+				if (Date.now() >= deadline) throw new Error("流图未订阅会话标题事件");
+				await Bun.sleep(20);
+			}
+			await page.waitForSelector(
+				`[data-workflow-session-pane] [title=${JSON.stringify(external)}]`,
+			);
+			await page.waitForFunction(
+				(selector, title) => document.querySelector(selector)?.textContent?.includes(title),
+				{},
+				side,
+				external,
+			);
+			await clickView(page, "split");
+			await page.waitForSelector(label(external));
+			expect(
+				requests
+					.slice(requestStart)
+					.filter(({ pathname }) => pathname === "/api/workflows/root")
+					.map(({ search }) => search),
+			).toEqual(["?snapshot=1"]);
+			await page.click(`${card} button[aria-label="Actions for ${external}"]`);
+			await page.waitForSelector(menuItem("Create worktree from this session"));
+			expect(await page.$(menuItem("Rename session"))).toBeNull();
+			await page.keyboard.press("Escape");
+			await page.click(card, { button: "right" });
+			await page.waitForSelector('[data-context-menu-item="worktree"]');
+			expect(await page.$('[data-context-menu-item="rename"]')).toBeNull();
+		}),
+	25_000,
+);
+
+test(
+	"Ctrl 拖动可即时切换吸附，在放大画布上仅保存最终对齐坐标",
+	async () =>
+		fixture(async (page) => {
+			await page.waitForSelector('[data-workflow-direction="to"]');
+			const pane = await page.$eval(".react-flow__pane", (element) => {
+				const rect = element.getBoundingClientRect();
+				return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+			});
+			await page.mouse.move(pane.x, pane.y);
+			await page.keyboard.down("Control");
+			await page.mouse.wheel({ deltaY: -280 });
+			await page.waitForFunction(() => {
+				const viewport = document.querySelector<HTMLElement>(".react-flow__viewport");
+				return viewport && new DOMMatrixReadOnly(viewport.style.transform).m11 > 1.3;
+			});
+			await page.keyboard.up("Control");
+			const card = await cardPoint(page, "child");
+			const yGuide = '[data-workflow-guide="y"]';
+			await page.mouse.move(card.x, card.y);
+			await page.mouse.down();
+			await page.mouse.move(card.x - 24, card.y + 6, { steps: 6 });
+			await waitForCardY(page, "child", root.y, false);
+			await page.keyboard.down("Control");
+			await page.waitForSelector(yGuide);
+			await waitForCardY(page, "child", root.y, true);
+			await page.keyboard.up("Control");
+			await page.waitForFunction((selector) => !document.querySelector(selector), {}, yGuide);
+			await waitForCardY(page, "child", root.y, false);
+			await page.keyboard.down("Control");
+			await page.waitForSelector(yGuide);
+			await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+			await page.waitForFunction((selector) => !document.querySelector(selector), {}, yGuide);
+			await waitForCardY(page, "child", root.y, false);
+			await page.keyboard.up("Control");
+			await page.keyboard.down("Control");
+			await page.waitForSelector(yGuide);
+			const shots = process.env.NF_WORKFLOW_SHOTS_DIR;
+			if (shots)
+				await page.screenshot({ path: join(shots, "workflow-guides.png") as `${string}.png` });
+			expect(positionSaves()).toHaveLength(0);
+			await Promise.all([nextPositionSave(page), page.mouse.up()]);
+			await page.keyboard.up("Control");
+			await page.waitForFunction((selector) => !document.querySelector(selector), {}, yGuide);
+			await waitForCardY(page, "child", root.y, true);
+			expect(positionSaves()).toEqual([
+				{ kind: "positions", positions: [{ id: "child", x: expect.any(Number), y: root.y }] },
+			]);
+			const aligned = current.nodes.find((node) => node.id === "child");
+			if (!aligned) throw new Error("缺少已保存的卡片");
+			expect(aligned.x).toBeLessThan(child.x);
+			await waitForCardY(page, "child", root.y, true, aligned.x);
+			await page.focus('.react-flow__node[data-id="child"]');
+			await page.keyboard.press("Enter");
+			await Promise.all([nextPositionSave(page), page.keyboard.press("ArrowDown")]);
+			expect(positionSaves()).toHaveLength(2);
+			expect(current.nodes.find((node) => node.id === "child")).toMatchObject({
+				x: aligned.x,
+				y: root.y + 5,
+			});
+		}),
+	20_000,
+);
+
+test("Ctrl 拖动不吸附到不可用、归档或画布外的卡片", async () => {
+	const initial = graph();
+	initial.nodes = [
+		{ ...root, available: false },
+		child,
+		{ ...child, id: "offscreen", x: -1400, y: child.y },
+	];
+	initial.archived = [{ ...archived, x: root.x, y: root.y }];
+	await fixture(async (page) => {
+		await page.waitForSelector('[data-workflow-direction="to"]');
+		const point = await cardPoint(page, "child");
+		await page.mouse.move(point.x, point.y);
+		await page.keyboard.down("Control");
+		await page.mouse.wheel({ deltaY: -510 });
+		await page.keyboard.up("Control");
+		await page.waitForFunction(() => {
+			const offscreen = document
+				.querySelector('[data-workflow-card="offscreen"]')
+				?.getBoundingClientRect();
+			const flow = document.querySelector(".nf-workflow-flow")?.getBoundingClientRect();
+			return offscreen && flow && offscreen.right < flow.left;
+		});
+		await page.mouse.move(point.x, point.y);
+		await page.keyboard.down("Control");
+		await page.mouse.down();
+		await page.mouse.move(point.x - 24, point.y + 4, { steps: 6 });
+		await waitForCardY(page, "child", root.y, false);
+		expect(await page.$("[data-workflow-guide]")).toBeNull();
+		expect(positionSaves()).toHaveLength(0);
+		await Promise.all([nextPositionSave(page), page.mouse.up()]);
+		await page.keyboard.up("Control");
+		expect(positionSaves()).toHaveLength(1);
+		expect(current.nodes.find((node) => node.id === "child")?.y).toBeGreaterThan(0);
+	}, initial);
+}, 20_000);
+async function inspectWorkflowDirections(page: Page, vertical: boolean) {
+	await page.waitForSelector('[data-workflow-direction="to"]', { visible: true });
+	await page.waitForSelector('[data-workflow-direction="from"]', { visible: true });
+	const rendered = await page.evaluate((vertical) => {
+		const card = (id: string) =>
+			document.querySelector<HTMLElement>(`[data-workflow-card="${id}"]`);
+		const a = card("root");
+		const b = card("child");
+		const label = (id: string) =>
+			document.querySelector<HTMLElement>(`[data-workflow-direction="${id}"]`);
+		const first = label("to");
+		const second = label("from");
+		const path = (id: string) =>
+			document.querySelector<SVGPathElement>(
+				`.react-flow__edge[data-id="${id}"] .react-flow__edge-path`,
+			);
+		const outgoing = path("to");
+		const returning = path("from");
+		if (!a || !b || !first || !second || !outgoing || !returning) return null;
+		const r = first.getBoundingClientRect();
+		const s = second.getBoundingClientRect();
+		const ar = a.getBoundingClientRect();
+		const br = b.getBoundingClientRect();
+		const onSide = (path: SVGPathElement, rect: DOMRect, start: boolean, positive: boolean) => {
+			const matrix = path.getScreenCTM();
+			if (!matrix) return false;
+			const point = path
+				.getPointAtLength(start ? 0 : path.getTotalLength())
+				.matrixTransform(matrix);
+			return vertical
+				? Math.abs(point.y - (positive ? rect.bottom : rect.top)) < 10
+				: Math.abs(point.x - (positive ? rect.right : rect.left)) < 10;
+		};
+		const accessible = (label: HTMLElement, rect: DOMRect) =>
+			document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2) === label;
+		return {
+			separate: r.right <= s.left || s.right <= r.left || r.bottom <= s.top || s.bottom <= r.top,
+			reachable: accessible(first, r) && accessible(second, s),
+			facing:
+				onSide(outgoing, ar, true, true) &&
+				onSide(outgoing, br, false, false) &&
+				onSide(returning, br, true, false) &&
+				onSide(returning, ar, false, true),
+			style: [
+				getComputedStyle(outgoing).strokeDasharray,
+				getComputedStyle(returning).strokeDasharray,
+			],
+		};
+	}, vertical);
+	expect(rendered).toEqual({
+		separate: true,
+		reachable: true,
+		facing: true,
+		style: ["none", "5px, 4px"],
+	});
+}
+
+test("上下错位时走上下端口，双向长标签可点击，深浅主题和分栏保持清晰", async () => {
+	const initial = graph();
+	const session = {
+		...child,
+		title: "same-title-and-branch",
+		branch: "same-title-and-branch",
+		x: 110,
+		y: 190,
+	};
+	initial.nodes = [root, session];
+	initial.types = [
+		{ id: "done", name: "Deliver the finished report for review" },
+		{ id: "answer", name: "Reply with the suggested follow-up" },
+	];
+	initial.edges = initial.edges.map((edge) =>
+		edge.id === "from" ? { ...edge, typeId: "answer" } : edge,
+	);
+	await fixture(async (page) => {
+		await visibleView(page, "graph");
+		await inspectWorkflowDirections(page, true);
+		const rootCard = '[data-workflow-card="root"]';
+		const childCard = '[data-workflow-card="child"]';
+		expect(
+			await page.$(
+				`${rootCard}[data-role="root"][data-current="true"] .nf-workflow-card-branch[title="main"]`,
+			),
+		).not.toBeNull();
+		expect(await page.$(`${childCard} .nf-workflow-card-branch`)).toBeNull();
+		const shots = process.env.NF_WORKFLOW_SHOTS_DIR;
+		if (shots)
+			await page.screenshot({ path: join(shots, "workflow-light.png") as `${string}.png` });
+		for (const [id, prompt] of [
+			["to", "Send the report"],
+			["from", "Send an answer"],
+		]) {
+			await page.click(`[data-workflow-direction="${id}"]`);
+			const first = await page.$eval('[role="dialog"] fieldset textarea', (area) => area.value);
+			expect(first).toBe(prompt);
+			await page.keyboard.press("Escape");
+			await page.waitForSelector('[role="dialog"]', { hidden: true });
+		}
+		const surface = () => page.$eval(rootCard, (card) => getComputedStyle(card).backgroundColor);
+		const light = await surface();
+		await page.emulateMediaFeatures([{ name: "prefers-color-scheme", value: "dark" }]);
+		await page.waitForSelector('html[data-mantine-color-scheme="dark"] .react-flow.dark');
+		await clickView(page, "split");
+		await page.click('[aria-label="Reset graph view"]');
+		await page.waitForFunction(() => {
+			const flow = document.querySelector(".nf-workflow-flow")?.getBoundingClientRect();
+			const cards = document.querySelectorAll("[data-workflow-card]");
+			return (
+				flow &&
+				cards.length === 2 &&
+				Array.from(cards).every((card) => {
+					const rect = card.getBoundingClientRect();
+					return rect.left > flow.left && rect.right < flow.right;
+				})
+			);
+		});
+		expect(await surface()).not.toBe(light);
+		await inspectWorkflowDirections(page, true);
+		if (shots)
+			await page.screenshot({ path: join(shots, "workflow-dark-split.png") as `${string}.png` });
+		const card = await cardPoint(page, "child");
+		await page.mouse.click(card.x, card.y);
+		await page.waitForSelector(`${childCard}[data-selected="true"][data-current="false"]`);
+		expect(await page.$(`${rootCard}[data-current="true"][data-selected="false"]`)).not.toBeNull();
+	}, initial);
+}, 20_000);
+
+function edgeSaves() {
+	return requests
+		.map(({ body }) => body as WorkflowGraphMutation | null)
+		.filter((body) => body?.kind === "edges");
+}
+
+async function workflowOption(page: Page, field: string, label: string, query = label) {
+	const locator = page.locator(inputField(field));
+	await locator.click();
+	await locator.fill(query);
+	const list = await page.$eval(inputField(field), (input) => input.getAttribute("aria-controls"));
+	if (!list) throw new Error(`下拉列表未打开：${field}`);
+	const option = await page.waitForSelector(
+		`xpath///div[@id=${JSON.stringify(list)}]//*[@role="option"][normalize-space(.)=${JSON.stringify(label)}]`,
+		{ visible: true },
+	);
+	if (!option) throw new Error(`找不到选项：${label}`);
+	return option;
+}
+
+async function chooseWorkflowOption(page: Page, field: string, label: string, query = label) {
+	await (await workflowOption(page, field, label, query)).click();
+}
+
+const cloneTitle = "Clone connection settings";
+const sourceLabel = `Worker session (A) · ${longTitle} (B)`;
+const targetNames = ["Target Alpha", "Target Beta"] as const;
+const targetIds = ["target-a", "target-b"] as const;
+
+function cloneFixtureGraph(bothDirections: boolean): WorkflowGraph {
+	const config = graph();
+	config.nodes = [
+		...config.nodes,
+		{ ...child, id: targetIds[0], title: targetNames[0], x: 15, y: 190 },
+		{ ...child, id: targetIds[1], title: targetNames[1], x: 330, y: 190 },
+		{ ...child, id: "locked", title: "Unavailable target", available: false, x: 600, y: 190 },
+	];
+	if (!bothDirections) config.edges = config.edges.filter((edge) => edge.id === "from");
+	config.edges.push(
+		{
+			id: "target-out",
+			fromId: targetIds[0],
+			toId: targetIds[1],
+			typeId: "done",
+			prompt: "Target outgoing originally",
+			revision: 1,
+		},
+		{
+			id: "target-in",
+			fromId: targetIds[1],
+			toId: targetIds[0],
+			typeId: "done",
+			prompt: "Target reverse stays",
+			revision: 1,
+		},
+	);
+	return config;
+}
+
+test("编辑连线可按提示词内容搜索，仅填当前方向，取消不保存", async () => {
+	await fixture(async (page) => {
+		await page.waitForSelector('[data-workflow-direction="to"]');
+		await page.click('[data-workflow-direction="to"]');
+		const fieldset = '[role="dialog"] fieldset';
+		await page.waitForSelector(`${fieldset} textarea`);
+		const original = await page.$$eval(`${fieldset} textarea`, (fields) =>
+			fields.map((field) => field.value),
+		);
+		const types = await page.$$eval(`${fieldset} input[readonly]`, (fields) =>
+			fields.map((field) => (field as HTMLInputElement).value),
+		);
+		const reuse =
+			'xpath///*[@role="dialog"]//fieldset[1]//button[normalize-space(.)="Use an existing prompt"]';
+		await page.locator(reuse).click();
+		await chooseWorkflowOption(
+			page,
+			"Search by session, type, or prompt",
+			`Worker session → ${longTitle} · No type`,
+			"Send an answer",
+		);
+		const promptPreview = '[aria-label="Saved prompt preview"]';
+		expect(await page.$eval(promptPreview, (element) => element.textContent)).toBe(
+			"Send an answer",
+		);
+		await locate(page, "Fill in prompt", true).click();
+		expect(original).toEqual(["Send the report", "Send an answer"]);
+		expect(
+			await page.$$eval(`${fieldset} textarea`, (fields) => fields.map((field) => field.value)),
+		).toEqual(["Send an answer", "Send an answer"]);
+		expect(
+			await page.$$eval(`${fieldset} input[readonly]`, (fields) =>
+				fields.map((field) => (field as HTMLInputElement).value),
+			),
+		).toEqual(types);
+		await locate(page, "Cancel", true).click();
+		await page.waitForSelector('[role="dialog"]', { hidden: true });
+		expect(edgeSaves()).toEqual([]);
+	});
+}, 20_000);
+
+test("双向克隆预览覆盖并只保存目标，保留原会话对且可继续克隆", async () => {
+	const initial = cloneFixtureGraph(true);
+	const source = initial.edges.filter(({ id }) => id === "to" || id === "from");
+	await fixture(async (page) => {
+		await locate(page, cloneTitle).click();
+		await chooseWorkflowOption(page, "Source session pair", sourceLabel, "Worker session");
+		await chooseWorkflowOption(page, "Target session A", "Worker session");
+		const samePair = await workflowOption(page, "Target session B", longTitle, "Workflow root");
+		expect(await samePair.evaluate((option) => option.hasAttribute("data-combobox-disabled"))).toBe(
+			true,
+		);
+		await chooseWorkflowOption(page, "Target session A", targetNames[0]);
+		await chooseWorkflowOption(page, "Target session B", targetNames[1]);
+		await page.locator(`::-p-text("${targetNames[0]} → ${targetNames[1]}")`).wait();
+		await page.locator('::-p-text("Send the report")').wait();
+		await page.locator('::-p-text("Send an answer")').wait();
+		await locate(page, "Fill draft and replace marked directions", true).click();
+		await locate(page, "Cancel", true).click();
+		await page.waitForSelector('[role="dialog"]', { hidden: true });
+		expect(edgeSaves()).toEqual([]);
+		await locate(page, cloneTitle).click();
+		await chooseWorkflowOption(page, "Source session pair", sourceLabel, "Worker session");
+		await chooseWorkflowOption(page, "Target session A", targetNames[0]);
+		await chooseWorkflowOption(page, "Target session B", targetNames[1]);
+		await locate(page, "Fill draft and replace marked directions", true).click();
+		const fields = '[role="dialog"] fieldset textarea';
+		await page.waitForSelector(fields);
+		expect(await page.$$eval(fields, (inputs) => inputs.map((input) => input.value))).toEqual([
+			"Send an answer",
+			"Send the report",
+		]);
+		expect(edgeSaves()).toEqual([]);
+		await locate(page, "Save", true).click();
+		await locate(page, "Clone to another pair", true).wait();
+		expect(edgeSaves()).toEqual([
+			{
+				kind: "edges",
+				expectedRevision: 1,
+				firstId: targetIds[0],
+				secondId: targetIds[1],
+				directions: [
+					{ fromId: targetIds[0], toId: targetIds[1], typeId: null, prompt: "Send an answer" },
+					{ fromId: targetIds[1], toId: targetIds[0], typeId: "done", prompt: "Send the report" },
+				],
+			},
+		]);
+		expect(current.edges.filter(({ id }) => id === "to" || id === "from")).toEqual(source);
+		await locate(page, "Clone to another pair", true).click();
+		expect(
+			await page.$eval(
+				inputField("Source session pair"),
+				(input) => (input as HTMLInputElement).value,
+			),
+		).toBe(sourceLabel);
+		for (const slot of ["Target session A", "Target session B"]) {
+			expect(await page.$eval(inputField(slot), (input) => (input as HTMLInputElement).value)).toBe(
+				"",
+			);
+		}
+
+		await chooseWorkflowOption(page, "Target session A", targetNames[0]);
+		await chooseWorkflowOption(page, "Target session B", "Worker session");
+		await locate(page, "Fill in target draft", true).click();
+		await locate(page, "Save", true).click();
+		await locate(page, "Clone to another pair", true).wait();
+		expect(edgeSaves()).toHaveLength(2);
+		expect(current.edges.filter(({ id }) => id === "to" || id === "from")).toEqual(source);
+	}, initial);
+}, 20_000);
+
+test("单向克隆保留目标反向，遇到并发修改后须重新预览", async () => {
+	await fixture(async (page) => {
+		await locate(page, cloneTitle).click();
+		await chooseWorkflowOption(page, "Source session pair", sourceLabel, "Worker session");
+		await chooseWorkflowOption(page, "Target session A", targetNames[0]);
+		await chooseWorkflowOption(page, "Target session B", targetNames[1]);
+		await page.locator('::-p-text("Target reverse stays")').wait();
+		expect(
+			(await page.$eval('[role="dialog"]', (dialog) => dialog.textContent))?.includes("Keep"),
+		).toBe(true);
+		await locate(page, "Fill draft and replace marked directions", true).click();
+		const before = current.edges.filter(({ id }) => id.startsWith("target-"));
+		await page
+			.locator('xpath///*[@role="dialog"]//fieldset[1]//textarea')
+			.fill("Edited outgoing draft");
+		current = {
+			...current,
+			revision: 2,
+			edges: current.edges.map((edge) =>
+				edge.id === "from" ? { ...edge, prompt: "Reply with the new report", revision: 2 } : edge,
+			),
+		};
+		await locate(page, "Save", true).click();
+		await locate(page, "Preview again", true).wait();
+		expect(current.edges.filter(({ id }) => id.startsWith("target-"))).toEqual(before);
+		expect(await page.$eval('[role="dialog"] fieldset textarea', (area) => area.value)).toBe(
+			"Edited outgoing draft",
+		);
+		expect(edgeSaves()).toHaveLength(1);
+		await locate(page, "Preview again", true).click();
+		await page.locator('::-p-text("Reply with the new report")').wait();
+		await locate(page, "Fill draft and replace marked directions", true).click();
+		await locate(page, "Save", true).click();
+		await locate(page, "Clone to another pair", true).wait();
+		expect(current.edges.find(({ id }) => id === "target-in")).toEqual(
+			before.find(({ id }) => id === "target-in"),
+		);
+		expect(current.edges.find(({ id }) => id === "target-out")).toMatchObject({
+			typeId: null,
+			prompt: "Reply with the new report",
+		});
+	}, cloneFixtureGraph(false));
+}, 20_000);

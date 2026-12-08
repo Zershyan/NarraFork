@@ -1,7 +1,7 @@
 import "@mantine/core/styles.css";
 import "../../../styles/wco.css";
 import { Button, MantineProvider } from "@mantine/core";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import {
 	createRootRoute,
 	createRoute,
@@ -16,6 +16,8 @@ import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { I18nextProvider } from "react-i18next";
 import { confirmAuthUser, setToken } from "../../../lib/api/client";
+import { narratorsApi } from "../../../lib/api/narrators";
+import { narratorWSManager } from "../../../lib/narrator-ws-manager";
 import { getRecentTabsScope } from "../../../lib/recent-tabs-owner";
 import { useWcoTitlebarRows } from "../../../lib/wco-titlebar";
 import {
@@ -49,6 +51,7 @@ await i18n.init({
 });
 const query = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 confirmAuthUser(setToken("workflow-browser-fixture"), "fixture-user");
+narratorWSManager.connect();
 
 function FixturePage() {
 	const scope = getRecentTabsScope();
@@ -56,6 +59,11 @@ function FixturePage() {
 	const { narratorId } = useParams({ strict: false });
 	const id = narratorId ?? "root";
 	const rootId = id === "plain" ? undefined : id === "root-empty" ? id : "root";
+	const { data: session } = useQuery({
+		queryKey: ["narrators", id],
+		queryFn: ({ signal }) => narratorsApi.getNarrator(id, signal),
+		enabled: id !== rootId && !!rootId,
+	});
 	const view = readWorkflowView(
 		(useLocation().search as { workflowView?: unknown }).workflowView,
 		scope.userId,
@@ -126,7 +134,7 @@ function FixturePage() {
 									<div style={{ display: "flex", gap: 8, alignItems: "center" }}>
 										<NarratorPanelHeaderTitle
 											narratorId={id}
-											narrator={{ title: id }}
+											narrator={{ title: session?.title ?? id }}
 											hostOwnsTitle={false}
 											isWorkspacePreview={false}
 											titleFullWidth={titleWidth}
@@ -178,7 +186,7 @@ if (!mount) throw new Error("Missing mount point");
 createRoot(mount).render(
 	<QueryClientProvider client={query}>
 		<I18nextProvider i18n={i18n}>
-			<MantineProvider forceColorScheme="light">
+			<MantineProvider defaultColorScheme="auto">
 				<RouterProvider router={router} />
 			</MantineProvider>
 		</I18nextProvider>

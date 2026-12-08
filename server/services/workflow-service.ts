@@ -338,6 +338,7 @@ async function createChild(input: {
 	checkout: WorkflowCheckout;
 	actor: NarratorPrincipal;
 	index: number;
+	title?: string;
 	position?: { x: number; y: number };
 	requestId?: string;
 	source?: Narrator;
@@ -352,7 +353,7 @@ async function createChild(input: {
 	return narratorService.create(
 		{
 			cwd: checkout.path,
-			title: checkout.label,
+			title: input.title ?? checkout.label,
 			contextProjectId: root.contextProjectId,
 			ownerUserId: input.discovery ? (root.ownerUserId ?? actor.userId) : actor.userId,
 			visibility: "private",
@@ -577,6 +578,13 @@ async function authorizeDestination(
 		throw new NotFoundError("Workflow", binding.root.id);
 }
 
+function worktreeDestinationOccupied() {
+	return workflowConflict(
+		"A directory or worktree already occupies the destination path",
+		"WORKFLOW_WORKTREE_EXISTS",
+	);
+}
+
 export async function addWorkflowWorktree(
 	rootId: string,
 	input: WorkflowWorktreeInput,
@@ -606,7 +614,7 @@ export async function addWorkflowWorktree(
 				const member = findMember(rootId, sourceId);
 				assertWorkflowMemberTx(db, rootId, sourceId, true);
 				if (!source.cwd || !paths.equals(source.cwd, member.path)) throw workflowUnknown();
-				const destination = workflowCheckoutPath(repo, input.branch);
+				const destination = workflowCheckoutPath(repo, input.branch, input.worktreeName);
 				await authorizeDestination(binding, destination, signal);
 				const members = membersOf(rootId);
 				const checkout = (await listWorkflowCheckouts(repo, signal)).find((item) =>
@@ -624,17 +632,36 @@ export async function addWorkflowWorktree(
 					if (!op.fresh && (!checkout || checkout.archived || checkout.branch !== input.branch))
 						throw workflowUnknown();
 					if (op.fresh && (checkout || (await pathExists(destination)))) {
-						throw workflowConflict(
-							"A directory or worktree already occupies this branch path",
-							"WORKFLOW_WORKTREE_EXISTS",
-						);
+						throw worktreeDestinationOccupied();
 					}
 					const adopted =
 						checkout && members.find((value) => value.registration === checkout.registration);
 					if (adopted) {
-						if (input.inheritContext && input.inheritContext !== "fresh") throw workflowUnknown();
-						completeWorkflowOperation(db, input.requestId, adopted.narratorId);
-						return adopted.narratorId;
+						return db.transaction((tx) => {
+							const id = adopted.narratorId;
+							assertCommunicationAccessTx(
+								tx,
+								id,
+								currentCommunicationPrincipalTx(tx, actor.userId),
+								"read",
+							);
+							if (input.title !== undefined) {
+								const existing = tx
+									.select({ title: narrators.title })
+									.from(narrators)
+									.where(eq(narrators.id, id))
+									.get();
+								if (existing?.title !== input.title) {
+									throw workflowConflict(
+										"The worktree already has a session with a different title. Rename it from the workflow.",
+										"WORKFLOW_WORKTREE_TITLE_NOT_APPLIED",
+									);
+								}
+							}
+							if (input.inheritContext && input.inheritContext !== "fresh") throw workflowUnknown();
+							completeWorkflowOperation(tx, input.requestId, id);
+							return id;
+						});
 					}
 					if (members.length >= L.members)
 						throw workflowConflict("Workflow member limit reached", "WORKFLOW_LIMIT");
@@ -651,11 +678,19 @@ export async function addWorkflowWorktree(
 						(await withLifecycleContext(
 							[repo.cwd, member.path, destination],
 							() =>
-								addWorkflowCheckout(repo, member.path, input.branch, signal, async () => {
-									await revalidateLifecycleTarget(member.path);
-									await revalidateLifecycleTarget(destination);
-									potentialChange = true;
-								}),
+								addWorkflowCheckout(
+									repo,
+									member.path,
+									input.branch,
+									destination,
+									signal,
+									async () => {
+										await revalidateLifecycleTarget(member.path);
+										await revalidateLifecycleTarget(destination);
+										if (await pathExists(destination)) throw worktreeDestinationOccupied();
+										potentialChange = true;
+									},
+								),
 							signal,
 						));
 					const child = await createChild({
@@ -663,6 +698,7 @@ export async function addWorkflowWorktree(
 						checkout: created,
 						actor,
 						index: members.length,
+						title: input.title,
 						position: input.position,
 						requestId: input.requestId,
 						source,

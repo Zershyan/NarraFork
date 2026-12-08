@@ -1,5 +1,5 @@
 import { WORKFLOW_LIMITS } from "@shared/workflow";
-import type { Node, NodeChange } from "@xyflow/react";
+import type { NodePositionChange } from "@xyflow/react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useWorkflowAction } from "../../../hooks/useWorkflow";
 import type { RecentTabsScope } from "../../../lib/recent-tabs-owner";
@@ -7,20 +7,14 @@ import { type WorkflowPosition, workflowPosition } from "../../../lib/workflow-u
 
 const KEYBOARD_SAVE_DELAY = 180;
 
-export function useWorkflowPositions<NodeType extends Node>(
-	rootId: string,
-	scope: RecentTabsScope,
-) {
+export function useWorkflowPositions(rootId: string, scope: RecentTabsScope) {
 	const { mutateAsync } = useWorkflowAction(rootId, scope);
-	const local = useRef(new Map<string, WorkflowPosition>());
+	const [local, setLocal] = useState<ReadonlyMap<string, WorkflowPosition>>(() => new Map());
 	const dirty = useRef(new Map<string, WorkflowPosition>());
 	const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const busy = useRef(false);
 	const active = useRef(false);
-	const [save, setSave] = useState<{ error: unknown; version: number }>({
-		error: null,
-		version: 0,
-	});
+	const [error, setError] = useState<unknown>(null);
 	const flush = useCallback(
 		async function flushPositions() {
 			if (timer.current) {
@@ -31,7 +25,7 @@ export function useWorkflowPositions<NodeType extends Node>(
 			busy.current = true;
 			const changes = Array.from(dirty.current).slice(0, WORKFLOW_LIMITS.members);
 			for (const [id] of changes) dirty.current.delete(id);
-			let error: unknown = null;
+			let failure: unknown = null;
 			try {
 				await mutateAsync({
 					kind: "patch",
@@ -41,12 +35,19 @@ export function useWorkflowPositions<NodeType extends Node>(
 					},
 				});
 			} catch (cause) {
-				error = cause;
+				failure = cause;
 			} finally {
-				for (const [id, position] of changes)
-					if (local.current.get(id) === position) local.current.delete(id);
 				busy.current = false;
-				if (active.current) setSave((prev) => ({ error, version: prev.version + 1 }));
+				if (active.current) {
+					setLocal((current) => {
+						const next = new Map(current);
+						for (const [id, position] of changes) {
+							if (next.get(id) === position) next.delete(id);
+						}
+						return next;
+					});
+					setError(() => failure);
+				}
 				if (dirty.current.size) void flushPositions();
 			}
 		},
@@ -62,19 +63,21 @@ export function useWorkflowPositions<NodeType extends Node>(
 	}, [flush]);
 
 	const onPositionChanges = useCallback(
-		(changes: NodeChange<NodeType>[]) => {
+		(changes: NodePositionChange[]) => {
+			const pending = new Map<string, WorkflowPosition>();
 			for (const change of changes) {
-				if (change.type !== "position" || !change.position) continue;
-				const position = workflowPosition(change.position);
-				local.current.set(change.id, position);
-				if (!change.dragging) dirty.current.set(change.id, position);
+				if (!change.position || change.dragging) continue;
+				pending.set(change.id, workflowPosition(change.position));
 			}
-			if (!dirty.current.size || busy.current) return;
+			if (!pending.size) return;
+			for (const [id, position] of pending) dirty.current.set(id, position);
+			setLocal((current) => new Map([...current, ...pending]));
+			if (busy.current) return;
 			if (timer.current) clearTimeout(timer.current);
 			timer.current = setTimeout(() => void flush(), KEYBOARD_SAVE_DELAY);
 		},
 		[flush],
 	);
 
-	return { local, onPositionChanges, flush, save };
+	return { local, onPositionChanges, flush, error };
 }

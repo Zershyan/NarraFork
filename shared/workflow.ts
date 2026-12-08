@@ -6,12 +6,29 @@ export const WORKFLOW_LIMITS = {
 	edges: 128,
 	types: 32,
 	typeName: 48,
+	title: 200,
+	worktreeNameBytes: 200,
 	prompt: 4000,
 	coordinate: 1_000_000,
 	message: 4000,
 	hops: 12,
 	navigationRoots: 64,
 } as const;
+
+const reservedWorktreeDevice = /^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³])$/iu;
+
+export function isValidWorkflowWorktreeName(name: string): boolean {
+	if (!name || name.length > WORKFLOW_LIMITS.worktreeNameBytes || name !== name.trim())
+		return false;
+	if (name.endsWith(".") || /[<>:"/\\|?*\p{Cc}\p{Cs}]/u.test(name)) return false;
+	const lower = name.toLowerCase();
+	return (
+		lower !== WORKFLOW_ARCHIVE_DIR &&
+		lower !== ".git" &&
+		!reservedWorktreeDevice.test(name.split(".", 1)[0].trimEnd()) &&
+		new TextEncoder().encode(name).byteLength <= WORKFLOW_LIMITS.worktreeNameBytes
+	);
+}
 
 export interface WorkflowMembership {
 	rootId: string;
@@ -26,6 +43,7 @@ export interface WorkflowNode {
 	model: string;
 	role: WorkflowMembership["role"];
 	available: boolean;
+	canRename: boolean;
 	x: number;
 	y: number;
 }
@@ -108,6 +126,8 @@ export interface WorkflowCreateResult {
 export interface WorkflowWorktreeInput {
 	requestId: string;
 	branch: string;
+	worktreeName?: string;
+	title?: string;
 	sourceId?: string;
 	inheritContext?: "fresh" | "compressed" | "full";
 	model?: string;

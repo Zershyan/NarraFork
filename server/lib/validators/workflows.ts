@@ -1,5 +1,5 @@
 import { GIT_BRANCH_NAME_MAX, isValidGitBranchName } from "@shared/git-branches";
-import { WORKFLOW_LIMITS } from "@shared/workflow";
+import { isValidWorkflowWorktreeName, WORKFLOW_LIMITS } from "@shared/workflow";
 import { z } from "zod";
 
 const id = z
@@ -23,7 +23,7 @@ export const workflowDirectorySchema = z.strictObject({
 
 export const workflowCreateSchema = workflowDirectorySchema.extend({
 	gitUrl: z.string().trim().max(2048).optional(),
-	title: z.string().trim().min(1).max(200).optional(),
+	title: z.string().trim().min(1).max(WORKFLOW_LIMITS.title).optional(),
 	model: z.string().trim().min(1).max(256).optional(),
 	startInPlanMode: z.boolean().optional(),
 	contextProjectId: id.optional(),
@@ -33,6 +33,8 @@ export const workflowCreateSchema = workflowDirectorySchema.extend({
 export const workflowWorktreeSchema = z.strictObject({
 	requestId,
 	branch: z.string().trim().max(GIT_BRANCH_NAME_MAX).refine(isValidGitBranchName),
+	worktreeName: z.string().refine(isValidWorkflowWorktreeName).optional(),
+	title: workflowCreateSchema.shape.title,
 	sourceId: id.optional(),
 	inheritContext: z.enum(["fresh", "compressed", "full"]).optional(),
 	model: workflowCreateSchema.shape.model,

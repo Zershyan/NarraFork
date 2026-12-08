@@ -54,7 +54,7 @@ function accessibleRoot(id: string, candidate: NarratorPrincipal) {
 	return { principal, ...root };
 }
 
-function rootWritePredicate(principal: NarratorPrincipal) {
+function narratorWritePredicate(principal: NarratorPrincipal) {
 	const writable = communicationWritePredicate("narrators", principal);
 	const parts = writable.sql.split("?");
 	const statement = sql.empty();
@@ -86,6 +86,15 @@ const memberColumns = {
 	y: workflowMembers.y,
 };
 
+function workflowMemberTitle(row: {
+	id: string;
+	rootId: string;
+	title: string | null;
+	label: string | null;
+}): string {
+	return row.title || (row.id !== row.rootId ? row.label : null) || row.id;
+}
+
 function nodeOf(row: {
 	id: string;
 	rootId: string;
@@ -95,18 +104,21 @@ function nodeOf(row: {
 	label: string | null;
 	status: string;
 	state: string;
+	canWrite: boolean;
 	x: number;
 	y: number;
 }): WorkflowNode {
 	const role = row.id === row.rootId ? "root" : "worktree";
+	const available = row.state === "active" && row.status !== "archived";
 	return {
 		id: row.id,
 		role,
-		title: (role === "root" ? row.title : (row.label ?? row.title)) ?? row.id,
+		title: workflowMemberTitle(row),
 		model: workflowSourceModelOf(row),
 		branch: row.branch,
 		status: row.status,
-		available: row.state === "active" && row.status !== "archived",
+		available,
+		canRename: role === "worktree" && available && row.canWrite,
 		x: row.x,
 		y: row.y,
 	};
@@ -118,7 +130,7 @@ export function readWorkflowNavigation(
 ): WorkflowNavigationRoot[] {
 	if (activeDatabaseBackend !== "sqlite" || ids.length === 0) return [];
 	const principal = currentCommunicationPrincipalTx(db, candidate.userId);
-	const writable = rootWritePredicate(principal);
+	const writable = narratorWritePredicate(principal);
 	const roots = db
 		.select({
 			id: workflows.rootId,
@@ -142,7 +154,8 @@ export function readWorkflowNavigation(
 		.select({
 			id: workflowMembers.narratorId,
 			rootId: workflowMembers.rootId,
-			title: workflowMembers.label,
+			title: narrators.title,
+			label: workflowMembers.label,
 			status: narrators.status,
 		})
 		.from(workflowMembers)
@@ -163,9 +176,11 @@ export function readWorkflowNavigation(
 		)
 		.limit(L.navigationRoots * (L.members - 1))
 		.all();
-	for (const { id, rootId, title, status } of children) {
-		const list = byId.get(rootId)?.children;
-		if (list && list.length < L.members - 1) list.push({ id, title: title ?? id, status });
+	for (const row of children) {
+		const list = byId.get(row.rootId)?.children;
+		if (list && list.length < L.members - 1) {
+			list.push({ id: row.id, title: workflowMemberTitle(row), status: row.status });
+		}
 	}
 	return roots;
 }
@@ -173,30 +188,35 @@ export function readWorkflowNavigation(
 export function readWorkflowGraph(id: string, candidate: NarratorPrincipal): WorkflowGraph {
 	requireWorkflowBackend();
 	const { principal, status, workflow } = accessibleRoot(id, candidate);
-	const writable = rootWritePredicate(principal);
+	const writable = narratorWritePredicate(principal);
 	const canWrite = !!db
 		.select({ id: narrators.id })
 		.from(narrators)
 		.where(and(eq(narrators.id, id), writable))
 		.get();
 	const rows = db
-		.select(memberColumns)
+		.select({
+			...memberColumns,
+			canWrite: sql<boolean>`CASE WHEN ${writable} THEN 1 ELSE 0 END`.mapWith(Boolean),
+		})
 		.from(workflowMembers)
 		.innerJoin(narrators, eq(narrators.id, workflowMembers.narratorId))
 		.where(and(eq(workflowMembers.rootId, id), narratorReadableWhere(principal)))
 		.orderBy(asc(workflowMembers.label), asc(workflowMembers.narratorId))
 		.limit(L.members)
 		.all();
+	const projectNode = (row: (typeof rows)[number]) =>
+		nodeOf({ ...row, canWrite: canWrite && row.canWrite });
 	const visible = rows.filter(
 		(row) =>
 			row.id !== id &&
 			(row.state === "archived" || row.state === "removing" || row.status === "archived"),
 	);
-	const archived = visible.map(nodeOf);
+	const archived = visible.map(projectNode);
 	const archivedIds = new Set(archived.map((node) => node.id));
 	const nodes = rows
 		.filter((row) => row.state !== "missing" && !archivedIds.has(row.id))
-		.map(nodeOf);
+		.map(projectNode);
 	const nodeIds = nodes.map((node) => node.id);
 	const edges = nodeIds.length
 		? db

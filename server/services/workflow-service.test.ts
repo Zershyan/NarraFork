@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
-import type { WorkflowGraph } from "@shared/workflow";
+import { WORKFLOW_WORKTREE_DIR, type WorkflowGraph } from "@shared/workflow";
 import { eq } from "drizzle-orm";
 import { db } from "../db";
 import {
@@ -19,6 +19,7 @@ import { transitionNarratorArchiveGroup } from "./narrator-archive";
 import { listCommunicationTargets } from "./narrator-communication/reader";
 import { communicationReachableTx } from "./narrator-communication/store";
 import { narratorService } from "./narrator-service";
+import { persistTitle } from "./narrator-title";
 import {
 	inspectWorkflowDirectory,
 	readWorkflowRepository,
@@ -173,7 +174,7 @@ describe("工作流 Git 生命周期", () => {
 		).rejects.toMatchObject({ code: "WORKFLOW_GIT_FAILED" });
 	}, 25_000);
 
-	test("发现既有工作树，分支名与目录名独立，刷新不重复创建", async () => {
+	test("发现既有工作树后，改名同步流图与导航，外部迁移不改会话标题", async () => {
 		const directory = join(repoPath, ".worktree");
 		await mkdir(directory);
 		await mkdir(join(directory, "not-git"));
@@ -190,16 +191,127 @@ describe("工作流 Git 生命周期", () => {
 			{ id: child.id, title: "feature/existing", status: "idle" },
 		]);
 		expect((await refreshWorkflow(root.id, actor, signal(), true)).nodes).toEqual(graph.nodes);
+		const renamed = "现有会话的自定义标题";
+		expect(await persistTitle(child.id, renamed)).toBe(true);
+		expect(readWorkflowGraph(root.id, actor).nodes).toContainEqual({
+			...child,
+			title: renamed,
+			canRename: true,
+		});
+		expect(readWorkflowNavigation([root.id], actor)[0]?.children).toEqual([
+			{ id: child.id, title: renamed, status: "idle" },
+		]);
 		const moved = join(directory, "moved");
 		await git(repoPath, "worktree", "move", original, moved);
 		const refreshed = await refreshWorkflow(root.id, actor, signal(), true);
-		expect(refreshed.nodes.find((node) => node.id === child.id)).toEqual(child);
+		expect(refreshed.nodes.find((node) => node.id === child.id)).toEqual({
+			...child,
+			title: renamed,
+		});
 		const row = db
 			.select({ cwd: narrators.cwd, revision: narrators.workspaceRevision })
 			.from(narrators)
 			.where(eq(narrators.id, child.id))
 			.get();
 		expect(row).toEqual({ cwd: await realpath(moved), revision: 1 });
+		db.update(narrators)
+			.set({ ownerUserId: null, visibility: "public" })
+			.where(eq(narrators.id, child.id))
+			.run();
+		expect(readWorkflowGraph(root.id, actor).nodes).toContainEqual({
+			...child,
+			title: renamed,
+			canRename: false,
+		});
+	}, 25_000);
+
+	test("高级命名分别写入 Git 分支、实际目录和会话标题，并拒绝非法或已占用目录", async () => {
+		const root = await createWorkflow({ cwd: repoPath, requestId: generateId() }, actor, signal());
+		const input = {
+			branch: "feature/independent",
+			worktreeName: "独立工作树 work",
+			title: "另一个会话标题",
+			requestId: generateId(),
+		};
+		const directory = join(repoPath, WORKFLOW_WORKTREE_DIR);
+		for (const name of [
+			"../outside",
+			"folder/subfolder",
+			"folder\\subfolder",
+			"D:\\absolute",
+			".ARCHIVE",
+			".Git",
+			"con.log",
+			"LPT¹.txt",
+			"foo.",
+			"foo ",
+			"中".repeat(67),
+		]) {
+			await expect(
+				addWorkflowWorktree(root.id, { ...input, worktreeName: name }, actor, signal()),
+			).rejects.toMatchObject({ code: "WORKFLOW_INVALID_WORKTREE_NAME" });
+		}
+		await mkdir(join(directory, "occupied"), { recursive: true });
+		await expect(
+			addWorkflowWorktree(
+				root.id,
+				{ ...input, requestId: generateId(), worktreeName: "occupied" },
+				actor,
+				signal(),
+			),
+		).rejects.toMatchObject({ code: "WORKFLOW_WORKTREE_EXISTS" });
+		expect(await git(repoPath, "branch", "--list", input.branch)).toBe("");
+		expect(readWorkflowGraph(root.id, actor).nodes).toHaveLength(1);
+		expect(await readdir(directory)).toEqual(["occupied"]);
+
+		const { createdId, nodes } = await addWorkflowWorktree(root.id, input, actor, signal());
+		const cwd = await realpath(join(directory, input.worktreeName));
+		expect(await git(cwd, "branch", "--show-current")).toBe(input.branch);
+		expect(await narratorService.getById(createdId)).toMatchObject({ cwd, title: input.title });
+		expect(nodes).toContainEqual(
+			expect.objectContaining({
+				id: createdId,
+				title: input.title,
+				branch: input.branch,
+				canRename: true,
+			}),
+		);
+		expect((await addWorkflowWorktree(root.id, input, actor, signal())).createdId).toBe(createdId);
+		await expect(
+			addWorkflowWorktree(root.id, { ...input, title: "不同标题" }, actor, signal()),
+		).rejects.toMatchObject({ code: "WORKFLOW_REQUEST_CONFLICT" });
+		await expect(
+			addWorkflowWorktree(root.id, { ...input, worktreeName: "another-leaf" }, actor, signal()),
+		).rejects.toMatchObject({ code: "WORKFLOW_REQUEST_CONFLICT" });
+	}, 25_000);
+
+	test("对账先发现中断的工作树时，不自动改已有会话标题", async () => {
+		const root = await createWorkflow({ cwd: repoPath, requestId: generateId() }, actor, signal());
+		const input = {
+			branch: "discover-retry",
+			worktreeName: "discovered",
+			title: "指定标题",
+			requestId: generateId(),
+		};
+		const publish = spyOn(narratorService, "create").mockRejectedValueOnce(new Error("发布中断"));
+		try {
+			await expect(addWorkflowWorktree(root.id, input, actor, signal())).rejects.toThrow(
+				"发布中断",
+			);
+		} finally {
+			publish.mockRestore();
+		}
+		const child = (await refreshWorkflow(root.id, actor, signal(), true)).nodes.find(
+			(node) => node.role === "worktree",
+		);
+		if (!child) throw new Error("未发现工作树会话");
+		expect(child.title).toBe(input.branch);
+		await expect(addWorkflowWorktree(root.id, input, actor, signal())).rejects.toMatchObject({
+			code: "WORKFLOW_WORKTREE_TITLE_NOT_APPLIED",
+		});
+		expect((await narratorService.getById(child.id)).title).toBe(input.branch);
+		expect(await persistTitle(child.id, input.title)).toBe(true);
+		expect((await addWorkflowWorktree(root.id, input, actor, signal())).createdId).toBe(child.id);
 	}, 25_000);
 
 	test("派生不等待模型，独立请求使用手选模型并只写入一次摘要", async () => {
@@ -261,6 +373,8 @@ describe("工作流 Git 生命周期", () => {
 		await say(root.id, "已有消息");
 		const input = {
 			branch: "recover-summary",
+			worktreeName: "summary-worktree",
+			title: "带摘要的恢复会话",
 			requestId: generateId(),
 			inheritContext: "compressed" as const,
 			inheritModel: true,
@@ -284,6 +398,8 @@ describe("工作流 Git 生命周期", () => {
 			});
 			expect(await narratorService.getById(createdId)).toMatchObject({
 				model: inherited,
+				title: input.title,
+				cwd: await realpath(join(repoPath, WORKFLOW_WORKTREE_DIR, input.worktreeName)),
 				contextSummary: null,
 			});
 			await say(root.id, "首次失败后才发送的消息");
