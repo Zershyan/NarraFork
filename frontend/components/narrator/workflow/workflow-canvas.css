@@ -12,10 +12,49 @@
 	--nf-workflow-edge-return: var(--mantine-color-teal-4);
 }
 
-.nf-workflow-canvas-hint {
+.nf-workflow-toolbar {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	flex: 0 0 auto;
 	min-width: 0;
-	padding-inline: 4px;
-	text-wrap: pretty;
+	padding: 4px;
+}
+
+[data-workflow-split] .nf-workflow-toolbar {
+	container: workflow-toolbar / inline-size;
+}
+
+@container workflow-toolbar (max-width: 380px) {
+	.nf-workflow-toolbar-actions .mantine-Button-label {
+		display: none;
+	}
+
+	.nf-workflow-toolbar-actions .mantine-Button-section {
+		margin: 0;
+	}
+}
+
+.nf-workflow-toolbar-actions {
+	min-width: 0;
+	flex: 0 1 auto;
+	overflow-x: auto;
+	scrollbar-width: none;
+}
+
+.nf-workflow-toolbar-actions > button {
+	flex-shrink: 0;
+}
+
+.nf-workflow-canvas-hint {
+	flex: 1 1 0;
+	min-width: 0;
+}
+
+.nf-workflow-split-controls {
+	flex: none;
+	margin-inline-start: auto;
+	-webkit-app-region: no-drag;
 }
 
 .nf-workflow-flow {

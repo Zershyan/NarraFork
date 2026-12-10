@@ -197,6 +197,8 @@ export interface HeaderAfterTitleLayout {
 	 */
 	showTitleBadge: boolean;
 	compactTitleControl: boolean;
+	/** 标题栏避让所需的紧凑控件宽度，不含行内边距。 */
+	minimumContentWidth: number;
 	/**
 	 * `rowWidth` unknown: tools shown optimistically; MUST NOT say "空间不足".
 	 */
@@ -236,21 +238,6 @@ export function resolveHeaderLayoutAfterTitle(
 	} = input;
 
 	const toolsTotal = showToolbar ? Math.max(0, surfacedToolCount) : 0;
-
-	// Skeleton → header mount: width not ready. Show all tools; title stays full.
-	// Do NOT invent a "no room" shortfall.
-	if (!(rowWidth > 0)) {
-		return {
-			titleWidth: titleFullWidth,
-			visibleToolCount: toolsTotal,
-			overflowToolCount: 0,
-			slackPx: 0,
-			showTitleBadge: titleBadgeWidth > 0,
-			compactTitleControl: false,
-			unmeasured: true,
-		};
-	}
-
 	let chrome = HEADER_ROW_PADDING_PX + fixedTitleExtraWidth;
 	if (showMenu) chrome += HEADER_MENU_WIDTH_PX + HEADER_LEADING_GAP_PX;
 	if (showBack) chrome += HEADER_BACK_WIDTH_PX + HEADER_LEADING_GAP_PX;
@@ -264,6 +251,24 @@ export function resolveHeaderLayoutAfterTitle(
 			if (showPin) chrome += HEADER_TOOLBAR_GAP_PX + HEADER_PIN_WIDTH_PX;
 		}
 	}
+	const minimumContentWidth =
+		chrome -
+		HEADER_ROW_PADDING_PX +
+		(titleControl ? HEADER_LEADING_GAP_PX + titleControl.compactWidth : 0);
+	// 未测量时保留完整标题和工具，不提前折叠。
+	if (!(rowWidth > 0)) {
+		return {
+			titleWidth: titleFullWidth,
+			visibleToolCount: toolsTotal,
+			overflowToolCount: 0,
+			slackPx: 0,
+			showTitleBadge: titleBadgeWidth > 0,
+			compactTitleControl: false,
+			minimumContentWidth,
+			unmeasured: true,
+		};
+	}
+
 	const titleFloor = Math.min(titleFullWidth, HEADER_TITLE_TEXT_MIN_PX);
 	const compactTitleControl =
 		!!titleControl &&
@@ -305,6 +310,7 @@ export function resolveHeaderLayoutAfterTitle(
 		slackPx: Math.max(0, remaining),
 		showTitleBadge,
 		compactTitleControl,
+		minimumContentWidth,
 		unmeasured: false,
 	};
 }

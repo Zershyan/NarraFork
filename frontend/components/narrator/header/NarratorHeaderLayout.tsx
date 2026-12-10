@@ -6,6 +6,7 @@ import {
 	useRef,
 	useState,
 } from "react";
+import { WCO_TITLEBAR_MIN_CONTENT_ATTRIBUTE } from "../../../lib/wco-titlebar";
 import { usePanelHeaderControls } from "../panels/panel-header-controls";
 import {
 	HEADER_LEADING_GAP_PX,
@@ -18,7 +19,12 @@ import {
 /** Only fields the header actually paints; unused per-pixel slack is not state. */
 export type NarratorHeaderLayoutSnapshot = Pick<
 	HeaderAfterTitleLayout,
-	"titleWidth" | "visibleToolCount" | "showTitleBadge" | "compactTitleControl" | "unmeasured"
+	| "titleWidth"
+	| "visibleToolCount"
+	| "showTitleBadge"
+	| "compactTitleControl"
+	| "minimumContentWidth"
+	| "unmeasured"
 >;
 
 type Props = Omit<HeaderAfterTitleInput, "rowWidth" | "showPin"> & {
@@ -27,9 +33,22 @@ type Props = Omit<HeaderAfterTitleInput, "rowWidth" | "showPin"> & {
 };
 
 function snapshot(input: HeaderAfterTitleInput): NarratorHeaderLayoutSnapshot {
-	const { titleWidth, visibleToolCount, showTitleBadge, compactTitleControl, unmeasured } =
-		resolveHeaderLayoutAfterTitle(input);
-	return { titleWidth, visibleToolCount, showTitleBadge, compactTitleControl, unmeasured };
+	const {
+		titleWidth,
+		visibleToolCount,
+		showTitleBadge,
+		compactTitleControl,
+		minimumContentWidth,
+		unmeasured,
+	} = resolveHeaderLayoutAfterTitle(input);
+	return {
+		titleWidth,
+		visibleToolCount,
+		showTitleBadge,
+		compactTitleControl,
+		minimumContentWidth,
+		unmeasured,
+	};
 }
 
 function sameLayout(a: NarratorHeaderLayoutSnapshot, b: NarratorHeaderLayoutSnapshot): boolean {
@@ -38,6 +57,7 @@ function sameLayout(a: NarratorHeaderLayoutSnapshot, b: NarratorHeaderLayoutSnap
 		a.visibleToolCount === b.visibleToolCount &&
 		a.showTitleBadge === b.showTitleBadge &&
 		a.compactTitleControl === b.compactTitleControl &&
+		a.minimumContentWidth === b.minimumContentWidth &&
 		a.unmeasured === b.unmeasured
 	);
 }
@@ -166,6 +186,9 @@ export function NarratorHeaderLayout({
 		<div
 			ref={rowRef}
 			data-narrator-header-layout
+			{...{
+				[WCO_TITLEBAR_MIN_CONTENT_ATTRIBUTE]: titleControl ? layout.minimumContentWidth : undefined,
+			}}
 			className={handleHeaderPointerDown ? "nf-panel-header" : undefined}
 			style={{
 				display: "flex",

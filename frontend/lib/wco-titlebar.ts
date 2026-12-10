@@ -56,6 +56,7 @@ export const WCO_TITLEBAR_BELOW_ATTRIBUTE = "data-nf-wco-titlebar-below";
  * buttons. Children without it count at their drawn width.
  */
 export const WCO_TITLEBAR_SHRINK_ATTRIBUTE = "data-nf-titlebar-shrink";
+export const WCO_TITLEBAR_MIN_CONTENT_ATTRIBUTE = "data-nf-titlebar-min-content";
 /** The narrowest a row's title may become beside the window buttons (a few characters). */
 export const WCO_TITLEBAR_TITLE_MIN_WIDTH = 56;
 
@@ -189,7 +190,7 @@ function measureRow(row: HTMLElement, rect: DOMRect) {
 		contentRight: Number.isFinite(contentRight) ? contentRight : rect.left,
 		padStart: Number.parseFloat(style.paddingLeft) || 0,
 		padEnd: Number.parseFloat(style.paddingRight) || 0,
-		needed,
+		needed: Number(row.getAttribute(WCO_TITLEBAR_MIN_CONTENT_ATTRIBUTE) ?? needed),
 	};
 }
 
@@ -199,11 +200,12 @@ function apply(root: HTMLElement): boolean {
 	const fit = root.hasAttribute(WCO_TITLEBAR_FIT_ATTRIBUTE);
 	// Below the buttons the rows start under the band (the root's top padding), and are measured
 	// from there, so the decision does not flip back and forth with its own band.
-	const top = fit
-		? rootRect.top +
-			(Number.parseFloat(getComputedStyle(root).paddingTop) || 0) +
-			(Number.parseFloat(getComputedStyle(root).borderTopWidth) || 0)
-		: rootRect.top;
+	let top = rootRect.top;
+	if (fit) {
+		const style = getComputedStyle(root);
+		top +=
+			(Number.parseFloat(style.paddingTop) || 0) + (Number.parseFloat(style.borderTopWidth) || 0);
+	}
 	const edges = { top, left: rootRect.left, right: rootRect.right };
 	const rows = [...root.querySelectorAll<HTMLElement>(WCO_TITLEBAR_ROW_SELECTOR)].map((el) => {
 		// A tab strip nested in a hidden group, or a header of a parked panel.
@@ -304,13 +306,42 @@ export function useWcoTitlebarRows(enabled: boolean): (el: HTMLElement | null) =
 
 		const resize = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(observed);
 		resize?.observe(root);
-		// Panels mount, split and move without the root resizing.
-		const mutations = new MutationObserver(observed);
+		let rows = new Set<HTMLElement>();
+		const syncRows = () => {
+			if (!resize) return;
+			const next = new Set<HTMLElement>();
+			if (root.hasAttribute(WCO_TITLEBAR_FIT_ATTRIBUTE)) {
+				for (const row of root.querySelectorAll<HTMLElement>(WCO_TITLEBAR_ROW_SELECTOR))
+					next.add(row);
+			}
+			for (const row of rows) if (!next.has(row)) resize.unobserve(row);
+			for (const row of next) if (!rows.has(row)) resize.observe(row);
+			rows = next;
+		};
+		syncRows();
+		// 分屏宽度变化或换位时，页面根节点不一定会改变尺寸。
+		const mutations = new MutationObserver((changes) => {
+			if (
+				changes.some(
+					(change) =>
+						change.type === "childList" ||
+						change.attributeName === WCO_TITLEBAR_FIT_ATTRIBUTE ||
+						change.attributeName === "data-nf-titlebar-candidate",
+				)
+			)
+				syncRows();
+			observed();
+		});
 		mutations.observe(root, {
 			childList: true,
 			subtree: true,
 			attributes: true,
-			attributeFilter: [WCO_BELOW_CONTROLS_ATTRIBUTE],
+			attributeFilter: [
+				WCO_BELOW_CONTROLS_ATTRIBUTE,
+				WCO_TITLEBAR_FIT_ATTRIBUTE,
+				"data-nf-titlebar-candidate",
+				WCO_TITLEBAR_MIN_CONTENT_ATTRIBUTE,
+			],
 		});
 		// The overlay turning on or off (fullscreen, display-mode change).
 		const overlay = new MutationObserver(observed);

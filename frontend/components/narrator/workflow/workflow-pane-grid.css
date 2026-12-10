@@ -1,0 +1,113 @@
+.nf-workflow-pane-grid {
+	display: grid;
+	flex: 1;
+	min-width: 0;
+	min-height: 0;
+	grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+}
+
+.nf-workflow-graph-pane,
+.nf-workflow-session-pane {
+	min-width: 0;
+	min-height: 0;
+	overflow: hidden;
+	position: relative;
+}
+
+.nf-workflow-pane-grid[data-workflow-split] {
+	--nf-workflow-ratio: var(--nf-workflow-split-preview, var(--nf-workflow-split-ratio));
+}
+
+.nf-workflow-pane-grid[data-workflow-split="columns"] {
+	grid-template:
+		"graph divider session" minmax(0, 1fr) /
+		minmax(0, calc((100% - var(--nf-workflow-split-gutter)) * var(--nf-workflow-ratio)))
+		var(--nf-workflow-split-gutter) minmax(0, 1fr);
+}
+
+.nf-workflow-pane-grid[data-workflow-split="columns"][data-workflow-swapped="true"] {
+	grid-template-areas: "session divider graph";
+}
+
+.nf-workflow-pane-grid[data-workflow-split="rows"] {
+	grid-template:
+		"graph" minmax(0, calc((100% - var(--nf-workflow-split-gutter)) * var(--nf-workflow-ratio)))
+		"divider" var(--nf-workflow-split-gutter)
+		"session" minmax(0, 1fr) /
+		minmax(0, 1fr);
+}
+
+.nf-workflow-pane-grid[data-workflow-split="rows"][data-workflow-swapped="true"] {
+	grid-template-areas: "session" "divider" "graph";
+}
+
+.nf-workflow-pane-grid[data-workflow-split] > .nf-workflow-graph-pane {
+	grid-area: graph;
+}
+
+.nf-workflow-pane-grid[data-workflow-split] > .nf-workflow-session-pane {
+	grid-area: session;
+}
+
+/* 上下面板换位时，避让区只占用上方面板内部空间。 */
+html[data-nf-wco] [data-nf-wco-titlebar-below]
+	> .nf-workflow-pane-grid[data-workflow-split="rows"] {
+	margin-top: calc(-1 * var(--nf-wco-row-height));
+}
+
+html[data-nf-wco]
+	[data-nf-wco-titlebar-below]
+	> [data-workflow-split="rows"][data-workflow-swapped="false"]
+	> .nf-workflow-graph-pane,
+html[data-nf-wco]
+	[data-nf-wco-titlebar-below]
+	> [data-workflow-split="rows"][data-workflow-swapped="true"]
+	> .nf-workflow-session-pane {
+	padding-top: var(--nf-wco-row-height);
+}
+
+.nf-workflow-split-divider {
+	grid-area: divider;
+	position: relative;
+	touch-action: none;
+	user-select: none;
+	-webkit-app-region: no-drag;
+	background: var(--mantine-color-body);
+}
+
+.nf-workflow-split-divider::after {
+	position: absolute;
+	background: var(--mantine-color-default-border);
+	content: "";
+	pointer-events: none;
+}
+
+.nf-workflow-split-divider[aria-orientation="vertical"] {
+	cursor: col-resize;
+}
+
+.nf-workflow-split-divider[aria-orientation="vertical"]::after {
+	inset-block: 0;
+	inset-inline-start: calc(50% - 0.5px);
+	width: 1px;
+}
+
+.nf-workflow-split-divider[aria-orientation="horizontal"] {
+	cursor: row-resize;
+}
+
+.nf-workflow-split-divider[aria-orientation="horizontal"]::after {
+	inset-inline: 0;
+	inset-block-start: calc(50% - 0.5px);
+	height: 1px;
+}
+
+.nf-workflow-split-divider:is(:hover, :focus-visible)::after,
+.nf-workflow-pane-grid[data-workflow-resizing] > .nf-workflow-split-divider::after {
+	background: var(--mantine-color-indigo-5);
+}
+
+.nf-workflow-split-divider:focus-visible {
+	outline: 1px solid var(--mantine-color-indigo-5);
+	outline-offset: -1px;
+}

@@ -7,11 +7,13 @@ import { describeApiError } from "../../../lib/api-error";
 import { lazyWithRetry } from "../../../lib/lazy-with-retry";
 import type { RecentTabsScope } from "../../../lib/recent-tabs-owner";
 import { APP_SHELL_FULL_BLEED_HEIGHT } from "../../../lib/safe-area";
-import type { WorkflowView } from "../../../lib/workflow-ui";
+import type { WorkflowSplitLayout, WorkflowView } from "../../../lib/workflow-ui";
 import { MobileNavButton } from "../../nav/MobileNavButton";
 import { HEADER_LEADING_GAP_PX, headerTitleLayoutWidth } from "../header/header-title-width";
 import { NarratorHeaderLayout } from "../header/NarratorHeaderLayout";
 import { NarratorPanelHeaderTitle } from "../header/NarratorPanelHeaderTitle";
+import { WorkflowPaneGrid } from "./WorkflowPaneGrid";
+import { WorkflowSplitControls } from "./WorkflowSplitControls";
 import {
 	WORKFLOW_VIEW_WIDTHS,
 	WorkflowViewControl,
@@ -86,6 +88,8 @@ export function WorkflowViewFrame({
 	scope,
 	narratorId,
 	view,
+	split,
+	onSplitChange,
 	onOpenSession,
 	titlebarRef,
 	graphHeader,
@@ -95,7 +99,9 @@ export function WorkflowViewFrame({
 	scope: RecentTabsScope;
 	narratorId: string;
 	view: WorkflowView;
-	onOpenSession: (id: string, title: string, options?: { rememberLayout?: boolean }) => void;
+	split: WorkflowSplitLayout;
+	onSplitChange: (layout: WorkflowSplitLayout) => void;
+	onOpenSession: (id: string, title: string) => void;
 	titlebarRef: Ref<HTMLDivElement>;
 	graphHeader: ReactNode;
 	children: ReactNode;
@@ -114,10 +120,14 @@ export function WorkflowViewFrame({
 			<Loader size="sm" />
 		</Center>
 	);
+	const splitActive = view === "split";
+	const { axis } = split;
+	const track = split[axis];
 	return (
 		<Box
 			ref={titlebarRef}
 			data-nf-wco-titlebar
+			data-nf-wco-titlebar-fit={splitActive || undefined}
 			data-workflow-view={view}
 			h={APP_SHELL_FULL_BLEED_HEIGHT}
 			mx="calc(var(--mantine-spacing-md) * -1)"
@@ -125,27 +135,20 @@ export function WorkflowViewFrame({
 			style={{ display: "flex", flexDirection: "column", isolation: "isolate", overflow: "hidden" }}
 		>
 			{view === "graph" && graphHeader}
-			<div
-				style={{
-					flex: 1,
-					minHeight: 0,
-					display: "grid",
-					gridTemplateColumns:
-						view === "split" ? "minmax(0, 1fr) minmax(0, 1fr)" : "minmax(0, 1fr)",
-					gridTemplateRows: "minmax(0, 1fr)",
-				}}
-			>
-				{graphVisible && (
-					<section
-						aria-label={t("workflow.view.graph")}
-						style={{
-							minWidth: 0,
-							overflow: "hidden",
-							borderInlineEnd:
-								view === "split" ? "1px solid var(--mantine-color-default-border)" : undefined,
-						}}
-					>
-						{graph.data && !denied ? (
+			<WorkflowPaneGrid
+				split={
+					splitActive
+						? {
+								axis,
+								...track,
+								gestureKey: JSON.stringify([scope.userId, narratorId, axis, track.swapped]),
+								onRatio: (ratio) => onSplitChange({ ...split, [axis]: { ...track, ratio } }),
+							}
+						: undefined
+				}
+				graph={
+					graphVisible ? (
+						graph.data && !denied ? (
 							<Suspense fallback={loading}>
 								<WorkflowCanvas
 									graph={graph.data}
@@ -155,6 +158,11 @@ export function WorkflowViewFrame({
 									initialViewport={viewport.current}
 									onViewportChanged={saveViewport}
 									refreshError={graph.error}
+									splitControls={
+										splitActive ? (
+											<WorkflowSplitControls layout={split} onChange={onSplitChange} />
+										) : undefined
+									}
 								/>
 							</Suspense>
 						) : graph.isError ? (
@@ -168,18 +176,11 @@ export function WorkflowViewFrame({
 							</Alert>
 						) : (
 							loading
-						)}
-					</section>
-				)}
-				{view !== "graph" && (
-					<div
-						data-workflow-session-pane
-						style={{ minWidth: 0, minHeight: 0, overflow: "hidden", position: "relative" }}
-					>
-						{children}
-					</div>
-				)}
-			</div>
+						)
+					) : null
+				}
+				session={view !== "graph" ? children : null}
+			/>
 		</Box>
 	);
 }

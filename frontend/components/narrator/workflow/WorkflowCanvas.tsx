@@ -26,7 +26,7 @@ import {
 	type Viewport,
 	ViewportPortal,
 } from "@xyflow/react";
-import { useCallback, useMemo, useState } from "react";
+import { type ReactNode, useCallback, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useWorkflowAction } from "../../../hooks/useWorkflow";
 import { describeApiError } from "../../../lib/api-error";
@@ -57,9 +57,10 @@ type CanvasProps = {
 	scope: RecentTabsScope;
 	activeId: string;
 	initialViewport?: Viewport;
-	onOpenSession: (id: string, title: string, options?: { rememberLayout?: boolean }) => void;
+	onOpenSession: (id: string, title: string) => void;
 	onViewportChanged: (viewport: Viewport) => void;
 	refreshError: unknown;
+	splitControls?: ReactNode;
 };
 
 type Dialog =
@@ -92,6 +93,7 @@ function WorkflowCanvasBody({
 	onOpenSession,
 	onViewportChanged,
 	refreshError,
+	splitControls,
 }: CanvasProps) {
 	const { t } = useTranslation("narrators");
 	const action = useWorkflowAction(graph.rootId, scope);
@@ -281,59 +283,78 @@ function WorkflowCanvasBody({
 	const error = action.error ?? positions.error ?? refreshError;
 	return (
 		<Box className="nf-workflow-canvas">
-			<Group gap={4} p={4} style={{ flexShrink: 0 }}>
-				{graph.canWrite && (
-					<Button
-						size="compact-xs"
-						leftSection={<IconGitBranch size={14} />}
-						onClick={() => showWorktree()}
-						disabled={!canCreate}
+			<div className="nf-workflow-toolbar" data-nf-titlebar-candidate>
+				<Group
+					className="nf-workflow-toolbar-actions"
+					data-nf-titlebar-shrink="24"
+					gap={4}
+					wrap="nowrap"
+				>
+					{graph.canWrite && (
+						<Button
+							size="compact-xs"
+							leftSection={<IconGitBranch size={14} />}
+							aria-label={t("workflow.createWorktree")}
+							title={t("workflow.createWorktree")}
+							onClick={() => showWorktree()}
+							disabled={!canCreate}
+						>
+							{t("workflow.createWorktree")}
+						</Button>
+					)}
+					{graph.canWrite && (
+						<Button
+							size="compact-xs"
+							variant="light"
+							leftSection={<IconCopy size={14} />}
+							aria-label={t("workflow.clone.title")}
+							title={t("workflow.clone.title")}
+							onClick={() => setDialog({ kind: "cloneConnections" })}
+						>
+							{t("workflow.clone.title")}
+						</Button>
+					)}
+					<ActionIcon
+						size="sm"
+						variant="subtle"
+						aria-label={t("workflow.refresh")}
+						title={t("workflow.refresh")}
+						loading={action.isPending}
+						onClick={() => action.mutate({ kind: "refresh" })}
 					>
-						{t("workflow.createWorktree")}
-					</Button>
-				)}
-				{graph.canWrite && (
-					<Button
-						size="compact-xs"
-						variant="light"
-						leftSection={<IconCopy size={14} />}
-						onClick={() => setDialog({ kind: "cloneConnections" })}
+						<IconRefresh size={15} />
+					</ActionIcon>
+					<ActionIcon
+						size="sm"
+						variant="subtle"
+						aria-label={t("workflow.archived")}
+						title={t("workflow.archived")}
+						onClick={() => setRecords("archive")}
 					>
-						{t("workflow.clone.title")}
-					</Button>
-				)}
-				<ActionIcon
-					size="sm"
-					variant="subtle"
-					aria-label={t("workflow.refresh")}
-					title={t("workflow.refresh")}
-					loading={action.isPending}
-					onClick={() => action.mutate({ kind: "refresh" })}
+						<IconArchive size={15} />
+					</ActionIcon>
+					<ActionIcon
+						size="sm"
+						variant="subtle"
+						aria-label={t("workflow.checks")}
+						title={t("workflow.checks")}
+						onClick={() => setRecords("checks")}
+					>
+						<IconHistory size={15} />
+					</ActionIcon>
+				</Group>
+				<Text
+					size="xs"
+					c="dimmed"
+					className="nf-workflow-canvas-hint"
+					title={t("workflow.canvasHelp")}
+					data-nf-titlebar-shrink="0"
+					truncate
 				>
-					<IconRefresh size={15} />
-				</ActionIcon>
-				<ActionIcon
-					size="sm"
-					variant="subtle"
-					aria-label={t("workflow.archived")}
-					title={t("workflow.archived")}
-					onClick={() => setRecords("archive")}
-				>
-					<IconArchive size={15} />
-				</ActionIcon>
-				<ActionIcon
-					size="sm"
-					variant="subtle"
-					aria-label={t("workflow.checks")}
-					title={t("workflow.checks")}
-					onClick={() => setRecords("checks")}
-				>
-					<IconHistory size={15} />
-				</ActionIcon>
-				<Text size="xs" c="dimmed" className="nf-workflow-canvas-hint">
 					{t("workflow.canvasHelp")}
 				</Text>
-			</Group>
+				{splitControls}
+			</div>
 			{graph.gitState === "unavailable" && (
 				<Alert color="yellow" px="xs" py={4} role="status">
 					{t("workflow.unavailable")}
@@ -493,7 +514,7 @@ function WorkflowCanvasBody({
 					source={worktreeSource}
 					derived={!!dialog.source}
 					position={dialog.position}
-					onCreated={(id, title) => onOpenSession(id, title, { rememberLayout: false })}
+					onCreated={onOpenSession}
 					onClose={() => setDialog(null)}
 				/>
 			)}

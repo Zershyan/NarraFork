@@ -2,8 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { WORKFLOW_LIMITS, type WorkflowEdge, type WorkflowNode } from "@shared/workflow";
 import {
 	filterWorkflowPrompts,
-	readWorkflowView,
-	rememberWorkflowView,
+	parseWorkflowView,
+	readWorkflowLayout,
+	rememberWorkflowLayout,
+	type WorkflowLayout,
 	workflowCloneDrafts,
 	workflowCloneSources,
 	workflowCreateFields,
@@ -15,6 +17,7 @@ import {
 	workflowPosition,
 	workflowPromptChoices,
 	workflowRequestId,
+	workflowSplitBounds,
 } from "./workflow-ui";
 
 describe("workflow UI contract", () => {
@@ -96,7 +99,7 @@ describe("workflow UI contract", () => {
 		});
 	});
 
-	test("首次打开流图，视图偏好按用户及工作流隔离，显式链接优先", () => {
+	test("分屏布局按用户、工作流和会话隔离，恢复两轴比例和顺序", () => {
 		const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
 		const storage = new Map<string, string>();
 		Object.defineProperty(globalThis, "localStorage", {
@@ -107,18 +110,60 @@ describe("workflow UI contract", () => {
 			},
 		});
 		try {
-			expect(readWorkflowView(undefined, "user", "a")).toBe("graph");
-			rememberWorkflowView("user", "a", "split");
-			rememberWorkflowView("user", "b", "session");
-			expect(readWorkflowView(undefined, "user", "a")).toBe("split");
-			expect(readWorkflowView(["graph"], "user", "b")).toBe("session");
-			expect(readWorkflowView(undefined, "other", "a")).toBe("graph");
+			const graph = readWorkflowLayout("user", "root", "root");
+			expect(graph).toEqual({
+				view: "graph",
+				split: {
+					axis: "columns",
+					columns: { ratio: 0.5, swapped: false },
+					rows: { ratio: 0.5, swapped: false },
+				},
+			});
+			storage.set('narrafork_workflow_view:["user","root"]', "split");
+			expect(readWorkflowLayout("user", "root", "root")).toEqual({ ...graph, view: "split" });
+			const child: WorkflowLayout = { ...graph, view: "session" };
+			expect(readWorkflowLayout("user", "root", "child")).toEqual(child);
+			expect(readWorkflowLayout("user", "root", "child", "split")).toEqual({
+				...child,
+				view: "split",
+			});
+			const layout: WorkflowLayout = {
+				view: "split",
+				split: {
+					axis: "rows",
+					columns: { ratio: 0.62, swapped: false },
+					rows: { ratio: 0.33, swapped: true },
+				},
+			};
+			rememberWorkflowLayout("user", "root", "child", layout);
+			expect(readWorkflowLayout("user", "root", "child")).toEqual(layout);
+			expect(readWorkflowLayout("user", "root", "other-child")).toEqual(child);
+			expect(readWorkflowLayout("other", "root", "child")).toEqual(child);
+			expect(readWorkflowLayout("user", "other-root", "child")).toEqual(child);
+			rememberWorkflowLayout("user", "root", "root", graph);
+			expect(readWorkflowLayout("user", "root", "root")).toEqual(graph);
+			const childKey = 'narrafork_workflow_layout:["user","root","child"]';
+			storage.set(
+				childKey,
+				'{"view":"invalid","split":{"axis":"bad","rows":{"ratio":-1,"swapped":"true"}}}',
+			);
+			expect(readWorkflowLayout("user", "root", "child")).toEqual(child);
+			storage.set(childKey, "{");
+			expect(readWorkflowLayout("user", "root", "child")).toEqual(child);
+			expect(parseWorkflowView(["graph"])).toBeUndefined();
 			for (const view of ["graph", "session", "split"] as const)
-				expect(readWorkflowView(view, "user", "a")).toBe(view);
+				expect(parseWorkflowView(view)).toBe(view);
 		} finally {
 			if (original) Object.defineProperty(globalThis, "localStorage", original);
 			else Reflect.deleteProperty(globalThis, "localStorage");
 		}
+	});
+
+	test("分隔线按当前轴的可用空间限位，不因窄屏将面板压到零", () => {
+		expect(workflowSplitBounds("columns", 1024)).toEqual({ min: 0.25, max: 0.75 });
+		expect(workflowSplitBounds("rows", 720)).toEqual({ min: 0.25, max: 0.75 });
+		expect(workflowSplitBounds("columns", 300)).toEqual({ min: 0.4, max: 0.6 });
+		expect(workflowSplitBounds("rows", 0)).toEqual({ min: 0.15, max: 0.85 });
 	});
 });
 

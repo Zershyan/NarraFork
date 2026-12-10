@@ -42,7 +42,6 @@ import { narratorLoadingMetrics } from "../../lib/narrator-loading-metrics";
 import { queryClient } from "../../lib/query-client";
 import {
 	getRecentTabsScope,
-	isRecentTabsScopeCurrent,
 	type RecentTabsScope,
 	useRecentTabsScope,
 } from "../../lib/recent-tabs-owner";
@@ -87,6 +86,7 @@ import {
 } from "../../hooks/useRecentTabs";
 import { useCanOpenTerminals, useCreateNarratorTerminal } from "../../hooks/useTerminals";
 import { useUserPreferences } from "../../hooks/useUserPreferences";
+import { useWorkflowLayout } from "../../hooks/useWorkflowLayout";
 import { api } from "../../lib/api";
 import { REMOTE_BUILD } from "../../lib/build-target";
 import { APP_HISTORY_SENTINEL, pushHistorySentinel } from "../../lib/history-state";
@@ -107,7 +107,7 @@ import {
 } from "../../lib/safe-area";
 import { isTeamArrival, teamArrivalState } from "../../lib/team-session-link";
 import { useWcoTitlebarRows } from "../../lib/wco-titlebar";
-import { readWorkflowView, rememberWorkflowView, type WorkflowView } from "../../lib/workflow-ui";
+import { readWorkflowLayout, type WorkflowView } from "../../lib/workflow-ui";
 
 export const Route = createFileRoute("/narrators/$narratorId")({
 	component: NarratorDetailPage,
@@ -293,7 +293,11 @@ function NarratorDetailPage() {
 	const workflowRootId = !narratorError
 		? (narrator?.workflow?.rootId ?? loadingWorkflowSelection?.rootId)
 		: undefined;
-	const workflowView = readWorkflowView(search?.workflowView, recentScope?.userId, workflowRootId);
+	const {
+		view: workflowView,
+		split: workflowSplit,
+		remember: rememberWorkflowLayout,
+	} = useWorkflowLayout(recentScope, workflowRootId, narratorId, search?.workflowView);
 	const visitOrigin = useMemo(
 		() => ({ narratorId, generation: getAuthSnapshot().generation }),
 		[narratorId],
@@ -428,17 +432,9 @@ function NarratorDetailPage() {
 	const { t: tn } = useTranslation("narrator");
 	const { t: tt } = useTranslation("terminal");
 	const navigate = useNavigate();
-	// 显式链接只决定本次显示，只有主动切换才保存偏好。
-	const rememberWorkflowLayout = useCallback(
-		(view: WorkflowView) => {
-			if (workflowRootId && isRecentTabsScopeCurrent(recentScope))
-				rememberWorkflowView(recentScope.userId, workflowRootId, view);
-		},
-		[recentScope, workflowRootId],
-	);
 	const onWorkflowView = useCallback(
 		(view: WorkflowView) => {
-			rememberWorkflowLayout(view);
+			rememberWorkflowLayout({ view, split: workflowSplit });
 			void navigate({
 				to: "/narrators/$narratorId",
 				params: { narratorId },
@@ -450,7 +446,7 @@ function NarratorDetailPage() {
 				replace: true,
 			});
 		},
-		[navigate, narratorId, location.hash, rememberWorkflowLayout],
+		[navigate, narratorId, location.hash, rememberWorkflowLayout, workflowSplit],
 	);
 	const workflowTitleControl = useMemo(
 		() => ({
@@ -462,18 +458,26 @@ function NarratorDetailPage() {
 		[workflowView, onWorkflowView],
 	);
 	const openWorkflowSession = useCallback(
-		(id: string, title: string, { rememberLayout = true } = {}) => {
+		(id: string, title: string) => {
 			if (!recentScope || !workflowRootId) return;
+			const view = readWorkflowLayout(recentScope.userId, workflowRootId, id, "split").view;
 			if (id === narratorId) {
-				onWorkflowView("split");
+				if (workflowView !== view) {
+					void navigate({
+						to: "/narrators/$narratorId",
+						params: { narratorId },
+						search: (previous) => ({ ...previous, workflowView: view }),
+						hash: location.hash,
+						replace: true,
+					});
+				}
 				return;
 			}
-			if (rememberLayout) rememberWorkflowLayout("split");
 			setWorkflowSelection({ scope: recentScope, rootId: workflowRootId, id, title });
 			void navigate({
 				to: "/narrators/$narratorId",
 				params: { narratorId: id },
-				search: { ...(fromWorkspace ? { from, workspaceId } : {}), workflowView: "split" },
+				search: { ...(fromWorkspace ? { from, workspaceId } : {}), workflowView: view },
 			});
 		},
 		[
@@ -481,8 +485,8 @@ function NarratorDetailPage() {
 			workflowRootId,
 			narratorId,
 			navigate,
-			onWorkflowView,
-			rememberWorkflowLayout,
+			workflowView,
+			location.hash,
 			fromWorkspace,
 			from,
 			workspaceId,
@@ -708,6 +712,8 @@ function NarratorDetailPage() {
 				scope={recentScope}
 				narratorId={narratorId}
 				view={workflowView}
+				split={workflowSplit}
+				onSplitChange={(split) => rememberWorkflowLayout({ view: "split", split })}
 				onOpenSession={openWorkflowSession}
 				titlebarRef={titlebarRootRef}
 				graphHeader={

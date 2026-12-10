@@ -9,31 +9,92 @@ import {
 } from "@shared/workflow";
 
 export type WorkflowView = "graph" | "session" | "split";
+export type WorkflowSplitAxis = "columns" | "rows";
+type SplitTrack = { ratio: number; swapped: boolean };
+export type WorkflowSplitLayout = {
+	axis: WorkflowSplitAxis;
+	columns: SplitTrack;
+	rows: SplitTrack;
+};
+export type WorkflowLayout = { view: WorkflowView; split: WorkflowSplitLayout };
 
-function isWorkflowView(value: unknown): value is WorkflowView {
-	return value === "graph" || value === "session" || value === "split";
+const defaultTrack: Readonly<SplitTrack> = { ratio: 0.5, swapped: false };
+const minRatio = 0.15;
+const preferredPaneSize = { columns: 256, rows: 180 };
+export const WORKFLOW_SPLIT_GUTTER = 8;
+
+export function parseWorkflowView(value: unknown): WorkflowView | undefined {
+	if (value === "graph" || value === "session" || value === "split") return value;
 }
 
-function workflowViewStorageKey(userId: string, rootId: string): string {
-	return `narrafork_workflow_view:${JSON.stringify([userId, rootId])}`;
+export function workflowSplitBounds(axis: WorkflowSplitAxis, span: number) {
+	const min =
+		span > 0 ? Math.max(minRatio, Math.min(0.4, preferredPaneSize[axis] / span)) : minRatio;
+	return { min, max: 1 - min };
 }
 
-export function readWorkflowView(value: unknown, userId?: string, rootId?: string): WorkflowView {
-	if (isWorkflowView(value)) return value;
+function readSplitTrack(value: unknown): SplitTrack {
+	if (!value || typeof value !== "object") return { ...defaultTrack };
+	const { ratio, swapped } = value as Partial<SplitTrack>;
+	return {
+		ratio:
+			typeof ratio === "number" && ratio >= minRatio && ratio <= 1 - minRatio
+				? ratio
+				: defaultTrack.ratio,
+		swapped: swapped === true,
+	};
+}
+
+function workflowLayoutStorageKey(userId: string, rootId: string, narratorId: string) {
+	return `narrafork_workflow_layout:${JSON.stringify([userId, rootId, narratorId])}`;
+}
+
+export function readWorkflowLayout(
+	userId?: string,
+	rootId?: string,
+	narratorId?: string,
+	defaultView: WorkflowView = rootId && narratorId && rootId !== narratorId ? "session" : "graph",
+): WorkflowLayout {
+	const fallback: WorkflowLayout = {
+		view: defaultView,
+		split: { axis: "columns", columns: { ...defaultTrack }, rows: { ...defaultTrack } },
+	};
+	if (!userId || !rootId || !narratorId) return fallback;
 	try {
-		const saved = userId && rootId && localStorage.getItem(workflowViewStorageKey(userId, rootId));
-		if (isWorkflowView(saved)) return saved;
+		const cached = localStorage.getItem(workflowLayoutStorageKey(userId, rootId, narratorId));
+		if (cached === null && narratorId === rootId) {
+			const legacy = localStorage.getItem(
+				`narrafork_workflow_view:${JSON.stringify([userId, rootId])}`,
+			);
+			return { ...fallback, view: parseWorkflowView(legacy) ?? fallback.view };
+		}
+		const layout = cached === null ? null : (JSON.parse(cached) as Partial<WorkflowLayout> | null);
+		return {
+			view: parseWorkflowView(layout?.view) ?? fallback.view,
+			split: {
+				axis: layout?.split?.axis === "rows" ? "rows" : "columns",
+				columns: readSplitTrack(layout?.split?.columns),
+				rows: readSplitTrack(layout?.split?.rows),
+			},
+		};
 	} catch {
-		// 无法读取缓存时使用默认流图。
+		return fallback;
 	}
-	return "graph";
 }
 
-export function rememberWorkflowView(userId: string, rootId: string, view: WorkflowView): void {
+export function rememberWorkflowLayout(
+	userId: string,
+	rootId: string,
+	narratorId: string,
+	layout: WorkflowLayout,
+): void {
 	try {
-		localStorage.setItem(workflowViewStorageKey(userId, rootId), view);
+		localStorage.setItem(
+			workflowLayoutStorageKey(userId, rootId, narratorId),
+			JSON.stringify(layout),
+		);
 	} catch {
-		// 无法写入缓存不影响本次视图切换。
+		// 缓存不可写时，仍更新本次打开的界面。
 	}
 }
 

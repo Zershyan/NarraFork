@@ -2,7 +2,7 @@ import { ActionIcon, Menu, SegmentedControl } from "@mantine/core";
 import { IconLayout, IconMessage, IconSitemap } from "@tabler/icons-react";
 import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
-import { readWorkflowView, type WorkflowView } from "../../../lib/workflow-ui";
+import { parseWorkflowView, type WorkflowView } from "../../../lib/workflow-ui";
 
 export const WORKFLOW_VIEW_WIDTHS = { fullWidth: 178, compactWidth: 24 } as const;
 const views = ["graph", "session", "split"] as const;
@@ -33,7 +33,10 @@ export function WorkflowViewControl({
 		[t],
 	);
 	const label = t("workflow.view.label");
-	const select = (value: string) => onView(readWorkflowView(value));
+	const select = (value: string) => {
+		const next = parseWorkflowView(value);
+		if (next) onView(next);
+	};
 	const CurrentIcon = icons[view];
 	if (compact) {
 		return (

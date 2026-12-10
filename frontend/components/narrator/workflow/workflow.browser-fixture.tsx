@@ -1,6 +1,6 @@
 import "@mantine/core/styles.css";
 import "../../../styles/wco.css";
-import { Button, MantineProvider } from "@mantine/core";
+import { Button, MantineProvider, TextInput } from "@mantine/core";
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import {
 	createRootRoute,
@@ -15,16 +15,13 @@ import i18next from "i18next";
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { I18nextProvider } from "react-i18next";
+import { useWorkflowLayout } from "../../../hooks/useWorkflowLayout";
 import { confirmAuthUser, setToken } from "../../../lib/api/client";
 import { narratorsApi } from "../../../lib/api/narrators";
 import { narratorWSManager } from "../../../lib/narrator-ws-manager";
 import { getRecentTabsScope } from "../../../lib/recent-tabs-owner";
 import { useWcoTitlebarRows } from "../../../lib/wco-titlebar";
-import {
-	readWorkflowView,
-	rememberWorkflowView,
-	type WorkflowView,
-} from "../../../lib/workflow-ui";
+import { readWorkflowLayout, type WorkflowView } from "../../../lib/workflow-ui";
 import common from "../../../locales/en/common.json";
 import errors from "../../../locales/en/errors.json";
 import narrator from "../../../locales/en/narrator.json";
@@ -64,20 +61,18 @@ function FixturePage() {
 		queryFn: ({ signal }) => narratorsApi.getNarrator(id, signal),
 		enabled: id !== rootId && !!rootId,
 	});
-	const view = readWorkflowView(
-		(useLocation().search as { workflowView?: unknown }).workflowView,
-		scope.userId,
+	const { view, split, remember } = useWorkflowLayout(
+		scope,
 		rootId,
+		id,
+		(useLocation().search as { workflowView?: unknown }).workflowView,
 	);
 	const navigate = useNavigate();
 	const [createOpened, setCreateOpened] = useState(false);
 	const titlebarRef = useWcoTitlebarRows(id !== "plain");
 	const [headerDrags, setHeaderDrags] = useState(0);
-	const rememberView = (view: WorkflowView) => {
-		if (rootId) rememberWorkflowView(scope.userId, rootId, view);
-	};
 	const onView = (view: WorkflowView) => {
-		rememberView(view);
+		remember({ view, split });
 		void navigate({
 			to: "/narrators/$narratorId",
 			params: { narratorId: id },
@@ -101,12 +96,15 @@ function FixturePage() {
 						scope={scope}
 						narratorId={id}
 						view={view}
-						onOpenSession={(narratorId, _, options) => {
-							if (options?.rememberLayout !== false) rememberView("split");
+						split={split}
+						onSplitChange={(split) => remember({ view: "split", split })}
+						onOpenSession={(narratorId) => {
 							void navigate({
 								to: "/narrators/$narratorId",
 								params: { narratorId },
-								search: { workflowView: "split" },
+								search: {
+									workflowView: readWorkflowLayout(scope.userId, rootId, narratorId, "split").view,
+								},
 							});
 						}}
 						titlebarRef={titlebarRef}
@@ -158,6 +156,7 @@ function FixturePage() {
 							)}
 						</NarratorHeaderLayout>
 						<div data-chat-probe={id}>Chat: {id}</div>
+						<TextInput key={id} aria-label="Fixture chat draft" mx="xs" />
 						{id === "derived" && <WorkflowSummaryNotice rootId={rootId} childId={id} />}
 					</WorkflowViewFrame>
 				)}

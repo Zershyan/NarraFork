@@ -94,12 +94,7 @@ export function RecentWorkflowChildren({
 						<NavLink
 							key={child.id}
 							renderRoot={(props) => (
-								<Link
-									{...props}
-									to="/narrators/$narratorId"
-									params={{ narratorId: child.id }}
-									search={{ workflowView: "session" }}
-								/>
+								<Link {...props} to="/narrators/$narratorId" params={{ narratorId: child.id }} />
 							)}
 							active={child.id === activeId}
 							aria-current={child.id === activeId ? "page" : undefined}

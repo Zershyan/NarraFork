@@ -40,6 +40,13 @@
 		"zoomIn": "Zoom in",
 		"zoomOut": "Zoom out",
 		"canvasHelp": "Alt + drag the canvas to pan · Ctrl + scroll to zoom · Ctrl + drag a card to align",
+		"splitLayout": {
+			"label": "Split layout",
+			"rows": "Stack panes vertically",
+			"columns": "Place panes side by side",
+			"swap": "Swap graph and session",
+			"resize": "Resize {{pane}} pane"
+		},
 		"keyboardNode": "Press Enter to select this card, then use the arrow keys to move it.",
 		"keyboardSelect": "Press Enter to select; press Escape to clear selection.",
 		"nodeMoved": "Card moved near {{x}}, {{y}}.",

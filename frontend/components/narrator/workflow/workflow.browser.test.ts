@@ -396,6 +396,63 @@ async function clickView(page: Page, view: "graph" | "session" | "split") {
 	await visibleView(page, view);
 }
 
+const divider = '[data-workflow-split] [role="separator"]';
+const draftField = '[aria-label="Fixture chat draft"]';
+const splitButtons = {
+	rows: '[aria-label="Stack panes vertically"]',
+	columns: '[aria-label="Place panes side by side"]',
+	swap: '[aria-label="Swap graph and session"]',
+};
+const layoutKey = (id: string) =>
+	`narrafork_workflow_layout:${JSON.stringify(["fixture-user", "root", id])}`;
+const cachedLayout = (page: Page, id: string) =>
+	page.evaluate((key) => localStorage.getItem(key), layoutKey(id));
+
+async function waitForHitTarget(page: Page, selectors: string[], minTop = 0) {
+	await page.waitForFunction(
+		(selectors, minTop) =>
+			selectors.every((selector) => {
+				const target = document.querySelector(selector);
+				const rect = target?.getBoundingClientRect();
+				return (
+					rect &&
+					rect.top >= minTop &&
+					target?.contains(
+						document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2),
+					)
+				);
+			}),
+		{},
+		selectors,
+		minTop,
+	);
+}
+
+async function splitStats(page: Page) {
+	return page.$eval("[data-workflow-split]", (grid) => {
+		const graph = grid.querySelector("[data-workflow-graph-pane]")?.getBoundingClientRect();
+		const session = grid.querySelector("[data-workflow-session-pane]")?.getBoundingClientRect();
+		const rail = grid.querySelector('[role="separator"]')?.getBoundingClientRect();
+		if (!graph || !session || !rail) throw new Error("缺少分屏区域");
+		const columns = grid.getAttribute("data-workflow-split") === "columns";
+		const graphFirst = columns ? graph.right <= session.left : graph.bottom <= session.top;
+		const full = grid.getBoundingClientRect();
+		return {
+			graphFirst,
+			firstSize: columns ? rail.left - full.left : rail.top - full.top,
+			span: columns ? full.width - rail.width : full.height - rail.height,
+			x: rail.left + rail.width / 2,
+			y: rail.top + rail.height / 2,
+		};
+	});
+}
+
+async function dragDivider(page: Page, dx: number, dy: number) {
+	const { x, y } = await splitStats(page);
+	await page.mouse.move(x, y);
+	await page.mouse.down();
+	await page.mouse.move(x + dx, y + dy, { steps: 6 });
+}
 function positionSaves() {
 	return requests
 		.map(({ body }) => body)
@@ -608,12 +665,56 @@ test(
 			expect(new URL(page.url()).searchParams.get("workflowView")).toBe("session");
 			await clickView(page, "split");
 			await assertRow(true);
+			const graphToolbar = ".nf-workflow-toolbar";
+			await page.waitForSelector(`${graphToolbar}[data-nf-titlebar-row]`);
+			await page.click(splitButtons.swap);
+			await page.waitForSelector(`${graphToolbar}[data-nf-titlebar-end]`);
+			await page.waitForFunction(
+				(swap, handle) => {
+					const button = document.querySelector(swap);
+					const divider = document.querySelector(handle);
+					return (
+						button &&
+						divider &&
+						button.getBoundingClientRect().right < innerWidth - 140 &&
+						[button, divider].every(
+							(element) =>
+								getComputedStyle(element).getPropertyValue("-webkit-app-region") === "no-drag",
+						)
+					);
+				},
+				{},
+				splitButtons.swap,
+				divider,
+			);
+			await page.click(splitButtons.swap);
+			await assertRow(true);
 			expect(new URL(page.url()).searchParams.get("workflowView")).toBe("split");
 			expect(await page.$eval(".fixture-main", (el) => el.getAttribute("data-header-drags"))).toBe(
 				"0",
 			);
 			await page.setViewport({ width: 780, height: 740 });
 			await page.waitForSelector('[data-workflow-view-control="compact"]');
+			await assertRow(true);
+			await page.setViewport({ width: 470, height: 740 });
+			const below = '[data-workflow-view="split"][data-nf-wco-titlebar-below]';
+			await page.waitForSelector(below);
+			await waitForHitTarget(page, Object.values(splitButtons), 32);
+			await page.click(splitButtons.swap);
+			await page.waitForSelector('[data-workflow-split][data-workflow-swapped="true"]');
+			await page.setViewport({ width: 460, height: 740 });
+			await page.click(splitButtons.rows);
+			await page.waitForSelector('[data-workflow-split="rows"]');
+			await page.waitForSelector(`${graphToolbar}[data-nf-titlebar-end]`);
+			const beforeSwap = await splitStats(page);
+			await page.click(splitButtons.swap);
+			await page.waitForSelector(below);
+			expect((await splitStats(page)).y).toBeCloseTo(beforeSwap.y, 1);
+			await page.click(splitButtons.columns);
+			await page.waitForSelector('[data-workflow-split="columns"][data-workflow-swapped="true"]');
+			await page.setViewport({ width: 1100, height: 740 });
+			await page.waitForSelector(`${graphToolbar}[data-nf-titlebar-end]`);
+			await page.click(splitButtons.swap);
 			await assertRow(true);
 			await clickView(page, "graph");
 			expect(new URL(page.url()).searchParams.get("workflowView")).toBe("graph");
@@ -656,6 +757,188 @@ test(
 		}),
 	30_000,
 );
+
+test("分屏支持鼠标、触摸和键盘；换位时保留分隔线、流图和会话草稿", async () => {
+	await fixture(async (page) => {
+		await page.setViewport({ width: 1100, height: 740, hasTouch: true });
+		await visibleView(page, "graph");
+		expect(await page.$(splitButtons.swap)).toBeNull();
+		await clickView(page, "split");
+		await page.waitForSelector(splitButtons.swap);
+		await page.waitForSelector(".react-flow__viewport");
+		const initial = await splitStats(page);
+		expect(initial.graphFirst).toBe(true);
+		expect(initial.firstSize / initial.span).toBeCloseTo(0.5, 2);
+		expect(
+			await page.$eval(splitButtons.columns, (button) => button.getAttribute("aria-pressed")),
+		).toBe("true");
+		expect(await page.$eval(divider, (element) => element.getAttribute("aria-orientation"))).toBe(
+			"vertical",
+		);
+		const canvas = await page.$(".react-flow__viewport");
+		if (!canvas) throw new Error("缺少画布");
+		const transform = () => canvas.evaluate((element) => (element as HTMLElement).style.transform);
+		const unzoomed = await transform();
+		const point = await page.$eval(".react-flow__pane", (pane) => {
+			const rect = pane.getBoundingClientRect();
+			return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+		});
+		await page.mouse.move(point.x, point.y);
+		await page.keyboard.down("Control");
+		await page.mouse.wheel({ deltaY: -100 });
+		await page.keyboard.up("Control");
+		await page.waitForFunction(
+			(previous) =>
+				document.querySelector<HTMLElement>(".react-flow__viewport")?.style.transform !== previous,
+			{},
+			unzoomed,
+		);
+		const zoomed = await transform();
+		await page.locator(draftField).fill("Keep this unsent draft");
+		const stored = await cachedLayout(page, "root");
+		await dragDivider(page, 112, 0);
+		expect((await splitStats(page)).firstSize).toBeGreaterThan(initial.firstSize + 80);
+		expect(await cachedLayout(page, "root")).toBe(stored);
+		await page.keyboard.press("Escape");
+		await page.mouse.up();
+		expect((await splitStats(page)).firstSize).toBeCloseTo(initial.firstSize, 1);
+		expect(await cachedLayout(page, "root")).toBe(stored);
+		await dragDivider(page, 108, 0);
+		await page.mouse.up();
+		const columns = await splitStats(page);
+		expect(columns.firstSize).toBeGreaterThan(initial.firstSize + 80);
+		expect(await cachedLayout(page, "root")).not.toBe(stored);
+		await page.click(splitButtons.swap);
+		expect((await splitStats(page)).graphFirst).toBe(false);
+		expect((await splitStats(page)).firstSize).toBeCloseTo(columns.firstSize, 1);
+		await page.click(splitButtons.rows);
+		const rowStart = await splitStats(page);
+		expect(rowStart.graphFirst).toBe(true);
+		expect(rowStart.firstSize / rowStart.span).toBeCloseTo(0.5, 2);
+		expect(await page.$eval(divider, (element) => element.getAttribute("aria-orientation"))).toBe(
+			"horizontal",
+		);
+		const rowsBeforeDrag = await cachedLayout(page, "root");
+		const touch = await page.touchscreen.touchStart(rowStart.x, rowStart.y);
+		await touch.move(rowStart.x, rowStart.y - 80);
+		expect((await splitStats(page)).firstSize).toBeLessThan(rowStart.firstSize - 60);
+		expect(await cachedLayout(page, "root")).toBe(rowsBeforeDrag);
+		await touch.end();
+		const rows = await splitStats(page);
+		expect(await cachedLayout(page, "root")).not.toBe(rowsBeforeDrag);
+		expect(rows.firstSize).toBeLessThan(rowStart.firstSize - 60);
+		await page.click(splitButtons.swap);
+		expect((await splitStats(page)).graphFirst).toBe(false);
+		expect((await splitStats(page)).firstSize).toBeCloseTo(rows.firstSize, 1);
+		await page.click(splitButtons.swap);
+		expect((await splitStats(page)).graphFirst).toBe(true);
+		await page.focus(divider);
+		await page.keyboard.press("ArrowDown");
+		expect((await splitStats(page)).firstSize).toBeGreaterThan(rows.firstSize);
+		await page.click(splitButtons.columns);
+		expect((await splitStats(page)).graphFirst).toBe(false);
+		expect((await splitStats(page)).firstSize).toBeCloseTo(columns.firstSize, 1);
+		await page.click(splitButtons.swap);
+		expect((await splitStats(page)).graphFirst).toBe(true);
+		await page.focus(divider);
+		await page.keyboard.press("ArrowLeft");
+		expect((await splitStats(page)).firstSize).toBeLessThan(columns.firstSize);
+		await page.keyboard.press("ArrowRight");
+		expect((await splitStats(page)).firstSize).toBeCloseTo(columns.firstSize, 1);
+		expect(await canvas.evaluate((element) => element.isConnected)).toBe(true);
+		expect(await transform()).toBe(zoomed);
+		expect(await page.$eval(draftField, (input) => (input as HTMLInputElement).value)).toBe(
+			"Keep this unsent draft",
+		);
+		const wideStored = await cachedLayout(page, "root");
+		await page.setViewport({ width: 500, height: 740 });
+		await page.waitForFunction(
+			() =>
+				document
+					.querySelector('[data-workflow-split] [role="separator"]')
+					?.getAttribute("aria-valuemax") === "60",
+		);
+		const narrow = await splitStats(page);
+		expect(narrow.firstSize / narrow.span).toBeLessThanOrEqual(0.601);
+		expect(await cachedLayout(page, "root")).toBe(wideStored);
+		await page.setViewport({ width: 1100, height: 740 });
+		await page.reload();
+		await visibleView(page, "split");
+		expect((await splitStats(page)).firstSize).toBeCloseTo(columns.firstSize, 1);
+	});
+}, 25_000);
+
+test("从侧栏和流图打开子会话时恢复各自的视图、分屏比例和顺序", async () => {
+	const initial = graph();
+	initial.nodes = [
+		...initial.nodes,
+		{ ...child, id: "child-two", title: "Second worker", x: 300, y: 160 },
+	];
+	await fixture(async (page) => {
+		await visibleView(page, "graph");
+		await clickView(page, "split");
+		const originalRoot = await cachedLayout(page, "root");
+		await page.click(disclosure);
+		const openChild = async (id: string) => {
+			const selector = `[data-workflow-child="${id}"]`;
+			await waitForHitTarget(page, [selector]);
+			await page.click(selector);
+			await page.waitForSelector(`[data-chat-probe="${id}"]`);
+			expect(new URL(page.url()).searchParams.has("workflowView")).toBe(false);
+		};
+		await openChild("child");
+		await visibleView(page, "session");
+		await clickView(page, "split");
+		await page.locator(splitButtons.rows).click();
+		await page.locator(splitButtons.swap).click();
+		await dragDivider(page, 0, -78);
+		await page.mouse.up();
+		const first = await splitStats(page);
+		const firstStored = await cachedLayout(page, "child");
+		await openChild("child-two");
+		await visibleView(page, "session");
+		await clickView(page, "split");
+		await dragDivider(page, 90, 0);
+		await page.mouse.up();
+		const second = await splitStats(page);
+		const secondStored = await cachedLayout(page, "child-two");
+		await page.click(`${rootRow} .mantine-NavLink-root`);
+		await visibleView(page, "split");
+		expect(await cachedLayout(page, "root")).toBe(originalRoot);
+		await openChild("child");
+		await page.waitForSelector('[data-workflow-split="rows"][data-workflow-swapped="true"]');
+		expect((await splitStats(page)).firstSize).toBeCloseTo(first.firstSize, 1);
+		await page.reload();
+		await page.waitForSelector('[data-workflow-split="rows"][data-workflow-swapped="true"]');
+		expect(await cachedLayout(page, "child")).toBe(firstStored);
+		const disclosureOpen = `${disclosure}[aria-expanded="true"]`;
+		if (!(await page.$(disclosureOpen))) await page.click(disclosure);
+		await openChild("child-two");
+		await page.waitForSelector('[data-workflow-split="columns"][data-workflow-swapped="false"]');
+		expect((await splitStats(page)).firstSize).toBeCloseTo(second.firstSize, 1);
+		expect(await cachedLayout(page, "child-two")).toBe(secondStored);
+		await clickView(page, "session");
+		const secondSession = await cachedLayout(page, "child-two");
+		await page.click(`${rootRow} .mantine-NavLink-root`);
+		await visibleView(page, "split");
+		const openCard = async (id: string, title: string) => {
+			await page.waitForSelector(`[data-workflow-card="${id}"]`);
+			await page.click('[aria-label="Reset graph view"]');
+			await page
+				.locator(`[data-workflow-card="${id}"] [aria-label="Open session: ${title}"]`)
+				.click();
+			await page.waitForSelector(`[data-chat-probe="${id}"]`);
+		};
+		await openCard("child", child.title);
+		await page.waitForSelector('[data-workflow-split="rows"][data-workflow-swapped="true"]');
+		expect((await splitStats(page)).firstSize).toBeCloseTo(first.firstSize, 1);
+		expect(await cachedLayout(page, "child")).toBe(firstStored);
+		await openCard("child-two", "Second worker");
+		await visibleView(page, "session");
+		expect(await cachedLayout(page, "child-two")).toBe(secondSession);
+		expect(await cachedLayout(page, "root")).toBe(originalRoot);
+	}, initial);
+}, 25_000);
 test(
 	"graph and split modes retain the viewport, edit individual directions, and guard archived deletion",
 	async () =>
@@ -821,8 +1104,7 @@ test(
 	async () =>
 		fixture(async (page) => {
 			await visibleView(page, "graph");
-			const layoutKey = `narrafork_workflow_view:${JSON.stringify(["fixture-user", "root"])}`;
-			await page.evaluate((key) => localStorage.setItem(key, "graph"), layoutKey);
+			const sourceLayout = await cachedLayout(page, "root");
 			const inherit = () =>
 				page.locator('xpath///label[normalize-space(.)="Inherit model settings"]').click();
 			const modelField = inputField("Model");
@@ -874,7 +1156,8 @@ test(
 			await page.waitForSelector('[data-chat-probe="derived"]');
 			await page.waitForSelector('[data-workflow-card="derived"] [title="Derived review session"]');
 			await page.locator('::-p-text("Generating the source session summary…")').wait();
-			expect(await page.evaluate((key) => localStorage.getItem(key), layoutKey)).toBe("graph");
+			expect(await cachedLayout(page, "root")).toBe(sourceLayout);
+			expect(await cachedLayout(page, "derived")).toBeNull();
 			expect(requests.find((entry) => entry.pathname.endsWith("/worktrees"))?.body).toMatchObject({
 				branch: "feature/derived",
 				worktreeName: "derived-checkout",

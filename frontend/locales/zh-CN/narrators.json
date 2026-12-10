@@ -40,6 +40,13 @@
 		"zoomIn": "放大",
 		"zoomOut": "缩小",
 		"canvasHelp": "Alt + 拖动画布平移 · Ctrl + 滚轮缩放 · Ctrl + 拖卡片对齐",
+		"splitLayout": {
+			"label": "分屏布局",
+			"rows": "上下分屏",
+			"columns": "左右分屏",
+			"swap": "交换流图和会话的位置",
+			"resize": "调整{{pane}}区域大小"
+		},
 		"keyboardNode": "按 Enter 选中卡片，然后用方向键移动。",
 		"keyboardSelect": "按 Enter 选中，按 Esc 取消选中。",
 		"nodeMoved": "卡片已移动到 {{x}}、{{y}} 附近。",

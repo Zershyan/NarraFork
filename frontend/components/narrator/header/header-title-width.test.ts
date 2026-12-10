@@ -158,6 +158,7 @@ describe("resolveHeaderLayoutAfterTitle — tools fit AFTER full title", () => {
 			titleWidth: 52,
 			compactTitleControl: true,
 			visibleToolCount: 0,
+			minimumContentWidth: 136,
 		});
 		expect(
 			resolveHeaderLayoutAfterTitle({ ...input, rowWidth: 405, showToolbar: false }),
