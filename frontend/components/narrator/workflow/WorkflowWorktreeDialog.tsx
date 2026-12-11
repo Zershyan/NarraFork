@@ -3,8 +3,12 @@ import {
 	Button,
 	Checkbox,
 	Collapse,
+	type ComboboxItem,
 	Group,
+	Input,
+	Loader,
 	Modal,
+	SegmentedControl,
 	Select,
 	Stack,
 	Text,
@@ -13,14 +17,17 @@ import {
 import { GIT_BRANCH_NAME_MAX, isValidGitBranchName } from "@shared/git-branches";
 import {
 	isValidWorkflowWorktreeName,
+	isWorkflowBranchRef,
 	WORKFLOW_LIMITS,
+	type WorkflowBranchRef,
 	type WorkflowNode,
+	type WorkflowWorktreeBranchMode,
 	type WorkflowWorktreeInput,
 } from "@shared/workflow";
 import { useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useAllModels } from "../../../hooks/useModels";
-import { useWorkflowAction } from "../../../hooks/useWorkflow";
+import { useWorkflowAction, useWorkflowBranches } from "../../../hooks/useWorkflow";
 import { ApiError } from "../../../lib/api/client";
 import { describeApiError } from "../../../lib/api-error";
 import { FOLLOW_DEFAULT_MODEL } from "../../../lib/constants";
@@ -29,6 +36,14 @@ import { type WorkflowPosition, workflowRequestId } from "../../../lib/workflow-
 
 type Context = NonNullable<WorkflowWorktreeInput["inheritContext"]>;
 const contextValues: Context[] = ["fresh", "compressed", "full"];
+const localRefPrefix = "refs/heads/";
+const remoteRefPrefix = "refs/remotes/";
+const sourceCommit = "HEAD";
+const branchSelectionErrors = [
+	"WORKFLOW_BRANCH_CHECKED_OUT",
+	"WORKFLOW_BRANCH_MISSING",
+	"WORKFLOW_INVALID_BASE_BRANCH",
+];
 
 export function WorkflowWorktreeDialog({
 	rootId,
@@ -50,8 +65,12 @@ export function WorkflowWorktreeDialog({
 	const { t } = useTranslation("narrators");
 	const { groupedModels, modelOptionsFilter, allModels } = useAllModels();
 	const action = useWorkflowAction(rootId, scope);
+	const branches = useWorkflowBranches(rootId, scope);
 	const request = useRef<{ signature: string; id: string } | null>(null);
+	const [branchMode, setBranchMode] = useState<WorkflowWorktreeBranchMode>("new");
 	const [branch, setBranch] = useState("");
+	const [existingRef, setExistingRef] = useState<string | null>(null);
+	const [baseRef, setBaseRef] = useState<WorkflowBranchRef | typeof sourceCommit>(sourceCommit);
 	const [worktreeName, setWorktreeName] = useState("");
 	const [title, setTitle] = useState("");
 	const [advanced, setAdvanced] = useState(false);
@@ -73,14 +92,60 @@ export function WorkflowWorktreeDialog({
 				},
 			]
 		: groupedModels;
-	const cleanBranch = branch.trim();
+	const local: ComboboxItem[] = [];
+	const remote: ComboboxItem[] = [];
+	const existing: ComboboxItem[] = [];
+	for (const entry of branches.data?.branches ?? []) {
+		const isLocal = entry.ref.startsWith(localRefPrefix);
+		const name = entry.ref.slice(isLocal ? localRefPrefix.length : remoteRefPrefix.length);
+		const option = { value: entry.ref, label: name };
+		if (isLocal) {
+			local.push(option);
+			existing.push(
+				entry.checkedOut
+					? { ...option, label: t("workflow.branchCheckedOut", { branch: name }), disabled: true }
+					: option,
+			);
+		} else remote.push(option);
+	}
+	const attaching = branchMode === "existing";
+	const cleanBranch = attaching ? (existingRef?.slice(localRefPrefix.length) ?? "") : branch.trim();
 	const cleanTitle = title.trim();
-	const branchValid = isValidGitBranchName(cleanBranch);
+	const branchValid = cleanBranch !== "HEAD" && isValidGitBranchName(cleanBranch);
+	const listingReady = !branches.isFetching && !branches.isError;
+	const selectionValid = attaching
+		? listingReady && existing.some((item) => item.value === existingRef && !item.disabled)
+		: baseRef === sourceCommit ||
+			(listingReady && branches.data?.branches.some((item) => item.ref === baseRef));
 	const nameError =
 		worktreeName && !isValidWorkflowWorktreeName(worktreeName)
 			? t("workflow.invalidWorktreeName", { max: WORKFLOW_LIMITS.worktreeNameBytes })
 			: undefined;
-	const valid = branchValid && !nameError && cleanTitle.length <= WORKFLOW_LIMITS.title;
+	const fields = {
+		branch: cleanBranch,
+		...(attaching ? { branchMode } : baseRef !== sourceCommit ? { baseRef } : {}),
+		...(worktreeName && { worktreeName }),
+		...(cleanTitle && { title: cleanTitle }),
+		position,
+		sourceId: source.id,
+		inheritContext,
+		inheritModel,
+		inheritPrompt,
+		...(!inheritModel && { model }),
+	};
+	const retryingRequest = action.isError && request.current?.signature === JSON.stringify(fields);
+	const valid =
+		branchValid &&
+		(selectionValid || retryingRequest) &&
+		!nameError &&
+		cleanTitle.length <= WORKFLOW_LIMITS.title;
+	const branchPicker = {
+		searchable: true,
+		allowDeselect: false,
+		limit: 100,
+		nothingFoundMessage: t("workflow.branchesNotFound"),
+		comboboxProps: { withinPortal: false },
+	};
 
 	return (
 		<Modal
@@ -96,17 +161,6 @@ export function WorkflowWorktreeDialog({
 				onSubmit={(event) => {
 					event.preventDefault();
 					if (!valid || action.isPending) return;
-					const fields = {
-						branch: cleanBranch,
-						...(worktreeName && { worktreeName }),
-						...(cleanTitle && { title: cleanTitle }),
-						position,
-						sourceId: source.id,
-						inheritContext,
-						inheritModel,
-						inheritPrompt,
-						...(!inheritModel && { model }),
-					};
 					action.mutate(
 						{
 							kind: "worktree",
@@ -129,23 +183,100 @@ export function WorkflowWorktreeDialog({
 								}
 							},
 							onError: (error) => {
-								if (error instanceof ApiError && error.data?.code === "WORKFLOW_REQUEST_FAILED")
+								if (!(error instanceof ApiError)) return;
+								const code = error.data?.code;
+								if (code === "WORKFLOW_REQUEST_FAILED") request.current = null;
+								if (code === "WORKFLOW_OPERATION_UNKNOWN") void branches.refetch();
+								if (typeof code === "string" && branchSelectionErrors.includes(code)) {
 									request.current = null;
+									void branches.refetch();
+								}
 							},
 						},
 					);
 				}}
 			>
-				<TextInput
-					label={t("workflow.branch")}
-					description={t("workflow.branchHint")}
-					value={branch}
-					onChange={(event) => setBranch(event.currentTarget.value)}
-					error={cleanBranch && !branchValid ? t("workflow.invalidBranch") : undefined}
-					maxLength={GIT_BRANCH_NAME_MAX}
-					disabled={action.isPending}
-					required
-				/>
+				<Input.Wrapper label={t("workflow.branchMode")}>
+					<SegmentedControl
+						aria-label={t("workflow.branchMode")}
+						fullWidth
+						data={[
+							{ value: "new", label: t("workflow.newBranch") },
+							{ value: "existing", label: t("workflow.existingBranch") },
+						]}
+						value={branchMode}
+						onChange={(value) => {
+							if (value === "new" || value === "existing") setBranchMode(value);
+						}}
+						disabled={action.isPending}
+					/>
+				</Input.Wrapper>
+				{attaching ? (
+					<Select
+						{...branchPicker}
+						label={t("workflow.chooseLocalBranch")}
+						data={existing}
+						value={existingRef}
+						onChange={setExistingRef}
+						disabled={action.isPending || branches.isError}
+						required
+					/>
+				) : (
+					<>
+						<TextInput
+							label={t("workflow.branch")}
+							description={t("workflow.branchHint")}
+							value={branch}
+							onChange={(event) => setBranch(event.currentTarget.value)}
+							error={cleanBranch && !branchValid ? t("workflow.invalidBranch") : undefined}
+							maxLength={GIT_BRANCH_NAME_MAX}
+							disabled={action.isPending}
+							required
+						/>
+						<Select
+							{...branchPicker}
+							label={t("workflow.baseBranch")}
+							description={t("workflow.baseBranchHint")}
+							data={[
+								{ value: sourceCommit, label: t("workflow.sourceCommit") },
+								...(local.length ? [{ group: t("workflow.localBranches"), items: local }] : []),
+								...(remote.length ? [{ group: t("workflow.remoteBranches"), items: remote }] : []),
+							]}
+							value={baseRef}
+							onChange={(value) => {
+								if (value === sourceCommit || (value && isWorkflowBranchRef(value)))
+									setBaseRef(value);
+							}}
+							disabled={action.isPending}
+						/>
+					</>
+				)}
+				{branches.isFetching && (
+					<Group gap="xs" role="status">
+						<Loader size="xs" />
+						<Text size="xs">{t("workflow.branchesLoading")}</Text>
+					</Group>
+				)}
+				{branches.isError && (
+					<Group gap="xs" role="alert">
+						<Text size="xs" c="red">
+							{t("workflow.branchesLoadFailed")}
+						</Text>
+						<Button
+							type="button"
+							variant="subtle"
+							size="compact-xs"
+							onClick={() => void branches.refetch()}
+						>
+							{t("workflow.retry")}
+						</Button>
+					</Group>
+				)}
+				{branches.data?.truncated && (
+					<Text size="xs" c="dimmed">
+						{t("workflow.branchesTruncated")}
+					</Text>
+				)}
 				<Group gap="xs">
 					<Button
 						type="button"

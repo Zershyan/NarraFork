@@ -20,6 +20,7 @@ import {
 	addWorkflowWorktree,
 	changeWorkflowWorktree,
 	createWorkflow,
+	readWorkflowBranches,
 	refreshWorkflow,
 	workflowDirectoryState,
 } from "../services/workflow-service";
@@ -79,6 +80,10 @@ workflowRoutes.patch("/:id", async (c) => {
 	const input = await parseBody(c, workflowGraphMutationSchema);
 	return c.json(mutateWorkflowGraph(c.req.param("id"), narratorPrincipalOf(c), input));
 });
+
+workflowRoutes.get("/:id/branches", async (c) =>
+	c.json(await readWorkflowBranches(c.req.param("id"), narratorPrincipalOf(c), c.req.raw.signal)),
+);
 
 workflowRoutes.post("/:id/worktrees", async (c) => {
 	const input = await parseBody(c, workflowWorktreeSchema);

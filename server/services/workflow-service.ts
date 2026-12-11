@@ -50,9 +50,11 @@ import {
 	directoryIsEmpty,
 	ensureWorkflowIgnore,
 	inspectWorkflowDirectory,
+	listWorkflowBranches,
 	listWorkflowCheckouts,
 	readWorkflowRepository,
 	requireWorkflowDevice,
+	unlockWorkflowAttachment,
 	validateWorkflowGitUrl,
 	type WorkflowCheckout,
 	type WorkflowRepository,
@@ -70,6 +72,7 @@ import { inheritWorkflowHistory } from "./workflow-history";
 import { bumpWorkflowEdges } from "./workflow-membership";
 import {
 	claimWorkflowOperation,
+	completedWorkflowAdd,
 	completeWorkflowOperation,
 	failWorkflowOperation,
 	getWorkflowOperation,
@@ -290,6 +293,39 @@ async function loadRoot(rootId: string, candidate: NarratorPrincipal, signal: Ab
 
 type Root = Awaited<ReturnType<typeof loadRoot>>;
 
+async function authorizeWorkflowRepository(binding: Root, signal: AbortSignal) {
+	const { root, workflow, actor } = binding;
+	const target = await authorizeGitTargetForPrincipal(
+		actor,
+		{ narratorId: root.id },
+		"write",
+		signal,
+	);
+	requireReadyGitTarget(target, "write");
+	requireWorkflowDevice(target.workspace.deviceId);
+	const repo = await readWorkflowRepository(workflow.repositoryPath, signal);
+	if (
+		!repo ||
+		repo.key !== workflow.repositoryKey ||
+		!target.workspace.rootPath ||
+		!paths.equals(target.workspace.rootPath, repo.cwd)
+	) {
+		throw workflowConflict("Workflow repository identity changed", "WORKFLOW_GIT_PATH_CHANGED");
+	}
+	return repo;
+}
+
+export async function readWorkflowBranches(
+	rootId: string,
+	candidate: NarratorPrincipal,
+	signal: AbortSignal,
+) {
+	requireWorkflowBackend();
+	const binding = await loadRoot(rootId, candidate, signal);
+	const repo = await authorizeWorkflowRepository(binding, signal);
+	return listWorkflowBranches(repo, signal);
+}
+
 async function withWorkflowRepository<T>(
 	rootId: string,
 	candidate: NarratorPrincipal,
@@ -302,26 +338,7 @@ async function withWorkflowRepository<T>(
 		async () => {
 			const binding = await loadRoot(rootId, candidate, signal);
 			return withWorkspaceRepositoryLock(binding.workflow.repositoryKey, async () => {
-				const target = await authorizeGitTargetForPrincipal(
-					binding.actor,
-					{ narratorId: rootId },
-					"write",
-					signal,
-				);
-				requireReadyGitTarget(target, "write");
-				requireWorkflowDevice(target.workspace.deviceId);
-				const repo = await readWorkflowRepository(binding.workflow.repositoryPath, signal);
-				if (
-					!repo ||
-					repo.key !== binding.workflow.repositoryKey ||
-					!target.workspace.rootPath ||
-					!paths.equals(target.workspace.rootPath, repo.cwd)
-				) {
-					throw workflowConflict(
-						"Workflow repository identity changed",
-						"WORKFLOW_GIT_PATH_CHANGED",
-					);
-				}
+				const repo = await authorizeWorkflowRepository(binding, signal);
 				return action({ ...binding, repo });
 			});
 		},
@@ -427,6 +444,26 @@ function markGitUnavailable(rootId: string) {
 	if (changed) publishCommunicationChanged(membersOf(rootId).map((member) => member.narratorId));
 }
 
+async function releaseWorkflowAttachment(
+	rootId: string,
+	childId: string,
+	repo: WorkflowRepository,
+	checkout: WorkflowCheckout,
+	signal: AbortSignal,
+) {
+	const requestId = checkout.attachmentRequestId;
+	if (!requestId || !completedWorkflowAdd(rootId, requestId, childId)) return;
+	try {
+		await unlockWorkflowAttachment(repo, checkout, signal);
+	} catch (error) {
+		logger.warn("Could not release the completed workflow worktree lock", {
+			rootId,
+			childId,
+			error: String(error),
+		});
+	}
+}
+
 async function reconcileCheckouts(
 	root: Narrator,
 	repo: WorkflowRepository,
@@ -474,6 +511,9 @@ async function reconcileCheckouts(
 			if (rebound) changed.add(member.narratorId);
 			continue;
 		}
+		if (current.attachmentRequestId) {
+			await releaseWorkflowAttachment(root.id, member.narratorId, repo, current, signal);
+		}
 		if (
 			member.state === "missing" ||
 			current.label !== member.label ||
@@ -488,7 +528,12 @@ async function reconcileCheckouts(
 	}
 	let memberCount = rows.length;
 	for (const checkout of checkouts) {
-		if (checkout.archived || registrations.has(checkout.registration)) continue;
+		if (
+			checkout.archived ||
+			checkout.attachmentRequestId ||
+			registrations.has(checkout.registration)
+		)
+			continue;
 		if (memberCount >= L.members)
 			throw workflowConflict("Workflow member limit reached", "WORKFLOW_LIMIT");
 		await authorizeDestination({ root, repo, actor }, checkout.path, signal);
@@ -627,9 +672,17 @@ export async function addWorkflowWorktree(
 					scopeKey: rootId,
 					proposal,
 				});
+				const attachmentRequestId = input.branchMode === "existing" ? input.requestId : undefined;
 				let potentialChange = !op.fresh;
+				let checkoutVerified = !op.fresh;
 				try {
-					if (!op.fresh && (!checkout || checkout.archived || checkout.branch !== input.branch))
+					if (
+						!op.fresh &&
+						(!checkout ||
+							checkout.archived ||
+							checkout.branch !== input.branch ||
+							checkout.attachmentRequestId !== attachmentRequestId)
+					)
 						throw workflowUnknown();
 					if (op.fresh && (checkout || (await pathExists(destination)))) {
 						throw worktreeDestinationOccupied();
@@ -675,24 +728,12 @@ export async function addWorkflowWorktree(
 						throw workflowConflict("Source worktree changed", "WORKFLOW_GIT_PATH_CHANGED");
 					const created =
 						checkout ??
-						(await withLifecycleContext(
-							[repo.cwd, member.path, destination],
-							() =>
-								addWorkflowCheckout(
-									repo,
-									member.path,
-									input.branch,
-									destination,
-									signal,
-									async () => {
-										await revalidateLifecycleTarget(member.path);
-										await revalidateLifecycleTarget(destination);
-										if (await pathExists(destination)) throw worktreeDestinationOccupied();
-										potentialChange = true;
-									},
-								),
-							signal,
-						));
+						(await addWorkflowCheckout(repo, member.path, input, destination, signal, async () => {
+							if (await pathExists(destination)) throw worktreeDestinationOccupied();
+							await revalidateLifecycleTarget(destination);
+							potentialChange = true;
+						}));
+					checkoutVerified = true;
 					const child = await createChild({
 						root,
 						checkout: created,
@@ -708,13 +749,14 @@ export async function addWorkflowWorktree(
 						inheritPrompt: input.inheritPrompt,
 						signal,
 					});
+					await releaseWorkflowAttachment(rootId, child.id, repo, created, signal);
 					return child.id;
 				} catch (error) {
 					failWorkflowOperation(input.requestId, potentialChange ? "unknown" : "failed");
 					if (
 						potentialChange &&
-						error instanceof AppError &&
-						error.code === "WORKFLOW_REQUEST_FAILED"
+						((attachmentRequestId && !checkoutVerified) ||
+							(error instanceof AppError && error.code === "WORKFLOW_REQUEST_FAILED"))
 					)
 						throw workflowUnknown();
 					throw error;

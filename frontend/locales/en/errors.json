@@ -1,4 +1,6 @@
 {
+	"WORKFLOW_BRANCH_CHECKED_OUT": "That branch is checked out in another worktree. Choose a different branch or use it as a base for a new one.",
+	"WORKFLOW_BRANCH_MISSING": "That local branch no longer exists. Choose a different branch.",
 	"WORKFLOW_BUSY": "Wait for work in the session to finish and close terminals in this worktree before continuing.",
 	"WORKFLOW_CLONE_REQUIRES_EMPTY": "Cloning requires an empty directory.",
 	"WORKFLOW_CONFLICT": "The workflow changed. Refresh and try again.",
@@ -8,6 +10,8 @@
 	"WORKFLOW_GIT_PATH_CHANGED": "The Git worktree or repository moved, is locked, or is no longer available. Refresh the workflow and verify its directory.",
 	"WORKFLOW_HAS_MEMBERS": "Remove the workflow's worktrees before deleting the main session.",
 	"WORKFLOW_HISTORY_LIMIT": "The conversation is too large to inherit in full. Choose a summary instead.",
+	"WORKFLOW_INVALID_BASE_BRANCH": "The selected base branch is unavailable. Choose another starting point.",
+	"WORKFLOW_INVALID_BRANCH": "Enter a valid Git branch name.",
 	"WORKFLOW_INVALID_GIT_URL": "Use an HTTPS or SSH Git URL without embedded credentials.",
 	"WORKFLOW_INVALID_WORKTREE_NAME": "Enter a single directory name under .worktree, not a path or a reserved name.",
 	"WORKFLOW_LIMIT": "The workflow has reached a capacity limit.",

@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
+	WorkflowBranchOptions,
 	WorkflowCreateInput,
 	WorkflowGraph,
 	WorkflowGraphMutation,
@@ -94,6 +95,17 @@ let server: ReturnType<typeof Bun.serve> | undefined;
 let current: WorkflowGraph;
 let summary: WorkflowSummaryState | null;
 let failRename: boolean;
+let failBranches: boolean;
+let interruptAttachment: boolean;
+let branchOptions: WorkflowBranchOptions;
+const defaultBranchOptions: WorkflowBranchOptions = {
+	branches: [
+		{ ref: "refs/heads/main", checkedOut: true },
+		{ ref: "refs/heads/feature/ready", checkedOut: false },
+		{ ref: "refs/remotes/origin/main", checkedOut: false },
+	],
+	truncated: false,
+};
 const requests: { pathname: string; body: unknown; search?: string }[] = [];
 const titleTopic = (id: string) => `workflow-fixture-title:${id}`;
 const inputField = (label: string) =>
@@ -190,6 +202,11 @@ beforeAll(async () => {
 			if (pathname.startsWith("/api/workflows")) {
 				const body: unknown = request.body && (await request.json());
 				requests.push({ pathname, body, search: url.search });
+				if (pathname === `/api/workflows/${root.id}/branches`) {
+					return failBranches
+						? Response.json({ error: "Branches unavailable" }, { status: 503 })
+						: Response.json(branchOptions);
+				}
 				if (pathname.endsWith("/summary/retry")) {
 					summary = { status: "succeeded", failure: null, canRetry: false, canSkip: false };
 					return Response.json({ summary });
@@ -197,6 +214,21 @@ beforeAll(async () => {
 				if (pathname.endsWith("/summary")) return Response.json({ summary });
 				if (pathname.endsWith("/worktrees") && request.method === "POST") {
 					const input = body as WorkflowWorktreeInput;
+					if (input.branchMode === "existing" && interruptAttachment) {
+						interruptAttachment = false;
+						branchOptions = {
+							...branchOptions,
+							branches: branchOptions.branches.map((branch) =>
+								branch.ref === `refs/heads/${input.branch}`
+									? { ...branch, checkedOut: true }
+									: branch,
+							),
+						};
+						return Response.json(
+							{ code: "WORKFLOW_OPERATION_UNKNOWN", error: "Outcome unknown" },
+							{ status: 409 },
+						);
+					}
 					current = {
 						...current,
 						revision: current.revision + 1,
@@ -349,6 +381,9 @@ async function fixture<T>(run: (page: Page) => Promise<T>, initial = graph()) {
 	current = initial;
 	summary = null;
 	failRename = false;
+	failBranches = false;
+	interruptAttachment = false;
+	branchOptions = defaultBranchOptions;
 	requests.length = 0;
 	const context = await browser.createBrowserContext();
 	const page = await context.newPage();
@@ -1099,6 +1134,85 @@ test(
 	25_000,
 );
 
+test("工具栏可选择已有分支，占用的分支只能作为新分支基准", async () => {
+	await fixture(async (page) => {
+		await visibleView(page, "graph");
+		const branchReads = () =>
+			requests.filter(({ pathname }) => pathname.endsWith("/branches")).length;
+		expect(branchReads()).toBe(0);
+		await locate(page, "New worktree").click();
+		const newName = page.locator(inputField("New branch name"));
+		await newName.fill("draft/retain");
+		const base = page.locator(inputField("Base branch"));
+		await base.click();
+		const localMain = 'xpath///*[@role="option"][normalize-space(.)="main"]';
+		await page.locator(localMain).click();
+		const selectMode = (title: string) =>
+			page.locator(`xpath///label[normalize-space(.)=${JSON.stringify(title)}]`).click();
+		await selectMode("Use an existing branch");
+		await page.waitForSelector('[role="dialog"] button[type="submit"]:disabled');
+		const existing = page.locator(inputField("Choose a local branch"));
+		await existing.click();
+		const occupied = await page
+			.locator('xpath///*[@role="option"][normalize-space(.)="main (already checked out)"]')
+			.waitHandle();
+		expect(
+			await occupied.evaluate((element) => element.hasAttribute("data-combobox-disabled")),
+		).toBe(true);
+		await existing.fill("ready");
+		await page.locator('xpath///*[@role="option"][normalize-space(.)="feature/ready"]').click();
+		await selectMode("Create a branch");
+		expect(
+			await page.$eval(inputField("New branch name"), (input) => (input as HTMLInputElement).value),
+		).toBe("draft/retain");
+		expect(
+			await page.$eval(inputField("Base branch"), (input) => (input as HTMLInputElement).value),
+		).toBe("main");
+		await selectMode("Use an existing branch");
+		interruptAttachment = true;
+		await locate(page, "New worktree", true).click();
+		await page.waitForSelector('[role="dialog"] [role="alert"]');
+		await page.waitForNetworkIdle({ idleTime: 100 });
+		expect(branchReads()).toBe(2);
+		await locate(page, "New worktree", true).click();
+		await page.waitForSelector('[role="dialog"]', { hidden: true });
+		const submissions = requests.filter(({ pathname }) => pathname.endsWith("/worktrees"));
+		expect(submissions).toHaveLength(2);
+		const submitted = submissions[0].body;
+		expect(submissions[1].body).toEqual(submitted);
+		expect(submitted).toMatchObject({
+			branch: "feature/ready",
+			branchMode: "existing",
+			sourceId: root.id,
+		});
+		expect(submitted).not.toHaveProperty("baseRef");
+		expect(branchReads()).toBe(2);
+	});
+}, 25_000);
+
+test("分支列表加载失败时仍可按来源提交创建新分支，并可重试列表", async () => {
+	await fixture(async (page) => {
+		await visibleView(page, "graph");
+		failBranches = true;
+		await locate(page, "New worktree").click();
+		await page.locator('::-p-text("Could not load branches.")').wait();
+		await page.locator(inputField("New branch name")).fill("fallback/default");
+		const submit = '[role="dialog"] button[type="submit"]';
+		await page.waitForSelector(`${submit}:enabled`);
+		failBranches = false;
+		await locate(page, "Retry", true).click();
+		await page.locator(inputField("Base branch")).click();
+		await page.locator('xpath///*[@role="option"][normalize-space(.)="origin/main"]').wait();
+		await page.keyboard.press("Tab");
+		await page.locator(submit).click();
+		await page.waitForSelector('[role="dialog"]', { hidden: true });
+		const submitted = requests.find(({ pathname }) => pathname.endsWith("/worktrees"))?.body;
+		expect(submitted).toMatchObject({ branch: "fallback/default", sourceId: root.id });
+		expect(submitted).not.toHaveProperty("baseRef");
+		expect(submitted).not.toHaveProperty("branchMode");
+	});
+}, 25_000);
+
 test(
 	"派生工作树可独立命名，保留手选模型并在新会话重试摘要",
 	async () =>
@@ -1131,6 +1245,12 @@ test(
 				)
 				.click();
 			await page.locator(inputField("New branch name")).fill("feature/derived");
+			const baseField = inputField("Base branch");
+			expect(await page.$eval(baseField, (input) => (input as HTMLInputElement).value)).toBe(
+				"Current commit of the source session",
+			);
+			await page.locator(baseField).click();
+			await page.locator('xpath///*[@role="option"][normalize-space(.)="origin/main"]').click();
 			await page.waitForSelector(inputField("Worktree directory name"), { hidden: true });
 			await locate(page, "Advanced options", true).click();
 			const directory = page.locator(inputField("Worktree directory name"));
@@ -1160,6 +1280,7 @@ test(
 			expect(await cachedLayout(page, "derived")).toBeNull();
 			expect(requests.find((entry) => entry.pathname.endsWith("/worktrees"))?.body).toMatchObject({
 				branch: "feature/derived",
+				baseRef: "refs/remotes/origin/main",
 				worktreeName: "derived-checkout",
 				title: "Derived review session",
 				sourceId: "child",

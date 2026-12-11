@@ -1,12 +1,17 @@
 import { constants } from "node:fs";
 import { lstat, mkdir, open, opendir, realpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { GIT_BRANCH_LIST_LIMIT, isValidGitBranchName } from "@shared/git-branches";
 import {
 	isValidWorkflowWorktreeName,
+	isWorkflowBranchRef,
 	WORKFLOW_ARCHIVE_DIR,
 	WORKFLOW_LIMITS,
 	WORKFLOW_WORKTREE_DIR,
+	type WorkflowBranchOptions,
+	type WorkflowBranchRef,
 	type WorkflowDirectoryState,
+	type WorkflowWorktreeInput,
 } from "@shared/workflow";
 import { localPathSemantics as paths } from "../lib/agent/execution/path-semantics";
 import { AppError, ValidationError } from "../lib/errors";
@@ -24,11 +29,14 @@ import { DEV_NULL } from "../lib/platform";
 import { type SafeSpawnResult, safeSpawn } from "../lib/spawn";
 import { gitWorkspaceIdentity } from "./git-workspace";
 import { parseWorktreePorcelain, worktreeDirectoryName } from "./narrator-worktree-service";
+import { revalidateLifecycleTarget, withLifecycleContext } from "./worktree-lifecycle-guard";
 
 const READ_MS = 10_000;
 const WRITE_MS = 90_000;
 const METADATA_BYTES = 64 * 1024;
 const LIST_BYTES = 1024 * 1024;
+// 已有分支分两步检出；临时锁避免刷新提前发布会话。
+const attachmentLockPrefix = "narrafork-workflow-attach:";
 const EMPTY_CONFIG = [...GIT_NO_EXEC_CONFIG, ["core.attributesFile", DEV_NULL] as const];
 
 export interface WorkflowRepository {
@@ -43,6 +51,7 @@ export interface WorkflowCheckout {
 	branch: string | null;
 	label: string;
 	locked: boolean;
+	attachmentRequestId?: string;
 	archived: boolean;
 }
 
@@ -275,7 +284,7 @@ async function readGitPointer(path: string): Promise<string> {
 	}
 }
 
-async function registrationFor(repo: WorkflowRepository, checkout: string): Promise<string | null> {
+async function registrationFor(repo: WorkflowRepository, checkout: string) {
 	const pointerPath = join(checkout, ".git");
 	try {
 		if (!paths.equals(await realpath(checkout), checkout)) return null;
@@ -288,7 +297,10 @@ async function registrationFor(repo: WorkflowRepository, checkout: string): Prom
 		const backlink = await readGitPointer(join(registration, "gitdir"));
 		if (!paths.equals(resolve(registration, backlink), pointerPath)) return null;
 		const info = await stat(registration, { bigint: true });
-		return `${basename(registration)}:${info.dev}:${info.ino}:${info.birthtimeNs}`;
+		return {
+			path: registration,
+			id: `${basename(registration)}:${info.dev}:${info.ino}:${info.birthtimeNs}`,
+		};
 	} catch (error) {
 		if (["ENOENT", "ENOTDIR", "ELOOP"].includes((error as NodeJS.ErrnoException).code ?? ""))
 			return null;
@@ -296,11 +308,19 @@ async function registrationFor(repo: WorkflowRepository, checkout: string): Prom
 	}
 }
 
-export async function listWorkflowCheckouts(repo: WorkflowRepository, signal: AbortSignal) {
-	const worktreeDir = join(repo.cwd, WORKFLOW_WORKTREE_DIR);
-	if (!(await realDirectory(worktreeDir))) return [];
-	const archiveDir = join(worktreeDir, WORKFLOW_ARCHIVE_DIR);
-	await realDirectory(archiveDir);
+async function readAttachmentRequest(registration: string) {
+	try {
+		const lock = await readGitPointer(join(registration, "locked"));
+		if (!lock.startsWith(attachmentLockPrefix)) return undefined;
+		const requestId = lock.slice(attachmentLockPrefix.length);
+		return /^[\w-]{16,128}$/u.test(requestId) ? requestId : undefined;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+		throw error;
+	}
+}
+
+async function listRepositoryWorktrees(repo: WorkflowRepository, signal: AbortSignal) {
 	const result = await git(repo.cwd, ["worktree", "list", "--porcelain", "-z"], signal, {
 		maxBytes: LIST_BYTES,
 	});
@@ -311,20 +331,75 @@ export async function listWorkflowCheckouts(repo: WorkflowRepository, signal: Ab
 	);
 	if (truncated)
 		throw workflowConflict("Git worktree inventory exceeded its budget", "WORKFLOW_LIMIT");
+	return entries;
+}
+
+export async function listWorkflowBranches(
+	repo: WorkflowRepository,
+	signal: AbortSignal,
+): Promise<WorkflowBranchOptions> {
+	const readRefs = async (prefix: "refs/heads" | "refs/remotes") => {
+		const output = requireSuccess(
+			await git(
+				repo.cwd,
+				[
+					"for-each-ref",
+					"--sort=refname",
+					`--count=${GIT_BRANCH_LIST_LIMIT + 1}`,
+					"--format=%(refname)%00%(symref)",
+					prefix,
+				],
+				signal,
+				{ maxBytes: LIST_BYTES },
+			),
+			"listing branches",
+		);
+		return output.trimEnd().split(/\r?\n/u).filter(Boolean);
+	};
+	const [worktrees, local, remote] = await Promise.all([
+		listRepositoryWorktrees(repo, signal),
+		readRefs("refs/heads"),
+		readRefs("refs/remotes"),
+	]);
+	const occupied = new Set(worktrees.map((entry) => entry.branch));
+	const branches = [
+		...local.slice(0, GIT_BRANCH_LIST_LIMIT),
+		...remote.slice(0, GIT_BRANCH_LIST_LIMIT),
+	].flatMap((line) => {
+		const [ref, symref] = line.split("\0");
+		return symref === "" && isWorkflowBranchRef(ref)
+			? [{ ref, checkedOut: occupied.has(ref) }]
+			: [];
+	});
+	return {
+		branches,
+		truncated: local.length > GIT_BRANCH_LIST_LIMIT || remote.length > GIT_BRANCH_LIST_LIMIT,
+	};
+}
+
+export async function listWorkflowCheckouts(repo: WorkflowRepository, signal: AbortSignal) {
+	const worktreeDir = join(repo.cwd, WORKFLOW_WORKTREE_DIR);
+	if (!(await realDirectory(worktreeDir))) return [];
+	const archiveDir = join(worktreeDir, WORKFLOW_ARCHIVE_DIR);
+	await realDirectory(archiveDir);
 	const checkouts: WorkflowCheckout[] = [];
-	for (const entry of entries) {
+	for (const entry of await listRepositoryWorktrees(repo, signal)) {
 		signal.throwIfAborted();
 		const path = resolve(entry.path);
 		if (entry.prunable || !contained(worktreeDir, path) || paths.equals(path, archiveDir)) continue;
 		const registration = await registrationFor(repo, path);
 		if (!registration) continue;
 		const branch = entry.branch?.startsWith("refs/heads/") ? entry.branch.slice(11) : null;
+		const attachmentRequestId = entry.locked
+			? await readAttachmentRequest(registration.path)
+			: undefined;
 		checkouts.push({
 			path,
-			registration,
+			registration: registration.id,
 			branch,
 			label: branch ?? entry.head?.slice(0, 12) ?? "HEAD",
 			locked: entry.locked,
+			attachmentRequestId,
 			archived: contained(archiveDir, path),
 		});
 		if (checkouts.length >= WORKFLOW_LIMITS.members) {
@@ -341,10 +416,75 @@ export function workflowCheckoutPath(repo: WorkflowRepository, branch: string, n
 	return join(repo.cwd, WORKFLOW_WORKTREE_DIR, name ?? worktreeDirectoryName(branch));
 }
 
+const commitId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
+type BranchSelection = Pick<
+	WorkflowWorktreeInput,
+	"branch" | "branchMode" | "baseRef" | "requestId"
+>;
+
+async function exactBranchCommit(
+	cwd: string,
+	ref: WorkflowBranchRef,
+	signal: AbortSignal,
+	config: typeof EMPTY_CONFIG,
+) {
+	const exact = await git(cwd, ["show-ref", "--verify", "--hash", "--", ref], signal, { config });
+	if (complete(exact) && exact.exitCode !== 0) {
+		const exists = await git(cwd, ["show-ref", "--verify", "--quiet", "--", ref], signal, {
+			config,
+		});
+		if (complete(exists) && exists.exitCode === 1) return null;
+	}
+	return requireSuccess(exact, "resolving the branch").trim();
+}
+
+async function checkoutExistingBranch(
+	repo: WorkflowRepository,
+	checkout: WorkflowCheckout,
+	branch: string,
+	signal: AbortSignal,
+) {
+	const { path, registration, attachmentRequestId } = checkout;
+	await withLifecycleContext(
+		[repo.cwd, path],
+		async () => {
+			const bound = await readWorkflowRepository(path, signal);
+			const current = await registrationFor(repo, path);
+			if (
+				bound?.key !== repo.key ||
+				current?.id !== registration ||
+				(await readAttachmentRequest(current.path)) !== attachmentRequestId
+			) {
+				throw workflowConflict("New worktree registration changed", "WORKFLOW_GIT_PATH_CHANGED");
+			}
+			const config = await checkoutConfig(path, signal);
+			await revalidateLifecycleTarget(path);
+			signal.throwIfAborted();
+			requireSuccess(
+				await git(
+					path,
+					[
+						"switch",
+						"--no-guess",
+						"--no-recurse-submodules",
+						"--no-overwrite-ignore",
+						"--",
+						branch,
+					],
+					signal,
+					{ config, write: true },
+				),
+				"checking out the existing branch",
+			);
+		},
+		signal,
+	);
+}
+
 export async function addWorkflowCheckout(
 	repo: WorkflowRepository,
 	source: string,
-	branch: string,
+	{ branch, branchMode, baseRef, requestId }: BranchSelection,
 	destination: string,
 	signal: AbortSignal,
 	beforeAdd: () => Promise<void>,
@@ -356,39 +496,129 @@ export async function addWorkflowCheckout(
 	) {
 		throw new ValidationError("Invalid worktree directory name", "WORKFLOW_INVALID_WORKTREE_NAME");
 	}
-	const sourceConfig = await checkoutConfig(source, signal);
-	const config = source === repo.cwd ? sourceConfig : await checkoutConfig(repo.cwd, signal);
-	const existing = await git(
-		repo.cwd,
-		["show-ref", "--verify", "--quiet", `refs/heads/${branch}`],
-		signal,
-		{ config },
-	);
-	if (complete(existing) && existing.exitCode === 0)
+	const existing = branchMode === "existing";
+	if (!isValidGitBranchName(branch) || branch === "HEAD") {
+		throw new ValidationError("Invalid Git branch name", "WORKFLOW_INVALID_BRANCH");
+	}
+	if (baseRef !== undefined && (existing || !isWorkflowBranchRef(baseRef))) {
+		throw new ValidationError("Invalid base branch", "WORKFLOW_INVALID_BASE_BRANCH");
+	}
+	const config = await checkoutConfig(repo.cwd, signal);
+	const ref = `refs/heads/${branch}` as const;
+	const branchCommit = await exactBranchCommit(repo.cwd, ref, signal, config);
+	if (existing) {
+		if (branchCommit === null) {
+			throw workflowConflict("The local branch no longer exists", "WORKFLOW_BRANCH_MISSING");
+		}
+		if ((await listRepositoryWorktrees(repo, signal)).some((entry) => entry.branch === ref)) {
+			throw workflowConflict("The branch is already checked out", "WORKFLOW_BRANCH_CHECKED_OUT");
+		}
+	} else if (branchCommit !== null) {
 		throw workflowConflict("A local branch already has this name", "WORKFLOW_WORKTREE_EXISTS");
-	if (!complete(existing) || existing.exitCode !== 1)
-		requireSuccess(existing, "checking the branch name");
-	const sha = requireSuccess(
-		await git(source, ["rev-parse", "--verify", "HEAD^{commit}"], signal, { config: sourceConfig }),
-		"resolving the starting commit",
-	).trim();
-	if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(sha))
-		throw workflowConflict("Invalid source commit");
-	await realDirectory(worktreeDir, true);
-	await beforeAdd();
+	}
+	const from = existing ? ref : baseRef;
+	const start =
+		branchCommit ?? (baseRef ? await exactBranchCommit(repo.cwd, baseRef, signal, config) : "HEAD");
+	if (start === null || (from && !commitId.test(start))) {
+		throw workflowConflict(
+			"The selected base branch has no valid commit",
+			"WORKFLOW_INVALID_BASE_BRANCH",
+		);
+	}
+	const startCwd = from ? repo.cwd : source;
+	const startConfig = startCwd === repo.cwd ? config : await checkoutConfig(startCwd, signal);
+	const commit = await git(
+		startCwd,
+		["rev-parse", "--verify", "--end-of-options", `${start}^{commit}`],
+		signal,
+		{ config: startConfig },
+	);
+	if (baseRef && complete(commit) && commit.exitCode !== 0) {
+		throw workflowConflict(
+			"The selected base branch has no valid commit",
+			"WORKFLOW_INVALID_BASE_BRANCH",
+		);
+	}
+	const sha = requireSuccess(commit, "resolving the starting commit").trim();
+	if (!commitId.test(sha)) throw workflowConflict("Invalid source commit");
 	signal.throwIfAborted();
-	requireSuccess(
-		await git(repo.cwd, ["worktree", "add", "-b", branch, "--", destination, sha], signal, {
-			config,
-			write: true,
-		}),
-		"creating the worktree",
+	await realDirectory(worktreeDir, true);
+	await withLifecycleContext(
+		[repo.cwd, source, destination],
+		async () => {
+			await beforeAdd();
+			signal.throwIfAborted();
+			requireSuccess(
+				await git(
+					repo.cwd,
+					[
+						"worktree",
+						"add",
+						...(existing
+							? ["--detach", "--lock", "--reason", `${attachmentLockPrefix}${requestId}`]
+							: ["-b", branch]),
+						"--",
+						destination,
+						sha,
+					],
+					signal,
+					{ config, write: true },
+				),
+				"creating the worktree",
+			);
+		},
+		signal,
 	);
-	const checkout = (await listWorkflowCheckouts(repo, signal)).find(
-		(entry) => paths.equals(entry.path, destination) && entry.branch === branch,
-	);
-	if (!checkout) throw workflowConflict("New worktree registration could not be verified");
+	const findCheckout = async (expectedBranch: string | null) =>
+		(await listWorkflowCheckouts(repo, signal)).find(
+			(entry) => paths.equals(entry.path, destination) && entry.branch === expectedBranch,
+		);
+	let registration: string | undefined;
+	if (existing) {
+		const detached = await findCheckout(null);
+		if (detached?.attachmentRequestId !== requestId) {
+			throw workflowConflict("New worktree registration could not be verified");
+		}
+		registration = detached.registration;
+		await checkoutExistingBranch(repo, detached, branch, signal);
+	}
+	const checkout = await findCheckout(branch);
+	if (
+		!checkout ||
+		(existing &&
+			(registration !== checkout.registration || checkout.attachmentRequestId !== requestId))
+	) {
+		throw workflowConflict("New worktree registration could not be verified");
+	}
 	return checkout;
+}
+
+export async function unlockWorkflowAttachment(
+	repo: WorkflowRepository,
+	checkout: WorkflowCheckout,
+	signal: AbortSignal,
+) {
+	const { path, registration, attachmentRequestId } = checkout;
+	if (!attachmentRequestId) return;
+	await withLifecycleContext(
+		[repo.cwd, path],
+		async () => {
+			const current = await registrationFor(repo, path);
+			if (
+				current?.id !== registration ||
+				(await readAttachmentRequest(current.path)) !== attachmentRequestId
+			) {
+				throw workflowConflict("Worktree attachment changed", "WORKFLOW_GIT_PATH_CHANGED");
+			}
+			await revalidateLifecycleTarget(path);
+			signal.throwIfAborted();
+			requireSuccess(
+				await git(repo.cwd, ["worktree", "unlock", "--", path], signal, { write: true }),
+				"unlocking the attached worktree",
+			);
+		},
+		signal,
+	);
 }
 
 export async function archiveWorkflowCheckout(

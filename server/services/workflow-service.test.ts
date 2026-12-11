@@ -1,7 +1,12 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
-import { WORKFLOW_WORKTREE_DIR, type WorkflowGraph } from "@shared/workflow";
+import {
+	WORKFLOW_WORKTREE_DIR,
+	type WorkflowBranchRef,
+	type WorkflowGraph,
+	type WorkflowWorktreeInput,
+} from "@shared/workflow";
 import { eq } from "drizzle-orm";
 import { db } from "../db";
 import {
@@ -22,14 +27,21 @@ import { narratorService } from "./narrator-service";
 import { persistTitle } from "./narrator-title";
 import {
 	inspectWorkflowDirectory,
+	listWorkflowCheckouts,
 	readWorkflowRepository,
 	validateWorkflowGitUrl,
 } from "./workflow-git";
 import { mutateWorkflowGraph, readWorkflowGraph, readWorkflowNavigation } from "./workflow-graph";
 import {
+	claimWorkflowOperation,
+	failWorkflowOperation,
+	workflowProposal,
+} from "./workflow-operations";
+import {
 	addWorkflowWorktree,
 	changeWorkflowWorktree,
 	createWorkflow,
+	readWorkflowBranches,
 	refreshWorkflow,
 } from "./workflow-service";
 import {
@@ -285,6 +297,208 @@ describe("工作流 Git 生命周期", () => {
 		).rejects.toMatchObject({ code: "WORKFLOW_REQUEST_CONFLICT" });
 	}, 25_000);
 
+	test("检出未占用的已有分支，保留原引用和创建回执", async () => {
+		const originalHead = await git(repoPath, "rev-parse", "HEAD");
+		await git(repoPath, "branch", "feature/已有+分支");
+		await git(repoPath, "update-ref", "refs/tags/feature/已有+分支", originalHead);
+		await git(repoPath, "update-ref", "refs/remotes/origin/feature/已有+分支", originalHead);
+		const root = await createWorkflow({ cwd: repoPath, requestId: generateId() }, actor, signal());
+		const input = {
+			branch: "feature/已有+分支",
+			branchMode: "existing",
+			worktreeName: "existing-branch",
+			title: "已有分支会话",
+			requestId: generateId(),
+		} satisfies WorkflowWorktreeInput;
+		const readHeads = () =>
+			git(repoPath, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads");
+		const refsBefore = await readHeads();
+		const created = await addWorkflowWorktree(root.id, input, actor, signal());
+		const cwd = join(repoPath, WORKFLOW_WORKTREE_DIR, input.worktreeName);
+		expect(await git(cwd, "symbolic-ref", "HEAD")).toBe(`refs/heads/${input.branch}`);
+		expect(await git(cwd, "rev-parse", "HEAD")).toBe(originalHead);
+		expect(await git(repoPath, "worktree", "list", "--porcelain")).not.toContain(
+			"narrafork-workflow-attach:",
+		);
+		expect(await readHeads()).toBe(refsBefore);
+		expect(await narratorService.getById(created.createdId)).toMatchObject({ title: input.title });
+		expect((await addWorkflowWorktree(root.id, input, actor, signal())).createdId).toBe(
+			created.createdId,
+		);
+		await expect(
+			addWorkflowWorktree(root.id, { ...input, branchMode: "new" }, actor, signal()),
+		).rejects.toMatchObject({ code: "WORKFLOW_REQUEST_CONFLICT" });
+		const after = await readWorkflowBranches(root.id, actor, signal());
+		expect(after.branches).toContainEqual({ ref: `refs/heads/${input.branch}`, checkedOut: true });
+	}, 25_000);
+
+	test("未完成的已有分支检出不被发现，完成后只由原回执发布", async () => {
+		const root = await createWorkflow({ cwd: repoPath, requestId: generateId() }, actor, signal());
+		await git(repoPath, "branch", "resume-branch");
+		const input = {
+			branch: "resume-branch",
+			branchMode: "existing",
+			worktreeName: "resume-checkout",
+			title: "恢复原会话标题",
+			requestId: generateId(),
+		} satisfies WorkflowWorktreeInput;
+		claimWorkflowOperation({
+			id: input.requestId,
+			kind: "add",
+			actorId: actor.userId,
+			scopeKey: root.id,
+			proposal: workflowProposal([root.id, input]),
+		});
+		const cwd = join(repoPath, WORKFLOW_WORKTREE_DIR, input.worktreeName);
+		await git(
+			repoPath,
+			"worktree",
+			"add",
+			"--detach",
+			"--lock",
+			"--reason",
+			`narrafork-workflow-attach:${input.requestId}`,
+			"--",
+			cwd,
+			"HEAD",
+		);
+		failWorkflowOperation(input.requestId, "unknown");
+		expect((await refreshWorkflow(root.id, actor, signal(), true)).nodes).toHaveLength(1);
+		await expect(addWorkflowWorktree(root.id, input, actor, signal())).rejects.toMatchObject({
+			code: "WORKFLOW_OPERATION_UNKNOWN",
+		});
+		expect(await git(cwd, "branch", "--show-current")).toBe("");
+		await git(cwd, "switch", "--no-guess", "resume-branch");
+		expect((await refreshWorkflow(root.id, actor, signal(), true)).nodes).toHaveLength(1);
+		const created = await addWorkflowWorktree(root.id, input, actor, signal());
+		expect(created.nodes).toContainEqual(
+			expect.objectContaining({ id: created.createdId, title: input.title, branch: input.branch }),
+		);
+		const repo = await readWorkflowRepository(repoPath, signal());
+		if (!repo) throw new Error("缺少测试仓库");
+		const observed = await listWorkflowCheckouts(repo, signal());
+		expect(observed).toHaveLength(1);
+		expect(observed[0]).toMatchObject({ locked: false, branch: input.branch });
+	}, 25_000);
+	test("分支列表标记主树、归档和外部占用，拒绝检出占用或消失的分支", async () => {
+		const root = await createWorkflow({ cwd: repoPath, requestId: generateId() }, actor, signal());
+		await git(repoPath, "worktree", "add", "-b", "external", join(parent, "external"));
+		const archived = await addWorkflowWorktree(
+			root.id,
+			{ branch: "archived", requestId: generateId() },
+			actor,
+			signal(),
+		);
+		await changeWorkflowWorktree(
+			root.id,
+			archived.createdId,
+			"archive",
+			generateId(),
+			actor,
+			signal(),
+		);
+		await git(repoPath, "branch", "ready");
+		const head = await git(repoPath, "rev-parse", "HEAD");
+		await git(repoPath, "update-ref", "refs/remotes/origin/missing", head);
+		await git(repoPath, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/missing");
+		const listing = await readWorkflowBranches(root.id, actor, signal());
+		expect(listing).toEqual({
+			branches: [
+				{ ref: "refs/heads/archived", checkedOut: true },
+				{ ref: "refs/heads/external", checkedOut: true },
+				{ ref: "refs/heads/main", checkedOut: true },
+				{ ref: "refs/heads/ready", checkedOut: false },
+				{ ref: "refs/remotes/origin/missing", checkedOut: false },
+			],
+			truncated: false,
+		});
+		await expect(
+			readWorkflowBranches(root.id, { ...actor, userId: generateId() }, signal()),
+		).rejects.toThrow();
+		const before = await git(repoPath, "worktree", "list", "--porcelain");
+		for (const [branch, code] of [
+			["main", "WORKFLOW_BRANCH_CHECKED_OUT"],
+			["external", "WORKFLOW_BRANCH_CHECKED_OUT"],
+			["archived", "WORKFLOW_BRANCH_CHECKED_OUT"],
+			["missing", "WORKFLOW_BRANCH_MISSING"],
+		]) {
+			const input = { branch, branchMode: "existing", requestId: generateId() } as const;
+			await expect(addWorkflowWorktree(root.id, input, actor, signal())).rejects.toMatchObject({
+				code,
+			});
+		}
+		expect(await git(repoPath, "worktree", "list", "--porcelain")).toBe(before);
+		expect(await git(repoPath, "branch", "--list", "missing")).toBe("");
+		expect(readWorkflowGraph(root.id, actor).nodes).toHaveLength(1);
+	}, 30_000);
+
+	test("新分支使用精确的本地或远程基准，默认仍使用派生会话的 HEAD", async () => {
+		const initial = await git(repoPath, "rev-parse", "HEAD");
+		const commit = (parentSha: string, subject: string) =>
+			git(
+				repoPath,
+				"-c",
+				"user.email=test@example.invalid",
+				"-c",
+				"user.name=Test",
+				"commit-tree",
+				`${parentSha}^{tree}`,
+				"-p",
+				parentSha,
+				"-m",
+				subject,
+			);
+		const local = await commit(initial, "本地基准");
+		const remote = await commit(initial, "远程跟踪基准");
+		await git(repoPath, "branch", "origin/base", local);
+		await git(repoPath, "update-ref", "refs/remotes/origin/base", remote);
+		await git(repoPath, "update-ref", "refs/tags/refs/heads/gone", remote);
+		const root = await createWorkflow({ cwd: repoPath, requestId: generateId() }, actor, signal());
+		const seed = await addWorkflowWorktree(
+			root.id,
+			{ branch: "source", requestId: generateId() },
+			actor,
+			signal(),
+		);
+		const source = await narratorService.getById(seed.createdId);
+		if (!source.cwd) throw new Error("缺少派生来源目录");
+		const sourceHead = await commit(initial, "派生来源的不同提交");
+		await git(source.cwd, "switch", "--detach", sourceHead);
+		await say(source.id, "从来源会话继承的消息");
+		for (const [branch, baseRef, sha] of [
+			["local-base", "refs/heads/origin/base", local],
+			["remote-base", "refs/remotes/origin/base", remote],
+			["default-base", undefined, sourceHead],
+		] as const) {
+			const input = {
+				branch,
+				baseRef,
+				sourceId: source.id,
+				inheritContext: "full",
+				requestId: generateId(),
+			} as const;
+			const created = await addWorkflowWorktree(root.id, input, actor, signal());
+			expect(await git(repoPath, "rev-parse", `refs/heads/${branch}`)).toBe(sha);
+			expect(summaryRefs(created.createdId)).toHaveLength(1);
+			if (baseRef) {
+				await expect(
+					addWorkflowWorktree(root.id, { ...input, baseRef: "refs/heads/main" }, actor, signal()),
+				).rejects.toMatchObject({ code: "WORKFLOW_REQUEST_CONFLICT" });
+			}
+		}
+		for (const baseRef of ["refs/heads/gone", "refs/heads/main~1", "refs/tags/base"]) {
+			const input = {
+				branch: "invalid-base",
+				baseRef: baseRef as WorkflowBranchRef,
+				requestId: generateId(),
+			};
+			await expect(addWorkflowWorktree(root.id, input, actor, signal())).rejects.toMatchObject({
+				code: "WORKFLOW_INVALID_BASE_BRANCH",
+			});
+		}
+		expect(await git(repoPath, "branch", "--list", "invalid-base")).toBe("");
+		expect(await git(source.cwd, "rev-parse", "HEAD")).toBe(sourceHead);
+	}, 30_000);
 	test("对账先发现中断的工作树时，不自动改已有会话标题", async () => {
 		const root = await createWorkflow({ cwd: repoPath, requestId: generateId() }, actor, signal());
 		const input = {

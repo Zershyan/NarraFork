@@ -37,6 +37,22 @@ export function getWorkflowOperation(
 	return prior;
 }
 
+export function completedWorkflowAdd(rootId: string, requestId: string, childId: string): boolean {
+	return !!db
+		.select({ id: workflowOperations.id })
+		.from(workflowOperations)
+		.where(
+			and(
+				eq(workflowOperations.id, requestId),
+				eq(workflowOperations.scopeKey, rootId),
+				eq(workflowOperations.kind, "add"),
+				eq(workflowOperations.state, "succeeded"),
+				eq(workflowOperations.resultId, childId),
+			),
+		)
+		.get();
+}
+
 export function claimWorkflowOperation(input: {
 	id: string;
 	actorId: string;

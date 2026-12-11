@@ -1,4 +1,5 @@
 import type {
+	WorkflowBranchOptions,
 	WorkflowCreateInput,
 	WorkflowCreateResult,
 	WorkflowDirectoryState,
@@ -43,6 +44,11 @@ export const workflowsApi = {
 		request<WorkflowGraph>(`${rootPath(rootId)}${snapshot ? "?snapshot=1" : ""}`, {
 			signal,
 			maxResponseBytes: graphMaxBytes,
+		}),
+	branches: (rootId: string, signal: AbortSignal) =>
+		request<WorkflowBranchOptions>(`${rootPath(rootId)}/branches`, {
+			signal,
+			maxResponseBytes: 1024 * 1024,
 		}),
 	summary: (rootId: string, childId: string, signal: AbortSignal) =>
 		request<{ summary: WorkflowSummaryState | null }>(summaryPath(rootId, childId), {

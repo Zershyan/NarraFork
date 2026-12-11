@@ -1,5 +1,10 @@
 import { GIT_BRANCH_NAME_MAX, isValidGitBranchName } from "@shared/git-branches";
-import { isValidWorkflowWorktreeName, WORKFLOW_LIMITS } from "@shared/workflow";
+import {
+	isValidWorkflowWorktreeName,
+	isWorkflowBranchRef,
+	WORKFLOW_LIMITS,
+	type WorkflowBranchRef,
+} from "@shared/workflow";
 import { z } from "zod";
 
 const id = z
@@ -30,18 +35,24 @@ export const workflowCreateSchema = workflowDirectorySchema.extend({
 	requestId,
 });
 
-export const workflowWorktreeSchema = z.strictObject({
-	requestId,
-	branch: z.string().trim().max(GIT_BRANCH_NAME_MAX).refine(isValidGitBranchName),
-	worktreeName: z.string().refine(isValidWorkflowWorktreeName).optional(),
-	title: workflowCreateSchema.shape.title,
-	sourceId: id.optional(),
-	inheritContext: z.enum(["fresh", "compressed", "full"]).optional(),
-	model: workflowCreateSchema.shape.model,
-	inheritModel: z.boolean().optional(),
-	inheritPrompt: z.boolean().optional(),
-	position: position.optional(),
-});
+export const workflowWorktreeSchema = z
+	.strictObject({
+		requestId,
+		branch: z.string().trim().max(GIT_BRANCH_NAME_MAX).refine(isValidGitBranchName),
+		branchMode: z.enum(["new", "existing"]).optional(),
+		baseRef: z
+			.custom<WorkflowBranchRef>((value) => typeof value === "string" && isWorkflowBranchRef(value))
+			.optional(),
+		worktreeName: z.string().refine(isValidWorkflowWorktreeName).optional(),
+		title: workflowCreateSchema.shape.title,
+		sourceId: id.optional(),
+		inheritContext: z.enum(["fresh", "compressed", "full"]).optional(),
+		model: workflowCreateSchema.shape.model,
+		inheritModel: z.boolean().optional(),
+		inheritPrompt: z.boolean().optional(),
+		position: position.optional(),
+	})
+	.refine(({ branchMode, baseRef }) => branchMode !== "existing" || baseRef === undefined);
 
 export const workflowOperationSchema = z.strictObject({ requestId });
 

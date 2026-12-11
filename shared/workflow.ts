@@ -1,3 +1,5 @@
+import { GIT_START_POINT_MAX, isValidGitBranchName } from "./git-branches";
+
 export const WORKFLOW_WORKTREE_DIR = ".worktree";
 export const WORKFLOW_ARCHIVE_DIR = ".archive";
 
@@ -123,9 +125,31 @@ export interface WorkflowCreateResult {
 	workflow: WorkflowMembership;
 }
 
+export type WorkflowBranchRef = `refs/heads/${string}` | `refs/remotes/${string}`;
+export type WorkflowWorktreeBranchMode = "new" | "existing";
+
+export function isWorkflowBranchRef(ref: string): ref is WorkflowBranchRef {
+	if (ref.startsWith("refs/heads/")) return isValidGitBranchName(ref.slice("refs/heads/".length));
+	if (!ref.startsWith("refs/remotes/")) return false;
+	const name = ref.slice("refs/remotes/".length);
+	return name.includes("/") && isValidGitBranchName(name, GIT_START_POINT_MAX);
+}
+
+export interface WorkflowBranchOption {
+	ref: WorkflowBranchRef;
+	checkedOut: boolean;
+}
+
+export interface WorkflowBranchOptions {
+	branches: WorkflowBranchOption[];
+	truncated: boolean;
+}
+
 export interface WorkflowWorktreeInput {
 	requestId: string;
 	branch: string;
+	branchMode?: WorkflowWorktreeBranchMode;
+	baseRef?: WorkflowBranchRef;
 	worktreeName?: string;
 	title?: string;
 	sourceId?: string;

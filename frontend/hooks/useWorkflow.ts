@@ -248,6 +248,23 @@ export function useWorkflowAction(rootId: string, scope: RecentTabsScope | null)
 	});
 }
 
+export function useWorkflowBranches(rootId: string, scope: RecentTabsScope) {
+	return useQuery({
+		queryKey: ["workflow-branches", scope, rootId],
+		enabled: isRecentTabsScopeCurrent(scope),
+		queryFn: async ({ signal }) => {
+			requireRecentTabsScope(scope);
+			const data = await workflowsApi.branches(rootId, signal);
+			requireRecentTabsScope(scope);
+			return data;
+		},
+		gcTime: 30_000,
+		refetchOnMount: "always",
+		refetchOnWindowFocus: false,
+		retry: false,
+	});
+}
+
 export function useWorkflowSummary(
 	rootId: string,
 	childId: string,
