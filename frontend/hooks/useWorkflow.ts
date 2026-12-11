@@ -16,7 +16,6 @@ import {
 	isRecentTabsScopeCurrent,
 	type RecentTabsScope,
 	requireRecentTabsScope,
-	useRecentTabsScope,
 } from "../lib/recent-tabs-owner";
 import { workflowNavigationBatches } from "../lib/workflow-ui";
 
@@ -249,13 +248,17 @@ export function useWorkflowAction(rootId: string, scope: RecentTabsScope | null)
 	});
 }
 
-export function useWorkflowSummary(rootId: string, childId: string, visible: boolean) {
-	const scope = useRecentTabsScope();
+export function useWorkflowSummary(
+	rootId: string,
+	childId: string,
+	scope: RecentTabsScope,
+	visible: boolean,
+) {
 	const qc = useQueryClient();
 	const queryKey = ["workflow-summary", scope, rootId, childId] as const;
 	const query = useQuery({
 		queryKey,
-		enabled: visible && !!scope,
+		enabled: visible,
 		queryFn: async ({ signal }) => {
 			requireRecentTabsScope(scope);
 			const result = await workflowsApi.summary(rootId, childId, signal);

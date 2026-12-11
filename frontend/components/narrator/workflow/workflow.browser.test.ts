@@ -1173,9 +1173,27 @@ test(
 				.wait();
 			await locate(page, "Retry summary").click();
 			await page.locator('::-p-text("The summary was added to this session")').wait();
-			await page.click('button[aria-label="Dismiss summary notice"]');
-			await page.waitForSelector('button[aria-label="Dismiss summary notice"]', { hidden: true });
-			await page.waitForSelector('[data-chat-probe="derived"]');
+			const closeNotice = 'button[aria-label="Dismiss summary notice"]';
+			await page.click(closeNotice);
+			await page.waitForSelector(closeNotice, { hidden: true });
+			const summaryReads = () =>
+				requests.filter(({ pathname }) => pathname.endsWith("/derived/summary")).length;
+			const afterClose = summaryReads();
+			const assertNoticeHidden = async () => {
+				await page.waitForSelector('[data-chat-probe="derived"]');
+				await page.waitForNetworkIdle({ idleTime: 100 });
+				expect(await page.$(closeNotice)).toBeNull();
+				expect(summaryReads()).toBe(afterClose);
+			};
+			await page.click(`${rootRow} .mantine-NavLink-root`);
+			await visibleView(page, "graph");
+			if (!(await page.$(`${disclosure}[aria-expanded="true"]`))) await page.click(disclosure);
+			const derived = '[data-workflow-child="derived"]';
+			await waitForHitTarget(page, [derived]);
+			await page.click(derived);
+			await assertNoticeHidden();
+			await page.reload();
+			await assertNoticeHidden();
 			expect(requests.filter((entry) => entry.pathname.endsWith("/worktrees"))).toHaveLength(1);
 			expect(requests.some(({ pathname }) => pathname.endsWith("/summary/skip"))).toBe(false);
 		}),

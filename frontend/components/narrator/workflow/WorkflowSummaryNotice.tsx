@@ -1,15 +1,41 @@
 import { Alert, Button, Group, Loader, Stack, Text } from "@mantine/core";
-import { useState } from "react";
+import { useLocalStorage } from "@mantine/hooks";
 import { useTranslation } from "react-i18next";
 import { useWorkflowSummary } from "../../../hooks/useWorkflow";
 import { ApiError } from "../../../lib/api/client";
 import { describeApiError } from "../../../lib/api-error";
+import { type RecentTabsScope, useRecentTabsScope } from "../../../lib/recent-tabs-owner";
 
-export function WorkflowSummaryNotice({ rootId, childId }: { rootId: string; childId: string }) {
+type SummaryNoticeProps = { rootId: string; childId: string };
+
+export function WorkflowSummaryNotice({ rootId, childId }: SummaryNoticeProps) {
+	const scope = useRecentTabsScope();
+	if (!scope) return null;
+	const storageKey = `narrafork_workflow_summary_closed:${JSON.stringify([scope.userId, rootId, childId])}`;
+	return (
+		<ScopedSummaryNotice
+			key={storageKey}
+			scope={scope}
+			rootId={rootId}
+			childId={childId}
+			storageKey={storageKey}
+		/>
+	);
+}
+
+function ScopedSummaryNotice({
+	scope,
+	rootId,
+	childId,
+	storageKey,
+}: SummaryNoticeProps & { scope: RecentTabsScope; storageKey: string }) {
 	const { t } = useTranslation("narrators");
-	const [closed, setClosed] = useState(false);
-	const { query, change } = useWorkflowSummary(rootId, childId, !closed);
-	if (closed) return null;
+	const [closed, setClosed] = useLocalStorage<boolean>({
+		key: storageKey,
+		getInitialValueInEffect: false,
+	});
+	const { query, change } = useWorkflowSummary(rootId, childId, scope, closed !== true);
+	if (closed === true) return null;
 	if (query.error instanceof ApiError && [401, 403, 404].includes(query.error.status)) return null;
 	const summary = query.data;
 	if (summary?.status === "skipped" || (!summary && !query.isError)) return null;
