@@ -106,6 +106,7 @@ const provider: ProviderAdapter = {
 		// The real wrapper constructs the reflection prompt; only parent inputs are scripted.
 		const input = lastInput(params.history);
 		if (input !== undefined && input !== USER_TEXT && input !== INJECTION) {
+			expect(params.dangerReflection).toEqual({ requestId: REQUEST_ID, locale: "en" });
 			reflectionHistories.push(clone(params.history));
 			parentHistoryAtReflection = clone(targetHistory ?? []);
 			streamFinishedAtReflection = targetStreamFinished;
@@ -337,6 +338,7 @@ describe("streaming danger reflection history", () => {
 				expect(reflectionHistory).toHaveLength(snapshot.length + 1);
 				expect(lastInput(reflectionHistory)).toContain("Fake danger requiring reflection");
 				expect(parentCalls[targetIndex].content).toBe("");
+				expect(parentCalls[targetIndex].dangerReflection).toBeUndefined();
 				if (mode === "second") {
 					expect(snapshot.at(-2)).toEqual({
 						role: "tool",

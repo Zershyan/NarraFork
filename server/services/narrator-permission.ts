@@ -8329,6 +8329,7 @@ async function abortPersistedDangerReflectionWithoutRuntime(
 			toolUseId: toolCall.toolUseId,
 			decision,
 			reason: resolvedReason,
+			...(decision === "deny" && existingReflection.status === "failed" ? { failed: true } : {}),
 		});
 	};
 
@@ -8367,7 +8368,7 @@ async function abortPersistedDangerReflectionWithoutRuntime(
 	// reflection as resolved while an old browser tab still has a running notice.
 	broadcastResolved(
 		dangerReflectionDecisionFromStatus(existingReflection.status),
-		reason?.trim() || existingReflection.reason,
+		existingReflection.reason || reason?.trim(),
 	);
 	return true;
 }
@@ -8543,6 +8544,7 @@ export async function cancelDangerReflection(
 			toolUseId: pause.toolUseId,
 			decision: "deny",
 			reason: reason ?? "Permission rule reflection cancelled",
+			...(options.failed ? { failed: true } : {}),
 		});
 		return true;
 	}

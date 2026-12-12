@@ -15,7 +15,7 @@ import { logger } from "../logger";
 import { getEffectiveModelProfile } from "../model-catalog";
 import { redactSecretPatterns } from "../net/diagnostic-redaction";
 import { applyProxyExemptions, resolveProxyForUrl } from "../net/proxy";
-import { getToolMessage, type Locale } from "../prompt-i18n";
+import { getPrompt, getToolMessage, type Locale } from "../prompt-i18n";
 import { isNativeSearchChannelFirstEnabled } from "../search/native";
 import type { OpenAIProviderConfig } from "../settings";
 import { getReasoningEffortBlocklist, parseModelId, settings } from "../settings";
@@ -1056,6 +1056,7 @@ export class OpenAIProvider implements ProviderAdapter {
 					currentSource: this.getActiveReasoningSource(),
 				},
 				this.apiMode,
+				params.dangerReflection,
 			);
 
 			// Codex CLI sets store based on endpoint: false for standard OpenAI/ChatGPT
@@ -1935,6 +1936,7 @@ export class OpenAIProvider implements ProviderAdapter {
 					currentSource: this.getActiveReasoningSource(),
 				},
 				"codex",
+				params.dangerReflection,
 			),
 			stream: true,
 			store: false,
@@ -4232,6 +4234,7 @@ export function buildResponsesInput(
 	messages: OAIMessage[],
 	options: ReasoningReplayOptions,
 	mode: OpenAIApiMode,
+	dangerReflection?: ChatParams["dangerReflection"],
 ): OAIMessage[] {
 	// Reusable instructions must be in the input prefix to be eligible for caching.
 	const prefix: OAIMessage[] = [];
@@ -4251,7 +4254,16 @@ export function buildResponsesInput(
 	if (prefix.length === 0 && mode === "codex") {
 		prefix.push(markRuntimeSystemMessage(responsesDeveloperMessage(CODEX_DEFAULT_INSTRUCTIONS)));
 	}
-	return prefix.concat(convertHistoryToResponsesApi(history, options));
+	const input = prefix.concat(convertHistoryToResponsesApi(history, options));
+	// 提前放入 messages 会被提升到前缀。这里仅接受宿主生成的 ID，不提升待审内容。
+	if (dangerReflection) {
+		const { requestId, locale } = dangerReflection;
+		if (!/^[A-Za-z0-9_-]{1,128}$/.test(requestId))
+			throw new Error("Invalid danger reflection request ID");
+		const notice = getPrompt("dangerReflectionRuntime", locale).replace("{requestId}", requestId);
+		input.push(responsesDeveloperMessage(notice));
+	}
+	return input;
 }
 
 /**

@@ -15,7 +15,7 @@ keywords:
   - bypassPermissions
   - permission_request
 status: draft
-verified_at: 0b14898875458c4eeeb92ef0780205596c5c6742
+verified_at: d67d4b83fb98777e275c5a62a6ef7e7abb4453dc
 ---
 # 工具调用审批
 
@@ -41,6 +41,7 @@ Agent 每次调用工具前都经过 `narrator-permission.ts:handlePermission`�
 
 ## 不变量
 - 灾难性 Bash 恒 `fatal`；受保护路径与评审边界先于白名单；OAuth 运行时约束是硬上限；规则申请不能放宽继承的 deny。
+- 危险反思未完成（`failed`）和明确拒绝（`cancelled`）均阻止执行，但在实时通知和旧页面重放时必须保留区别。
 - 需要新增会改变工具执行权限的入口，必须经 `handlePermission`，执行前最后复核（`recheckFinalToolExecutionPermission`）也要覆盖。
 
 ## 相关

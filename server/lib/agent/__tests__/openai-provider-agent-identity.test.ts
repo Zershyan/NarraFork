@@ -171,11 +171,15 @@ describe("OpenAIProvider offline reflection request shape", () => {
 			serviceTier: "priority",
 		});
 
-		for (const content of ["parent request", "danger reflection prompt"]) {
+		for (const dangerReflection of [
+			undefined,
+			{ requestId: "req-offline", locale: "en" },
+		] as const) {
 			const iterator = provider
 				.chat({
 					...base,
-					content,
+					content: dangerReflection ? "danger reflection prompt" : "",
+					dangerReflection,
 					requestDump: new ApiRequestDumpCollector(),
 				})
 				[Symbol.asyncIterator]();
@@ -199,9 +203,11 @@ describe("OpenAIProvider offline reflection request shape", () => {
 			"conv-offline-reflection",
 		);
 		expect(reflection.body.tools).toEqual(parent.body.tools);
-		expect((reflection.body.input as unknown[]).slice(0, -1)).toEqual(
-			(parent.body.input as unknown[]).slice(0, -1),
-		);
+		const input = reflection.body.input as unknown[];
+		expect(input.slice(0, -2)).toEqual(parent.body.input as unknown[]);
+		expect(input.at(-2)).toMatchObject({ role: "user" });
+		expect(input.at(-1)).toMatchObject({ role: "developer" });
+		expect(JSON.stringify(input.at(-1))).toContain("requestId=req-offline");
 	});
 });
 

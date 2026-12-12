@@ -26,7 +26,7 @@ keywords:
   - 浏览器授权
   - codex-websocket
 status: draft
-verified_at: 96749df7295d2c36556034e42b1a4eb5c338be1e
+verified_at: d67d4b83fb98777e275c5a62a6ef7e7abb4453dc
 ---
 # Codex
 
@@ -36,6 +36,7 @@ Codex 是内置来源之一（`provider.ts` 的 codex 来源），适配器为 `
 - 配置：`useWebSocket` 缺省 true，`useWebSearch`、`useImageGeneration` 缺省 true，取自 `settings.codex`（`provider.ts` 的 codex 来源）。
 - 传输：WebSocket 传输在 `codex-websocket.ts`；`useWebSocket` 关闭时走 HTTP。
 - WebSocket 工具结果与 OpenAI Responses 共用 `expandResponsesToolResults`：先连续回答本批全部 `function_call`，再发送图片及来源标记，不维护另一套图片交错顺序（`codex-provider.ts`）。
+- 原生 Codex、兼容 Codex 的 WebSocket 及 HTTP 请求共用 `buildResponsesInput`。危险反思的运行时通知附在 `input` 末尾，不更改父请求的前缀、工具声明或缓存身份，见 [适配器与历史构造](adapters.md)。
 - 请求身份：稳定请求身份，`x-codex-window-id` 由会话 id 确定性派生，另带 `x-codex-installation-id`，不发 `turn_id`（`codex-request.ts`）。
 - 错误归类与额度故障转移的外层重试错误 `CodexRebuildHistoryRetryError` 在 `codex-errors.ts`；换账号的选择在 [凭证池与存储](../credentials.md)。
 - 图片生成失败：错误形状在 `shared/codex-image-generation-error.ts`，服务端修复动作在 `services/codex-image-generation-fix.ts`。
