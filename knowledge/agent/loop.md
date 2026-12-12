@@ -58,7 +58,7 @@ keywords:
   - 首 token 超时
   - tool-output 截断
 status: draft
-verified_at: d21eb6def798ac18d13ed49b1559508612a9dced
+verified_at: 163675a7ee273c973c1f3c02bb24cc09bacac5d8
 ---
 # Agent Loop
 
@@ -72,7 +72,7 @@ verified_at: d21eb6def798ac18d13ed49b1559508612a9dced
 - 模型请求边界先由 `beforeQuestionModelInput` 对投影后的异步答复执行权限检查（失败阻止请求），再调用尽力而为的采用回调；不能用写入历史或已物化回执代替实际供给。
 - 工具执行器把宿主配置中的 `scheduledTaskId` 传给 `ToolContext`；定时来源不来自模型参数，也不替代权限判断（`tool-executor.ts:executeToolUntraced`）。
 - 权限请求在循环内串行化（`permissionTail`），避免并发的权限弹窗和危险反思互相竞争；返回 `dangerReflection` 的结果会进入 `resolveDangerReflectionDecision`。
-- 反思循环（危险操作、ExitPlanMode、任务状态变更）由 `runReflectionLoop` 以嵌套的 `agentLoop` 运行，`maxTurns` 被钳在 1–2，复用父请求的行以保持缓存前缀。
+- 反思循环（危险操作、ExitPlanMode、任务状态变更）由 `runReflectionLoop` 以嵌套的 `agentLoop` 运行，`maxTurns` 被钳在 1–2，复用父请求的行以保持缓存前缀。门的提问只能作为最后一条 `role: "user"` 输入追加（换个位置就破坏前缀），所以提示词必须自己声明“这条输入由运行时注入、不是用户消息”，否则对齐较强的模型会把门当成普通聊天内容而拒绝决策。反思里调用其他工具一律被 `tool-executor.ts` 拒绝，拒绝文案要求它停止核实、直接用决策工具做本轮决定。
 - 重试（`loop.ts` 的 `chatRetryCount` 循环）：仅无状态提供商在循环内重试同一次 `provider.chat()`；有状态模型（`usesStatefulModel`）或本轮已有图片生成时 `getMaxChatRetries()` 为 0，由外层运行时重放。重试次数来自 `config.maxTransientRetries`（-1 表示无限），退避上限默认 20s。是否可重试由 `error-handling.ts:isRetryableError` 判定：策略违规（policy violation）与 TokenDance 恢复动作一律不重试，排在自定义重试规则之前。
 - 空响应：默认最多重放 3 次；上游已确认服务过的 `usage_only` / `stop_without_content` 只重放 1 次（`loop.ts:maxEmptyResponseRetriesFor`）。畸形请求重放上限 2 次（`MAX_MALFORMED_REPLAYS`）。
 - 按需计划反思：`executeToolAfterReflections` 在 ExitPlanMode 走「本次不反思」分支（且非反思循环内）时，把 `createPendingPlanReflectionRunner` 生成的运行器按 narrator + tool_use 注册到 `pending-plan-reflection.ts`，审批等待结束即注销（闭包持有本轮 `config`/`rows`）。
