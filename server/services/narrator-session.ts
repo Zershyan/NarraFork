@@ -5135,6 +5135,19 @@ export async function setOutlineRulesForPlugin(
 }
 
 /**
+ * Name the idle entry that started a run nobody asked for. A stray turn after a restart
+ * has exactly one of these sources; without the name, the log cannot tell them apart.
+ */
+function logAutomaticStart(
+	narratorId: string,
+	entry: "spec" | "injection" | "inbound" | "recovery",
+	initiatedBy: "person" | "system" | undefined,
+): void {
+	if (initiatedBy !== "system") return;
+	logger.info("Automatic session start", { narratorId, entry });
+}
+
+/**
  * Start the first execution turn for an explicit `/goal` after its protected
  * task has been persisted to Dynamic Spec. This deliberately bypasses an `off`
  * auto-continuation setting for the first turn only; later turns still respect
@@ -5187,6 +5200,11 @@ export async function startSpecContinuationIfPossible(
 		if (!prompt) return { started: false };
 
 		await narratorService.updateStatus(narratorId, "working", { setTurnStart: true });
+		logAutomaticStart(
+			narratorId,
+			"spec",
+			options.initiatedBy ?? (options.explicitStart !== false ? "person" : "system"),
+		);
 		runAgentLoop(active, "", undefined, {
 			principal: userId,
 			initiatedBy: options.initiatedBy ?? (options.explicitStart !== false ? "person" : "system"),
@@ -5855,6 +5873,7 @@ export async function startInjectionContinuationIfPossible(
 		active._turnStartedAt = new Date().toISOString();
 
 		await narratorService.updateStatus(narratorId, "working", { setTurnStart: true });
+		logAutomaticStart(narratorId, "injection", executionPrincipal ? "person" : "system");
 		runAgentLoop(active, "", undefined, {
 			principal: executionPrincipal?.userId,
 			scheduledTaskId: scheduledAnswer?.origin?.taskId,
@@ -5979,6 +5998,7 @@ export async function startParentInboundContinuationIfPossible(
 		active._turnStartedAt = new Date().toISOString();
 
 		await narratorService.updateStatus(narratorId, "working", { setTurnStart: true });
+		logAutomaticStart(narratorId, "inbound", "system");
 		runAgentLoop(active, "", undefined, {
 			principal: principal.userId,
 			initiatedBy: "system",
@@ -6702,6 +6722,8 @@ async function continueNarratorUnlocked(
 	// tool-result packet, or (for an injection tail) the trailing `sys` run lifted into
 	// the current turn.
 	recoveryStart?.check();
+	const continueInitiatedBy = run?.recovered || recoveryStart ? "system" : "person";
+	logAutomaticStart(narratorId, "recovery", continueInitiatedBy);
 	const terminal = runAgentLoop(active, "", undefined, {
 		...run,
 		...(userId !== undefined ? { principal: userId } : {}),
@@ -6709,7 +6731,7 @@ async function continueNarratorUnlocked(
 		// Continue or Resume a person asked for is theirs; the system resuming a run after a
 		// restart, an update or a subagent's recovery (`recovered`, a planned update's token) is
 		// not.
-		initiatedBy: run?.recovered || recoveryStart ? "system" : "person",
+		initiatedBy: continueInitiatedBy,
 	});
 	terminal.catch(async (err) => {
 		logger.error("runAgentLoop unhandled error (continue)", { narratorId, error: String(err) });
