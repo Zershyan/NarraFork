@@ -1412,6 +1412,7 @@ async function executeToolUntraced(
 			blockedSkills: config.blockedSkills,
 			parentNarratorId: config.parentNarratorId,
 			runtimePolicy: config.runtimePolicy,
+			recordGitPush: config.recordGitPush,
 			bot: config.bot,
 			userId: config.userId,
 			scheduledTaskId: config.scheduledTaskId,

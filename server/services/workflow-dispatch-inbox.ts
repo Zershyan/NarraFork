@@ -22,7 +22,11 @@ import {
 	type WorkflowMailboxMetadata,
 	workflowMailboxSourceKey,
 } from "./workflow-dispatch-provenance";
-import { assertWorkflowRouteTx, WorkflowDeliveryRevoked } from "./workflow-dispatch-store";
+import {
+	assertWorkflowRouteTx,
+	WorkflowDeliveryRevoked,
+	workflowCheckSourceMessage,
+} from "./workflow-dispatch-store";
 
 export function wakeWorkflowRecipient(narratorId: string, locale?: Locale): void {
 	// 安全唤醒只在没有执行拥有者时尝试；不打断，不覆盖错误或手动停止。
@@ -47,6 +51,11 @@ export function enqueueWorkflowDelivery(checkId: string, edgeId: string): string
 			.get();
 		const check = tx.select().from(workflowChecks).where(eq(workflowChecks.id, checkId)).get();
 		if (!receipt || !check) return undefined;
+		if (
+			check.status !== "running" ||
+			(check.event?.expiresAt != null && check.event.expiresAt <= Date.now())
+		)
+			return undefined;
 		const where = and(
 			eq(workflowDeliveries.checkId, checkId),
 			eq(workflowDeliveries.edgeId, edgeId),
@@ -105,7 +114,7 @@ function deliveryWhere(recipientId: string, recipientMessageId: string) {
 	);
 }
 
-function authorizeClaimTx(tx: RuntimeTx, row: RuntimeMailboxRow, messageId: string): void {
+function authorizeClaimTx(tx: RuntimeTx, row: RuntimeMailboxRow, messageId: string): string | null {
 	const binding = tx
 		.select({ receipt: workflowDeliveries, check: workflowChecks })
 		.from(workflowDeliveries)
@@ -119,6 +128,7 @@ function authorizeClaimTx(tx: RuntimeTx, row: RuntimeMailboxRow, messageId: stri
 	)
 		throw new WorkflowDeliveryRevoked();
 	assertWorkflowRouteTx(tx, binding.check, binding.receipt);
+	return workflowCheckSourceMessage(binding.check);
 }
 
 /** 在已有的收件箱拥有者内物化；断线和撤权不会写入对话或阻塞队列头。 */
@@ -142,7 +152,9 @@ export async function deliverClaimedWorkflowInbox(
 	const content = `${locale === "zh-CN" ? "工作流自动消息" : "Automated workflow message"}:\n${row.text}`;
 	try {
 		// 已撤权的普通排队项无需进入持久化重试；写历史的同一事务仍要再次复验。
-		runAtomicWrite(db, "workflow.probeClaim", (tx) => authorizeClaimTx(tx, row, messageId));
+		const fromMessageId = runAtomicWrite(db, "workflow.probeClaim", (tx) =>
+			authorizeClaimTx(tx, row, messageId),
+		);
 		const result = await deliverInboxInjection(
 			row.narratorId,
 			{
@@ -156,7 +168,7 @@ export async function deliverClaimedWorkflowInbox(
 						{
 							fromId: sender.id,
 							fromTitle: sender.title,
-							fromMessageId: workflow.checkId,
+							fromMessageId,
 							text: row.text,
 						},
 					],

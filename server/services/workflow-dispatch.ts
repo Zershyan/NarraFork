@@ -1,6 +1,6 @@
 import { AsyncResource } from "node:async_hooks";
 import { WORKFLOW_LIMITS } from "@shared/workflow";
-import { and, asc, eq, gt, inArray, or } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, or, sql } from "drizzle-orm";
 import { activeDatabaseBackend, db } from "../db";
 import {
 	narratorBufferedMessages,
@@ -29,10 +29,13 @@ import {
 	readWorkflowRoutePrompts,
 	recordWorkflowCheck,
 	WorkflowDeliveryRevoked,
+	type WorkflowEventInput,
+	type WorkflowGitPush,
 	type WorkflowRoute,
 } from "./workflow-dispatch-store";
 
 const CHECK_TIMEOUT_MS = 25_000;
+const CONTINUATION_TIMEOUT_MS = 12_000;
 const WAKE_PAGE_SIZE = 64;
 const runtime = hotSafe("narrafork.workflow-dispatch", () => ({
 	context: null as AsyncResource | null,
@@ -40,6 +43,7 @@ const runtime = hotSafe("narrafork.workflow-dispatch", () => ({
 	timer: null as ReturnType<typeof setTimeout> | null,
 	running: false,
 	requested: false,
+	waiters: new Map<string, () => void>(),
 }));
 
 export function hasWorkflowDispatchSource(narratorId: string): boolean {
@@ -57,14 +61,57 @@ export function hasWorkflowDispatchSource(narratorId: string): boolean {
 
 /** 辅助检查失败只影响工作流，不影响已经完成的真实会话回复。 */
 export function recordCompletedWorkflowTurn(turn: CompletedWorkflowTurn): void {
-	if (activeDatabaseBackend !== "sqlite" || !turn.actorId || !turn.output.trim()) return;
+	recordEvent(turn);
+}
+
+export function recordWorkflowGitPush(push: WorkflowGitPush): void {
+	recordEvent(push);
+}
+
+function recordEvent(event: WorkflowEventInput): string | undefined {
+	if (activeDatabaseBackend !== "sqlite" || !event.actorId || !event.output.trim()) return;
 	try {
-		if (recordWorkflowCheck(turn)) scheduleDispatch();
+		const id = recordWorkflowCheck(event);
+		if (id) scheduleDispatch();
+		return id;
 	} catch {
-		logger.warn("无法记录工作流轮次检查", {
-			narratorId: turn.narratorId,
-			assistantId: turn.assistantId,
-		});
+		logger.warn("无法记录工作流投递检查", { narratorId: event.narratorId, kind: event.kind });
+		return undefined;
+	}
+}
+
+export async function sendBeforeWorkflowContinuation(
+	turn: CompletedWorkflowTurn,
+	signal: AbortSignal,
+) {
+	if (signal.aborted) return;
+	const expiresAt = Date.now() + CONTINUATION_TIMEOUT_MS;
+	const id = recordEvent({ ...turn, kind: "beforeContinuation", expiresAt });
+	if (!id) return;
+	const done = Promise.withResolvers<void>();
+	const cancel = () => {
+		try {
+			finish(
+				id,
+				signal.aborted ? "skipped" : "failed",
+				signal.aborted ? "route_revoked" : "model_timeout",
+			);
+		} catch {
+			logger.warn("工作流续跑投递检查未能记录终止状态", { checkId: id });
+		} finally {
+			done.resolve();
+		}
+	};
+	runtime.waiters.set(id, done.resolve);
+	const timer = setTimeout(cancel, Math.max(0, expiresAt - Date.now()));
+	signal.addEventListener("abort", cancel, { once: true });
+	try {
+		if (signal.aborted) cancel();
+		await done.promise;
+	} finally {
+		clearTimeout(timer);
+		signal.removeEventListener("abort", cancel);
+		runtime.waiters.delete(id);
 	}
 }
 
@@ -75,9 +122,19 @@ function finish(
 	sent = 0,
 ): void {
 	db.update(workflowChecks)
-		.set({ status, error, sent, input: "", output: "" })
-		.where(and(eq(workflowChecks.id, checkId), eq(workflowChecks.status, "running")))
+		.set({
+			status,
+			error,
+			sent,
+			input: "",
+			output: "",
+			event: sql`json_remove(${workflowChecks.event}, '$.humanInput')`,
+		})
+		.where(
+			and(eq(workflowChecks.id, checkId), inArray(workflowChecks.status, ["pending", "running"])),
+		)
 		.run();
+	runtime.waiters.get(checkId)?.();
 }
 
 function readDeliveries(checkId: string) {
@@ -111,6 +168,12 @@ function saveDecisions(
 	});
 	// 整批决策一次提交。链分叉也共享跳数和方向预算，重启不重新请求模型。
 	runAtomicWrite(db, "workflow.saveDecisions", (tx) => {
+		const active = tx
+			.select({ status: workflowChecks.status })
+			.from(workflowChecks)
+			.where(eq(workflowChecks.id, check.id))
+			.get();
+		if (active?.status !== "running" || continuationExpired(check)) return;
 		const used = tx
 			.select({ id: workflowDeliveries.edgeId })
 			.from(workflowDeliveries)
@@ -125,6 +188,12 @@ function saveDecisions(
 	});
 }
 
+function continuationExpired(check: DispatchCheck): boolean {
+	return (
+		check.event?.kind === "beforeContinuation" &&
+		(!runtime.waiters.has(check.id) || (check.event.expiresAt ?? 0) <= Date.now())
+	);
+}
 export interface WorkflowDispatchOptions {
 	model?: WorkflowDecisionModel;
 	signal?: AbortSignal;
@@ -153,6 +222,10 @@ export async function runWorkflowDispatchOnce(
 		return next;
 	});
 	if (!check) return false;
+	if (continuationExpired(check)) {
+		finish(check.id, "failed", "model_timeout");
+		return true;
+	}
 	let deliveries = readDeliveries(check.id);
 	if (!deliveries.length) {
 		try {
@@ -162,7 +235,14 @@ export async function runWorkflowDispatchOnce(
 				return true;
 			}
 			const model = options.model ?? requestWorkflowDecision;
-			const timeout = AbortSignal.timeout(options.timeoutMs ?? CHECK_TIMEOUT_MS);
+			const timeout = AbortSignal.timeout(
+				Math.min(
+					options.timeoutMs ?? CHECK_TIMEOUT_MS,
+					check.event?.expiresAt == null
+						? CHECK_TIMEOUT_MS
+						: Math.max(0, check.event.expiresAt - Date.now()),
+				),
+			);
 			const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
 			const context = { ...check, signal };
 			const types = [
@@ -199,6 +279,7 @@ export async function runWorkflowDispatchOnce(
 	}
 	for (const { edgeId, state } of deliveries) {
 		if (options.signal?.aborted) return false;
+		if (continuationExpired(check)) break;
 		if (state !== "pending") continue;
 		const recipient = enqueueWorkflowDelivery(check.id, edgeId);
 		if (recipient) (options.wake ?? wakeWorkflowRecipient)(recipient, check.locale as Locale);

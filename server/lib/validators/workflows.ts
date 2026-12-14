@@ -4,6 +4,8 @@ import {
 	isWorkflowBranchRef,
 	WORKFLOW_LIMITS,
 	type WorkflowBranchRef,
+	workflowConditionPresets,
+	workflowContentPresets,
 } from "@shared/workflow";
 import { z } from "zod";
 
@@ -16,6 +18,52 @@ const requestId = id.min(16);
 const directory = z.string().trim().min(1).max(4096);
 const coordinate = z.number().min(-WORKFLOW_LIMITS.coordinate).max(WORKFLOW_LIMITS.coordinate);
 const position = z.strictObject({ x: coordinate, y: coordinate });
+
+const revision = z.number().int().nonnegative();
+const presetName = z
+	.string()
+	.trim()
+	.min(1)
+	.max(WORKFLOW_LIMITS.typeName)
+	.regex(/^[^\p{Cc}]+$/u);
+const ruleText = z
+	.string()
+	.trim()
+	.min(1)
+	.max(WORKFLOW_LIMITS.ruleTextBytes)
+	.refine((text) => Buffer.byteLength(text) <= WORKFLOW_LIMITS.ruleTextBytes);
+const custom = z.strictObject({ kind: z.literal("custom"), text: ruleText });
+const condition = z.union([z.strictObject({ kind: z.enum(workflowConditionPresets) }), custom]);
+const content = z.union([z.strictObject({ kind: z.enum(workflowContentPresets) }), custom]);
+const rule = z.strictObject({ condition, content });
+const duties = z
+	.array(z.strictObject({ name: presetName, text: ruleText }))
+	.max(WORKFLOW_LIMITS.duties);
+
+export const workflowDutiesSchema = z.strictObject({ expectedRevision: revision, duties });
+
+const scope = z.enum(["workflow", "global"]);
+export const workflowPresetSchema = z.discriminatedUnion("kind", [
+	z.strictObject({ kind: z.literal("condition"), scope, name: presetName, value: condition }),
+	z.strictObject({ kind: z.literal("content"), scope, name: presetName, value: content }),
+	z.strictObject({ kind: z.literal("duty"), scope, name: presetName, value: ruleText }),
+]);
+
+const ordering = { expectedRevision: revision, childId: id };
+export const workflowNavigationMutationSchema = z.discriminatedUnion("kind", [
+	z.strictObject({ kind: z.literal("pin"), ...ordering, pinned: z.boolean() }),
+	z.strictObject({ kind: z.literal("move"), ...ordering, beforeId: id.nullable() }),
+]);
+
+const endpoints = { fromId: id, toId: id };
+const workflowDirectionSchema = z.union([
+	z.strictObject({ ...endpoints, typeId: z.null(), prompt: z.literal(""), rule }),
+	z.strictObject({
+		...endpoints,
+		typeId: id.nullable(),
+		prompt: z.string().trim().min(1).max(WORKFLOW_LIMITS.prompt),
+	}),
+]);
 
 export const workflowNavigationSchema = z.strictObject({
 	ids: z.array(id).max(WORKFLOW_LIMITS.navigationRoots),
@@ -51,6 +99,7 @@ export const workflowWorktreeSchema = z
 		inheritModel: z.boolean().optional(),
 		inheritPrompt: z.boolean().optional(),
 		position: position.optional(),
+		duties: duties.optional(),
 	})
 	.refine(({ branchMode, baseRef }) => branchMode !== "existing" || baseRef === undefined);
 
@@ -70,15 +119,6 @@ export const workflowGraphMutationSchema = z.discriminatedUnion("kind", [
 		expectedRevision: z.number().int().nonnegative(),
 		firstId: id,
 		secondId: id,
-		directions: z
-			.array(
-				z.strictObject({
-					fromId: id,
-					toId: id,
-					typeId: id.nullable(),
-					prompt: z.string().trim().min(1).max(WORKFLOW_LIMITS.prompt),
-				}),
-			)
-			.max(2),
+		directions: z.array(workflowDirectionSchema).max(2),
 	}),
 ]);

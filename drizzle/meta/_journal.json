@@ -1933,6 +1933,13 @@
       "when": 1797324815645,
       "tag": "0275_workflow_context_summaries",
       "breakpoints": true
+    },
+    {
+      "idx": 276,
+      "version": "6",
+      "when": 1797324845844,
+      "tag": "0276_workflow_rules_and_navigation",
+      "breakpoints": true
     }
   ]
 }

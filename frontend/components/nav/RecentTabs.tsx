@@ -30,7 +30,6 @@ import {
 	RECENT_TABS_LIVE_LIMIT,
 	type RecentTabsDelta as RecentTabsDeltaFrame,
 } from "@shared/recent-tabs";
-import type { WorkflowNavigationChild } from "@shared/workflow";
 import { IconSitemap } from "@tabler/icons-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useRouterState } from "@tanstack/react-router";
@@ -67,7 +66,11 @@ import {
 import { useRecentTabsWS } from "../../hooks/useRecentTabsWS";
 import { useSetupWizardGuard } from "../../hooks/useSetupWizardGuard";
 import { useUserPreferences } from "../../hooks/useUserPreferences";
-import { useWorkflowNavigation, workflowNavigationKey } from "../../hooks/useWorkflow";
+import {
+	useWorkflowMenuGraph,
+	useWorkflowNavigation,
+	workflowNavigationKey,
+} from "../../hooks/useWorkflow";
 import { api } from "../../lib/api";
 import { copyTextToClipboard } from "../../lib/clipboard";
 import { clearFaviconAlert, setFaviconAlert } from "../../lib/favicon";
@@ -80,7 +83,11 @@ import { isRecentTabsScopeCurrent, type RecentTabsScope } from "../../lib/recent
 import { LeftTruncatedPathText } from "../common/TruncatedPath";
 import { CreateNarratorLazyModal } from "../narrator/CreateNarratorLazyModal";
 import type { CreateNarratorResult } from "../narrator/CreateNarratorModal";
-import { WorkflowLifecycleDialog } from "../narrator/workflow/WorkflowLifecycleDialog";
+import {
+	type WorkflowSessionAction,
+	WorkflowSessionDialog,
+	workflowSessionMenuItems,
+} from "../narrator/workflow/WorkflowSessionActions";
 import { PANEL_WINDOW_FEATURES, recentTabWindowHref } from "../window/panel-window";
 import { getNarratorStatusIconColor } from "./narrator-status-icon-logic";
 import {
@@ -698,13 +705,14 @@ function ScopedRecentTabList({
 	const workflowListId = useId();
 	const { t: tw } = useTranslation("narrators");
 	const [workflowExpanded, setWorkflowExpanded] = useState<Partial<Record<string, boolean>>>({});
-	const [workflowArchive, setWorkflowArchive] = useState<{
+	const [workflowDialog, setWorkflowDialog] = useState<{
 		rootId: string;
-		child: WorkflowNavigationChild;
+		action: WorkflowSessionAction;
 	} | null>(null);
-	const handleWorkflowArchive = useCallback((rootId: string, child: WorkflowNavigationChild) => {
-		setWorkflowArchive({ rootId, child });
-	}, []);
+	const openWorkflowSession = (id: string) => {
+		onNavigate?.();
+		void navigate({ to: "/narrators/$narratorId", params: { narratorId: id } });
+	};
 	const drag = useRecentTabsDrag({
 		scope,
 		tabs,
@@ -752,6 +760,18 @@ function ScopedRecentTabList({
 		return visible;
 	}, [filter, folderViews, pinnedRows, unpinnedRows]);
 	const workflowNavigation = useWorkflowNavigation(workflowIds, scope);
+	const workflowMenuId =
+		ctxTab?.type === "narrator" && workflowNavigation.roots.get(ctxTab.id)?.canWrite
+			? ctxTab.id
+			: undefined;
+	const workflowActionRoot = workflowDialog?.rootId ?? workflowMenuId;
+	const rootMenu = useWorkflowMenuGraph(workflowActionRoot, scope, !!workflowActionRoot);
+	const sharedRootItems = workflowMenuId
+		? workflowSessionMenuItems(rootMenu.graph, workflowMenuId, tw, (action) => {
+				setCtxMenu(null);
+				setWorkflowDialog({ rootId: workflowMenuId, action });
+			})
+		: [];
 	const activeWorkflowChildId = pathname.match(/\/narrators\/([^/]+)\/?$/)?.[1];
 	const topLevelCount = pinnedRows.length + unpinnedRows.length;
 	// Shown only when clearing would remove something: folders and their members are always
@@ -1222,11 +1242,12 @@ function ScopedRecentTabList({
 				{workflow && (
 					<RecentWorkflowChildren
 						root={workflow}
+						scope={scope}
 						expanded={expanded}
 						controls={controls}
 						activeId={activeWorkflowChildId}
 						onNavigate={onNavigate}
-						onArchive={handleWorkflowArchive}
+						onOpenSession={openWorkflowSession}
 					/>
 				)}
 			</React.Fragment>
@@ -1504,13 +1525,13 @@ function ScopedRecentTabList({
 								{tw("workflow.retryNavigation")}
 							</Button>
 						)}
-						{workflowArchive && (
-							<WorkflowLifecycleDialog
-								rootId={workflowArchive.rootId}
+						{workflowDialog && rootMenu.graph && (
+							<WorkflowSessionDialog
+								graph={rootMenu.graph}
 								scope={scope}
-								target={workflowArchive.child}
-								kind="archive"
-								onClose={() => setWorkflowArchive(null)}
+								action={workflowDialog.action}
+								onClose={() => setWorkflowDialog(null)}
+								onCreated={openWorkflowSession}
 							/>
 						)}
 						{ctxMenu && ctxTab && (
@@ -1559,6 +1580,7 @@ function ScopedRecentTabList({
 								gitIdentityNarratorId={ctxTab.type === "narrator" ? ctxTab.id : null}
 								gitIdentityFolderId={ctxIsFolder ? ctxTab.id : null}
 								detailsTab={!hoverEnabled && !ctxIsFolder ? ctxTab : null}
+								workflowItems={sharedRootItems}
 								t={t}
 							/>
 						)}

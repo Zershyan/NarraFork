@@ -363,6 +363,7 @@ async function createChild(input: {
 	model?: string;
 	inheritModel?: boolean;
 	inheritPrompt?: boolean;
+	duties?: WorkflowWorktreeInput["duties"];
 	signal: AbortSignal;
 	discovery?: boolean;
 }) {
@@ -401,6 +402,7 @@ async function createChild(input: {
 						registration: checkout.registration,
 						label: checkout.label,
 						branch: checkout.branch,
+						duties: input.duties,
 						...(input.position ?? defaultPosition(input.index)),
 					})
 					.run();
@@ -712,6 +714,7 @@ export async function addWorkflowWorktree(
 								}
 							}
 							if (input.inheritContext && input.inheritContext !== "fresh") throw workflowUnknown();
+							if (input.duties?.length) throw workflowUnknown();
 							completeWorkflowOperation(tx, input.requestId, id);
 							return id;
 						});
@@ -747,6 +750,7 @@ export async function addWorkflowWorktree(
 						model,
 						inheritModel: input.inheritModel,
 						inheritPrompt: input.inheritPrompt,
+						duties: input.duties,
 						signal,
 					});
 					await releaseWorkflowAttachment(rootId, child.id, repo, created, signal);

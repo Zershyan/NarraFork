@@ -5,9 +5,13 @@ import { fileURLToPath } from "node:url";
 import type {
 	WorkflowBranchOptions,
 	WorkflowCreateInput,
+	WorkflowDutySettings,
 	WorkflowGraph,
 	WorkflowGraphMutation,
+	WorkflowNavigationMutation,
 	WorkflowNode,
+	WorkflowPreset,
+	WorkflowPresetInput,
 	WorkflowSummaryState,
 	WorkflowWorktreeInput,
 } from "@shared/workflow";
@@ -98,6 +102,11 @@ let failRename: boolean;
 let failBranches: boolean;
 let interruptAttachment: boolean;
 let branchOptions: WorkflowBranchOptions;
+let orderRevision: number;
+let childOrder: string[];
+let pins: Set<string>;
+let presets: WorkflowPreset[];
+let duties: WorkflowDutySettings;
 const defaultBranchOptions: WorkflowBranchOptions = {
 	branches: [
 		{ ref: "refs/heads/main", checkedOut: true },
@@ -246,19 +255,64 @@ beforeAll(async () => {
 					summary = { status: "running", failure: null, canRetry: false, canSkip: true };
 					return Response.json({ ...current, createdId: "derived" });
 				}
-				if (pathname.endsWith("/navigation"))
-					return Response.json({
-						roots: [
-							{
-								id: root.id,
-								canWrite: true,
-								children: current.nodes
-									.filter((node) => node.id !== root.id)
-									.map(({ id, title, status }) => ({ id, title, status })),
-							},
-							{ id: emptyRoot.id, canWrite: true, children: [] },
-						],
+				if (pathname.endsWith("/presets")) {
+					if (request.method === "POST") {
+						const item = { ...(body as WorkflowPresetInput), id: `preset-${presets.length}` };
+						presets.push(item);
+						return Response.json(item);
+					}
+					return Response.json({ presets });
+				}
+				if (pathname.endsWith("/duties")) {
+					if (request.method === "PATCH") {
+						const input = body as {
+							expectedRevision: number;
+							duties: WorkflowDutySettings["duties"];
+						};
+						if (input.expectedRevision !== duties.revision)
+							return Response.json({ code: "WORKFLOW_CONFLICT" }, { status: 409 });
+						duties = { revision: duties.revision + 1, duties: input.duties };
+					}
+					return Response.json(duties);
+				}
+				if (pathname.endsWith("/navigation")) {
+					const navigation = () => ({
+						id: root.id,
+						canWrite: current.canWrite,
+						orderRevision,
+						children: current.nodes
+							.filter((node) => node.id !== root.id)
+							.map(({ id, title, status }) => ({ id, title, status, pinned: pins.has(id) }))
+							.sort(
+								(a, b) =>
+									Number(b.pinned) - Number(a.pinned) ||
+									(childOrder.indexOf(a.id) + 1 || 1000) - (childOrder.indexOf(b.id) + 1 || 1000),
+							),
 					});
+					if (request.method === "PATCH") {
+						const input = body as WorkflowNavigationMutation;
+						if (input.expectedRevision !== orderRevision)
+							return Response.json({ code: "WORKFLOW_CONFLICT" }, { status: 409 });
+						childOrder = navigation()
+							.children.map(({ id }) => id)
+							.filter((id) => id !== input.childId);
+						if (input.kind === "pin") {
+							if (input.pinned) pins.add(input.childId);
+							else pins.delete(input.childId);
+							childOrder.unshift(input.childId);
+						} else
+							childOrder.splice(
+								input.beforeId ? childOrder.indexOf(input.beforeId) : childOrder.length,
+								0,
+								input.childId,
+							);
+						orderRevision++;
+						return Response.json(navigation());
+					}
+					return Response.json({
+						roots: [navigation(), { id: emptyRoot.id, canWrite: true, children: [] }],
+					});
+				}
 				if (pathname === `/api/workflows/${emptyRoot.id}`)
 					return Response.json({
 						...graph(),
@@ -327,7 +381,11 @@ beforeAll(async () => {
 										id: prior?.id ?? `${edge.fromId}-to-${edge.toId}`,
 										revision: prior
 											? prior.revision +
-												Number(prior.prompt !== edge.prompt || prior.typeId !== edge.typeId)
+												Number(
+													prior.prompt !== edge.prompt ||
+														prior.typeId !== edge.typeId ||
+														JSON.stringify(prior.rule) !== JSON.stringify(edge.rule),
+												)
 											: 1,
 									};
 								}),
@@ -384,6 +442,11 @@ async function fixture<T>(run: (page: Page) => Promise<T>, initial = graph()) {
 	failBranches = false;
 	interruptAttachment = false;
 	branchOptions = defaultBranchOptions;
+	orderRevision = 0;
+	childOrder = [];
+	pins = new Set();
+	presets = [];
+	duties = { revision: 0, duties: [] };
 	requests.length = 0;
 	const context = await browser.createBrowserContext();
 	const page = await context.newPage();
@@ -582,7 +645,7 @@ test(
 			await visibleView(page, "graph");
 			expect(new URL(page.url()).pathname).toBe("/narrators/root");
 			await page.click('[data-workflow-child="child"]', { button: "right" });
-			await page.click('[data-context-menu-item="archive-workflow-child"]');
+			await page.click('[data-context-menu-item="archive"]');
 			await locate(page, "Archive worktree session", true).click();
 			await page.waitForSelector('[data-workflow-child="child"]', { hidden: true });
 			expect(requests.find((entry) => entry.pathname.endsWith("/archive"))?.body).toMatchObject({
@@ -1076,7 +1139,7 @@ test(
 );
 
 test(
-	"card drag persists once, and connecting handles edits a direction with a newly created type",
+	"拖动卡片只保存一次位置，拖接端口后可配置该方向的发送规则",
 	async () =>
 		fixture(async (page) => {
 			await visibleView(page, "graph");
@@ -1112,22 +1175,20 @@ test(
 			await page.mouse.move(target.x, target.y, { steps: 9 });
 			await page.mouse.up();
 			await page.waitForSelector('[role="dialog"]');
-			await locate(page, "Add type", true).click();
-			await page
-				.locator('xpath///input[@id=//label[normalize-space(text())="Type name"]/@for]')
-				.fill("Reviewed");
-			await page.keyboard.press("Enter");
-			await page.waitForSelector('[role="dialog"] input[value="Reviewed"]');
-			await locate(page, "Save", true).click();
+			await switchFirstWorkflowRule(page);
+			await chooseWorkflowOption(page, "Send condition", "Before automatic continuation");
+			await chooseWorkflowOption(page, "Message content", "Send a merge request");
+			await page.click("[data-workflow-save-rule]");
 			await page.waitForSelector('[role="dialog"]', { hidden: true });
-			const saved = requests.find(
-				(entry) => (entry.body as { kind?: string } | null)?.kind === "edges",
-			)?.body;
-			expect(saved).toMatchObject({
-				expectedRevision: 2,
+			expect(edgeSaves()[0]).toMatchObject({
+				expectedRevision: 1,
 				directions: [
-					{ fromId: "root", typeId: "new-type" },
-					{ fromId: "child", typeId: null },
+					{
+						fromId: "root",
+						typeId: null,
+						rule: { condition: { kind: "beforeContinuation" }, content: { kind: "mergeRequest" } },
+					},
+					{ fromId: "child", prompt: "Send an answer", typeId: null },
 				],
 			});
 		}),
@@ -1606,8 +1667,12 @@ test("上下错位时走上下端口，双向长标签可点击，深浅主题�
 			["from", "Send an answer"],
 		]) {
 			await page.click(`[data-workflow-direction="${id}"]`);
-			const first = await page.$eval('[role="dialog"] fieldset textarea', (area) => area.value);
-			expect(first).toBe(prompt);
+			await page.waitForFunction(
+				(expected) =>
+					document.querySelector('[role="dialog"] fieldset')?.textContent?.includes(expected),
+				{},
+				prompt,
+			);
 			await page.keyboard.press("Escape");
 			await page.waitForSelector('[role="dialog"]', { hidden: true });
 		}
@@ -1664,192 +1729,136 @@ async function chooseWorkflowOption(page: Page, field: string, label: string, qu
 	await (await workflowOption(page, field, label, query)).click();
 }
 
-const cloneTitle = "Clone connection settings";
-const sourceLabel = `Worker session (A) · ${longTitle} (B)`;
-const targetNames = ["Target Alpha", "Target Beta"] as const;
-const targetIds = ["target-a", "target-b"] as const;
-
-function cloneFixtureGraph(bothDirections: boolean): WorkflowGraph {
-	const config = graph();
-	config.nodes = [
-		...config.nodes,
-		{ ...child, id: targetIds[0], title: targetNames[0], x: 15, y: 190 },
-		{ ...child, id: targetIds[1], title: targetNames[1], x: 330, y: 190 },
-		{ ...child, id: "locked", title: "Unavailable target", available: false, x: 600, y: 190 },
-	];
-	if (!bothDirections) config.edges = config.edges.filter((edge) => edge.id === "from");
-	config.edges.push(
-		{
-			id: "target-out",
-			fromId: targetIds[0],
-			toId: targetIds[1],
-			typeId: "done",
-			prompt: "Target outgoing originally",
-			revision: 1,
-		},
-		{
-			id: "target-in",
-			fromId: targetIds[1],
-			toId: targetIds[0],
-			typeId: "done",
-			prompt: "Target reverse stays",
-			revision: 1,
-		},
-	);
-	return config;
+function switchFirstWorkflowRule(page: Page) {
+	return page
+		.locator(
+			'xpath///*[@role="dialog"]//fieldset[1]//button[normalize-space(.)="Switch to the new delivery rules"]',
+		)
+		.click();
 }
-
-test("编辑连线可按提示词内容搜索，仅填当前方向，取消不保存", async () => {
+test("发送条件和内容默认选择预设，支持自定义并只迁移当前方向", async () => {
 	await fixture(async (page) => {
 		await page.waitForSelector('[data-workflow-direction="to"]');
 		await page.click('[data-workflow-direction="to"]');
-		const fieldset = '[role="dialog"] fieldset';
-		await page.waitForSelector(`${fieldset} textarea`);
-		const original = await page.$$eval(`${fieldset} textarea`, (fields) =>
-			fields.map((field) => field.value),
-		);
-		const types = await page.$$eval(`${fieldset} input[readonly]`, (fields) =>
-			fields.map((field) => (field as HTMLInputElement).value),
-		);
-		const reuse =
-			'xpath///*[@role="dialog"]//fieldset[1]//button[normalize-space(.)="Use an existing prompt"]';
-		await page.locator(reuse).click();
-		await chooseWorkflowOption(
-			page,
-			"Search by session, type, or prompt",
-			`Worker session → ${longTitle} · No type`,
-			"Send an answer",
-		);
-		const promptPreview = '[aria-label="Saved prompt preview"]';
-		expect(await page.$eval(promptPreview, (element) => element.textContent)).toBe(
-			"Send an answer",
-		);
-		await locate(page, "Fill in prompt", true).click();
-		expect(original).toEqual(["Send the report", "Send an answer"]);
-		expect(
-			await page.$$eval(`${fieldset} textarea`, (fields) => fields.map((field) => field.value)),
-		).toEqual(["Send an answer", "Send an answer"]);
-		expect(
-			await page.$$eval(`${fieldset} input[readonly]`, (fields) =>
-				fields.map((field) => (field as HTMLInputElement).value),
-			),
-		).toEqual(types);
-		await locate(page, "Cancel", true).click();
+		await switchFirstWorkflowRule(page);
+		expect(await page.$('[role="dialog"] textarea')).toBeNull();
+		await chooseWorkflowOption(page, "Send condition", "After a Git push");
+		await chooseWorkflowOption(page, "Message content", "Custom");
+		await page.locator('[role="dialog"] textarea').fill("只给出变更摘要和验证结果");
+		await page
+			.locator(
+				'xpath///*[@role="dialog"]//*[@data-workflow-rule-field="content"]//button[normalize-space(.)="Save as global preset"][not(@disabled)]',
+			)
+			.click();
+		await page.locator(inputField("Preset name")).fill("交接摘要");
+		await page
+			.locator(
+				'xpath///div[.//label[normalize-space(.)="Preset name"] and ./button[normalize-space(.)="Save"]]/button[normalize-space(.)="Save"]',
+			)
+			.click();
+		await page.locator('::-p-text("Preset saved")').wait();
+		expect(presets).toMatchObject([
+			{
+				kind: "content",
+				scope: "global",
+				name: "交接摘要",
+				value: { kind: "custom", text: "只给出变更摘要和验证结果" },
+			},
+		]);
+		await page.waitForSelector(inputField("Preset name"), { hidden: true });
+		await page.click("[data-workflow-save-rule]");
 		await page.waitForSelector('[role="dialog"]', { hidden: true });
-		expect(edgeSaves()).toEqual([]);
+		expect(edgeSaves()).toHaveLength(1);
+		expect(current.edges.find(({ id }) => id === "to")?.rule).toEqual({
+			condition: { kind: "gitPushed" },
+			content: { kind: "custom", text: "只给出变更摘要和验证结果" },
+		});
+		expect(current.edges.find(({ id }) => id === "from")?.prompt).toBe("Send an answer");
 	});
 }, 20_000);
 
-test("双向克隆预览覆盖并只保存目标，保留原会话对且可继续克隆", async () => {
-	const initial = cloneFixtureGraph(true);
-	const source = initial.edges.filter(({ id }) => id === "to" || id === "from");
+test("侧栏子工作树可以用键盘排序、置顶并跨刷新保留", async () => {
+	const initial = graph();
+	initial.nodes.push({ ...child, id: "second", title: "Second worker", x: 300, y: 200 });
 	await fixture(async (page) => {
-		await locate(page, cloneTitle).click();
-		await chooseWorkflowOption(page, "Source session pair", sourceLabel, "Worker session");
-		await chooseWorkflowOption(page, "Target session A", "Worker session");
-		const samePair = await workflowOption(page, "Target session B", longTitle, "Workflow root");
-		expect(await samePair.evaluate((option) => option.hasAttribute("data-combobox-disabled"))).toBe(
-			true,
-		);
-		await chooseWorkflowOption(page, "Target session A", targetNames[0]);
-		await chooseWorkflowOption(page, "Target session B", targetNames[1]);
-		await page.locator(`::-p-text("${targetNames[0]} → ${targetNames[1]}")`).wait();
-		await page.locator('::-p-text("Send the report")').wait();
-		await page.locator('::-p-text("Send an answer")').wait();
-		await locate(page, "Fill draft and replace marked directions", true).click();
-		await locate(page, "Cancel", true).click();
-		await page.waitForSelector('[role="dialog"]', { hidden: true });
-		expect(edgeSaves()).toEqual([]);
-		await locate(page, cloneTitle).click();
-		await chooseWorkflowOption(page, "Source session pair", sourceLabel, "Worker session");
-		await chooseWorkflowOption(page, "Target session A", targetNames[0]);
-		await chooseWorkflowOption(page, "Target session B", targetNames[1]);
-		await locate(page, "Fill draft and replace marked directions", true).click();
-		const fields = '[role="dialog"] fieldset textarea';
-		await page.waitForSelector(fields);
-		expect(await page.$$eval(fields, (inputs) => inputs.map((input) => input.value))).toEqual([
-			"Send an answer",
-			"Send the report",
-		]);
-		expect(edgeSaves()).toEqual([]);
-		await locate(page, "Save", true).click();
-		await locate(page, "Clone to another pair", true).wait();
-		expect(edgeSaves()).toEqual([
-			{
-				kind: "edges",
-				expectedRevision: 1,
-				firstId: targetIds[0],
-				secondId: targetIds[1],
-				directions: [
-					{ fromId: targetIds[0], toId: targetIds[1], typeId: null, prompt: "Send an answer" },
-					{ fromId: targetIds[1], toId: targetIds[0], typeId: "done", prompt: "Send the report" },
-				],
-			},
-		]);
-		expect(current.edges.filter(({ id }) => id === "to" || id === "from")).toEqual(source);
-		await locate(page, "Clone to another pair", true).click();
-		expect(
-			await page.$eval(
-				inputField("Source session pair"),
-				(input) => (input as HTMLInputElement).value,
-			),
-		).toBe(sourceLabel);
-		for (const slot of ["Target session A", "Target session B"]) {
-			expect(await page.$eval(inputField(slot), (input) => (input as HTMLInputElement).value)).toBe(
-				"",
+		const expectOrder = (ids: string) =>
+			page.waitForFunction(
+				(expected) =>
+					Array.from(document.querySelectorAll("[data-workflow-child]"), (node) =>
+						node.getAttribute("data-workflow-child"),
+					).join(",") === expected,
+				{},
+				ids,
 			);
-		}
-
-		await chooseWorkflowOption(page, "Target session A", targetNames[0]);
-		await chooseWorkflowOption(page, "Target session B", "Worker session");
-		await locate(page, "Fill in target draft", true).click();
-		await locate(page, "Save", true).click();
-		await locate(page, "Clone to another pair", true).wait();
-		expect(edgeSaves()).toHaveLength(2);
-		expect(current.edges.filter(({ id }) => id === "to" || id === "from")).toEqual(source);
+		await page.click(disclosure);
+		await expectOrder("child,second");
+		const firstHandle = '[aria-label="Reorder Worker session"]';
+		const secondHandle = '[aria-label="Reorder Second worker"]';
+		await waitForHitTarget(page, [firstHandle, secondHandle]);
+		await page.focus(firstHandle);
+		await page.keyboard.press("ArrowDown");
+		await expectOrder("second,child");
+		const centers = await page.$$eval(`${firstHandle},${secondHandle}`, (handles) =>
+			handles.map((handle) => {
+				const { x, y, width, height } = handle.getBoundingClientRect();
+				return { x: x + width / 2, y: y + height / 2 };
+			}),
+		);
+		await page.mouse.move(centers[1].x, centers[1].y);
+		await page.mouse.down();
+		await page.mouse.move(centers[0].x, centers[0].y, { steps: 8 });
+		await page.mouse.up();
+		await expectOrder("child,second");
+		await page.focus(firstHandle);
+		await page.keyboard.press("ArrowDown");
+		await expectOrder("second,child");
+		await page.click('[data-workflow-child="child"]', { button: "right" });
+		await page.click('[data-context-menu-item="pin"]');
+		await expectOrder("child,second");
+		await page.reload();
+		await page.waitForSelector(`${disclosure}[aria-expanded="false"]`);
+		await page.click(disclosure);
+		await page.waitForSelector('[data-workflow-child="child"][data-workflow-pinned="true"]');
+		await expectOrder("child,second");
 	}, initial);
 }, 20_000);
 
-test("单向克隆保留目标反向，遇到并发修改后须重新预览", async () => {
+test("侧栏职责设置可多选工作流和全局职责", async () => {
 	await fixture(async (page) => {
-		await locate(page, cloneTitle).click();
-		await chooseWorkflowOption(page, "Source session pair", sourceLabel, "Worker session");
-		await chooseWorkflowOption(page, "Target session A", targetNames[0]);
-		await chooseWorkflowOption(page, "Target session B", targetNames[1]);
-		await page.locator('::-p-text("Target reverse stays")').wait();
-		expect(
-			(await page.$eval('[role="dialog"]', (dialog) => dialog.textContent))?.includes("Keep"),
-		).toBe(true);
-		await locate(page, "Fill draft and replace marked directions", true).click();
-		const before = current.edges.filter(({ id }) => id.startsWith("target-"));
-		await page
-			.locator('xpath///*[@role="dialog"]//fieldset[1]//textarea')
-			.fill("Edited outgoing draft");
-		current = {
-			...current,
-			revision: 2,
-			edges: current.edges.map((edge) =>
-				edge.id === "from" ? { ...edge, prompt: "Reply with the new report", revision: 2 } : edge,
-			),
-		};
+		presets = [
+			{
+				id: "review",
+				name: "Explicit review",
+				kind: "duty",
+				scope: "workflow",
+				value: "Only review changes",
+			},
+			{
+				id: "test",
+				name: "Testing guide",
+				kind: "duty",
+				scope: "global",
+				value: "Run targeted tests",
+			},
+		];
+		await page.click(disclosure);
+		await waitForHitTarget(page, ['[data-workflow-child="child"]']);
+		await page.waitForSelector('[data-workflow-child="child"]', { visible: true });
+		await page.click('[data-workflow-child="child"]', { button: "right" });
+		await page.waitForSelector('[data-context-menu-item="duties"]');
+		for (const action of ["worktree", "connect", "rename", "archive", "pin"])
+			expect(await page.$(`[data-context-menu-item="${action}"]`)).not.toBeNull();
+		await page.click('[data-context-menu-item="duties"]');
+		await chooseWorkflowOption(page, "Add a preset duty", "Explicit review");
+		await chooseWorkflowOption(page, "Add a preset duty", "Testing guide");
 		await locate(page, "Save", true).click();
-		await locate(page, "Preview again", true).wait();
-		expect(current.edges.filter(({ id }) => id.startsWith("target-"))).toEqual(before);
-		expect(await page.$eval('[role="dialog"] fieldset textarea', (area) => area.value)).toBe(
-			"Edited outgoing draft",
-		);
-		expect(edgeSaves()).toHaveLength(1);
-		await locate(page, "Preview again", true).click();
-		await page.locator('::-p-text("Reply with the new report")').wait();
-		await locate(page, "Fill draft and replace marked directions", true).click();
-		await locate(page, "Save", true).click();
-		await locate(page, "Clone to another pair", true).wait();
-		expect(current.edges.find(({ id }) => id === "target-in")).toEqual(
-			before.find(({ id }) => id === "target-in"),
-		);
-		expect(current.edges.find(({ id }) => id === "target-out")).toMatchObject({
-			typeId: null,
-			prompt: "Reply with the new report",
+		await page.waitForSelector('[role="dialog"]', { hidden: true });
+		expect(duties).toEqual({
+			revision: 1,
+			duties: [
+				{ name: "Explicit review", text: "Only review changes" },
+				{ name: "Testing guide", text: "Run targeted tests" },
+			],
 		});
-	}, cloneFixtureGraph(false));
+	});
 }, 20_000);

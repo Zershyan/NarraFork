@@ -163,7 +163,7 @@ import {
 	exitNarratorPlanMode,
 	prepareNarratorPlanMode,
 } from "../narrator-plan-mode";
-import { taskSectionFor } from "../narrator-prompt";
+import { taskSectionFor, withPrivateBehaviorFence } from "../narrator-prompt";
 import {
 	getContextOverflowFailureError,
 	getFirstTokenTimeoutMs,
@@ -267,7 +267,12 @@ import {
 	registerNarratorLoop,
 	waitForRestartBeforeFailure,
 } from "../update-coordinator";
-import { hasWorkflowDispatchSource, recordCompletedWorkflowTurn } from "../workflow-dispatch";
+import {
+	hasWorkflowDispatchSource,
+	recordCompletedWorkflowTurn,
+	recordWorkflowGitPush,
+	sendBeforeWorkflowContinuation,
+} from "../workflow-dispatch";
 import {
 	boundedWorkflowText,
 	isNaturallyCompletedWorkflowPass,
@@ -275,6 +280,8 @@ import {
 	WORKFLOW_TURN_INPUTS,
 	workflowTurnHistoryInputs,
 } from "../workflow-dispatch-provenance";
+import type { CompletedWorkflowTurn } from "../workflow-dispatch-store";
+import { readWorkflowBehaviorFence } from "../workflow-fence";
 import { trackCommunicationWork } from "./async-work";
 import { autoForcedSwitchTarget, MAX_AUTO_SWITCHES_PER_RUN } from "./auto-forced-switch";
 import { type CheckpointStop, isCheckpointStop } from "./checkpoint-stop";
@@ -499,6 +506,16 @@ export async function runAgentLoopUnlocked(
 	let workflowRecovering = run?.recovered === true;
 	const workflowRoundInput = new Map<string, AgentInputPart>();
 	let workflowInputOverflow = false;
+	let workflowCarriedInput: AgentInputPart[] = [];
+	let workflowEnd: CompletedWorkflowTurn | undefined;
+	const workflowEvidenceInputs = () => [
+		...new Map(
+			[...workflowCarriedInput, ...workflowRoundInput.values()].map((part) => [
+				part.messageId,
+				part,
+			]),
+		).values(),
+	];
 	const rememberWorkflowInputs = (parts: readonly AgentInputPart[]) => {
 		for (const part of parts) {
 			if (!part.messageId || workflowRoundInput.has(part.messageId)) continue;
@@ -899,6 +916,7 @@ export async function runAgentLoopUnlocked(
 			pendingBufferedDelivery = undefined;
 			if (workflowSource) {
 				clearWorkflowInputs();
+				workflowCarriedInput = [];
 				workflowRecovering = false;
 				rememberWorkflowInputs([{ messageId: userMsg.id, text: effectiveBufferedText }]);
 			}
@@ -1515,8 +1533,22 @@ export async function runAgentLoopUnlocked(
 							.join("\n\n"),
 					},
 				);
+				let workflowFence: string | undefined;
+				if (workflowSource && !currentOAuth) {
+					try {
+						workflowFence = readWorkflowBehaviorFence(
+							narratorId,
+							active._currentUserId,
+							locale,
+							!active._disabledTools?.has("Send") && isRuntimeToolAllowed(runtimePolicy, "Send"),
+						);
+					} catch {
+						logger.warn("无法读取工作流行为护栏", { narratorId });
+					}
+				}
 				return {
 					...built,
+					workflowFence,
 					compactMessageId,
 					summaryChars: built.usedCompactSummary ? (current.contextSummary?.length ?? 0) : 0,
 				};
@@ -1754,6 +1786,39 @@ export async function runAgentLoopUnlocked(
 				| undefined;
 
 			let workflowAssistantId: string | undefined;
+			let workflowProgress: { id: string; text: string } | undefined;
+			const canReportWorkflow = () =>
+				workflowSource &&
+				!workflowRecovering &&
+				!workflowInputOverflow &&
+				!oauthRuntime &&
+				(!config.defaultDeviceId || config.defaultDeviceId === LOCAL_DEVICE_ID) &&
+				!active._disabledTools?.has("Send") &&
+				isRuntimeToolAllowed(runtimePolicy, "Send") &&
+				active.alive &&
+				owner.isCurrent() &&
+				!config.signal.aborted;
+			const workflowTurn = (
+				assistantId: string,
+				output: string,
+			): CompletedWorkflowTurn | undefined => {
+				const actorId = active._currentUserId;
+				if (!actorId || !output.trim() || !canReportWorkflow()) return;
+				return {
+					assistantId,
+					narratorId,
+					actorId,
+					locale,
+					input: workflowEvidenceInputs(),
+					output,
+					hasFreshInput: workflowRoundInput.size > 0,
+				};
+			};
+			const sendBeforeContinuation = async (turn: CompletedWorkflowTurn | undefined) => {
+				if (!turn) return;
+				workflowCarriedInput = turn.input.filter((part) => part.mailboxOrigin === "workflow");
+				await sendBeforeWorkflowContinuation(turn, config.signal);
+			};
 			const hooks: EventHooks = {
 				onTitleCheck: async (_savedId) => {
 					if (hasPostgresRuntime()) {
@@ -1919,6 +1984,8 @@ export async function runAgentLoopUnlocked(
 				},
 				onAssistantMessageFinalized: (saved) => {
 					if (workflowSource) workflowAssistantId = saved && !saved.hasTools ? saved.id : undefined;
+					if (workflowSource && saved?.text.trim())
+						workflowProgress = { id: saved.id, text: boundedWorkflowText(saved.text) };
 					return runDeferredPlanApproval(active);
 				},
 				onClearCompactSummary: async () => {
@@ -2095,7 +2162,23 @@ export async function runAgentLoopUnlocked(
 								});
 							}
 						: undefined,
-				systemPrompt: active.systemPrompt ?? undefined,
+				systemPrompt: withPrivateBehaviorFence(active.systemPrompt, prefixPrompt.workflowFence),
+				recordGitPush: workflowSource
+					? (evidence, cwd, toolUseId) => {
+							const actorId = active._currentUserId;
+							if (actorId && canReportWorkflow())
+								recordWorkflowGitPush({
+									kind: "gitPushed",
+									receiptId: toolUseId,
+									checkoutPath: cwd,
+									narratorId,
+									actorId,
+									locale,
+									input: workflowEvidenceInputs(),
+									output: evidence,
+								});
+						}
+					: undefined,
 				onToolsCharacters: (toolsChars) => storeRuntimeCharacters({ toolsChars }),
 				freezeContextComposition: (counts, requestId, startedAt, signal) =>
 					freezeNarratorContextComposition(
@@ -2838,31 +2921,12 @@ export async function runAgentLoopUnlocked(
 				await finalizeInterruptedRun(active, narratorId, partialId);
 				break;
 			}
-			// 记录每个自然结束的真实回复，早于同一运行采纳下一条排队输入。
+			const workflowReply =
+				workflowAssistantId && isNaturallyCompletedWorkflowPass(result)
+					? workflowTurn(workflowAssistantId, result.finalText)
+					: undefined;
 			if (workflowSource && result.completedNaturally) {
-				if (
-					workflowAssistantId &&
-					actingUserId &&
-					!workflowRecovering &&
-					!workflowInputOverflow &&
-					workflowRoundInput.size &&
-					!oauthRuntime &&
-					(!config.defaultDeviceId || config.defaultDeviceId === LOCAL_DEVICE_ID) &&
-					!active._disabledTools?.has("Send") &&
-					isRuntimeToolAllowed(runtimePolicy, "Send") &&
-					active.alive &&
-					owner.isCurrent() &&
-					!config.signal.aborted &&
-					isNaturallyCompletedWorkflowPass(result)
-				)
-					recordCompletedWorkflowTurn({
-						assistantId: workflowAssistantId,
-						narratorId,
-						actorId: actingUserId,
-						locale,
-						input: [...workflowRoundInput.values()],
-						output: result.finalText,
-					});
+				if (workflowReply) recordCompletedWorkflowTurn(workflowReply);
 				clearWorkflowInputs();
 			}
 			runState.recovery.overflowRetries = resetContextOverflowRetriesAfterProgress(
@@ -3224,6 +3288,9 @@ export async function runAgentLoopUnlocked(
 			if (result.maxTurnsExceeded && active.alive && !runState.hadError) {
 				const continuationPrompt = await continueForSpec("maxTurns", false);
 				if (continuationPrompt) {
+					await sendBeforeContinuation(
+						workflowProgress ? workflowTurn(workflowProgress.id, workflowProgress.text) : undefined,
+					);
 					await narratorService.updateStatus(narratorId, "working");
 					runState.input.media = undefined;
 					runState.input.text = "";
@@ -3607,6 +3674,7 @@ export async function runAgentLoopUnlocked(
 			// [continuation-source: spec-continuation]
 			const continuationPrompt = await continueForSpec("spec", runState.hadError);
 			if (continuationPrompt) {
+				await sendBeforeContinuation(workflowReply);
 				await narratorService.updateStatus(narratorId, "working");
 				// The continuation prompt was persisted as a system message; the next
 				// provider call only needs an empty turn to advance the conversation.
@@ -3668,6 +3736,7 @@ export async function runAgentLoopUnlocked(
 						{ substatus: ["unread"] },
 					);
 				}
+				if (workflowReply) workflowEnd = { ...workflowReply, kind: "sessionEnded" };
 				if (turnEndNote) await deliverOutlineTurnEndNote(active, turnEndNote);
 				// The run finalizer commits its terminal before the public idle write.
 			}
@@ -4032,10 +4101,20 @@ export async function runAgentLoopUnlocked(
 		finalText = `Payment required: ${runState.lastPass.paymentRequired.message}`;
 	if (runState.hadError && !aborted)
 		db.update(narrators).set({ lastStopReason: "error" }).where(eq(narrators.id, narratorId)).run();
+	if (
+		!run &&
+		workflowEnd &&
+		!aborted &&
+		!runState.hadError &&
+		!(await workPendingAtEnd().catch(() => true))
+	) {
+		recordCompletedWorkflowTurn(workflowEnd);
+	}
 	return {
 		started: true,
 		allowInboxWake: !runState.hadError && !aborted,
 		separateHumanInput,
+		...(run && workflowEnd && !aborted && !runState.hadError ? { workflowEnd } : {}),
 		terminalStatus,
 		finalText,
 		hasError: runState.hadError,

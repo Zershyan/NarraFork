@@ -25,6 +25,7 @@ import {
 import { worktreeLock } from "../lib/async-mutex";
 import { AppError, GitAuthError, GitError, UnbornHeadError, ValidationError } from "../lib/errors";
 import type { GitIdentityEnv } from "../lib/git-identity";
+import { gitPushEvidence } from "../lib/git-push-proof";
 import { logger } from "../lib/logger";
 import { envWithAmbientProxy } from "../lib/net/proxy-env";
 import { DEV_NULL } from "../lib/platform";
@@ -1647,7 +1648,7 @@ export const gitService = {
 	async push(
 		worktreePath: string,
 		options: { remote?: string; setUpstream?: boolean } = {},
-	): Promise<void> {
+	): Promise<string | undefined> {
 		return withWorktreeLock(worktreePath, async () => {
 			const head = await execRead(
 				["symbolic-ref", "--quiet", "--short", "HEAD"],
@@ -1668,6 +1669,7 @@ export const gitService = {
 			args.push(remote, `refs/heads/${branch}:refs/heads/${dest}`);
 			const result = await exec(args, worktreePath, { network: true, silent: true });
 			if (result.exitCode !== 0) throw gitNetworkFailure("git push failed", result);
+			return result.truncated ? undefined : gitPushEvidence(result.stdout);
 		});
 	},
 

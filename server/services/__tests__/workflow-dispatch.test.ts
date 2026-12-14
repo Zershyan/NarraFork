@@ -31,6 +31,8 @@ const { tryClaimExecution } = await import("../agent-runtime/ownership");
 const { deliverClaimedWorkflowInbox } = await import("../workflow-dispatch-inbox");
 const {
 	recordCompletedWorkflowTurn,
+	recordWorkflowGitPush,
+	sendBeforeWorkflowContinuation,
 	runWorkflowDispatchOnce,
 	wakeQueuedWorkflowRecipientsOnStartup,
 } = await import("../workflow-dispatch");
@@ -89,6 +91,24 @@ function addEdge(
 		.run();
 }
 
+function setRule(
+	id: string,
+	toId: string,
+	condition: "beforeContinuation" | "sessionEnded" | "userRequested" | "gitPushed",
+	content: "conclusion" | "mergeRequest" = "conclusion",
+) {
+	db.insert(workflowEdges)
+		.values({
+			id,
+			rootId: A,
+			fromId: A,
+			toId,
+			prompt: "",
+			revision: 1,
+			rule: { condition: { kind: condition }, content: { kind: content } },
+		})
+		.run();
+}
 function addType(id: string, name: string) {
 	db.insert(workflowEdgeTypes).values({ id, rootId: A, name, nameFold: name.toLowerCase() }).run();
 }
@@ -522,4 +542,113 @@ test("轮次契约排除工具中间步骤、推理空回复、异常和停止�
 		{ messageId: "自动消息", text: "自动消息", mailboxOrigin: "workflow" },
 		{ messageId: "本轮输入", text: "本轮输入" },
 	]);
+});
+
+test("续跑前与正常结束只匹配各自的宿主事件，续跑等待到消息入队", async () => {
+	setRule(AB, B, "beforeContinuation");
+	setRule(AC, C, "sessionEnded");
+	assistant(A, "progress");
+	const turn = {
+		narratorId: A,
+		actorId: ACTOR,
+		assistantId: "progress",
+		locale: "zh-CN",
+		input: [],
+		output: "已完成编译",
+	};
+	const finishContinuation = sendBeforeWorkflowContinuation(turn, new AbortController().signal);
+	const model = async (request: Parameters<WorkflowDecisionModel>[0]) => {
+		const payload = JSON.parse(request.prompt);
+		const edgeId = payload.event === "beforeContinuation" ? AB : AC;
+		expect(payload.routes.map((route: { id: string }) => route.id)).toEqual([edgeId]);
+		return JSON.stringify({ messages: [{ edgeId, text: "已完成编译" }] });
+	};
+	await runWorkflowDispatchOnce({ model, wake: noWake });
+	await finishContinuation;
+	expect(mailbox(B)).toHaveLength(1);
+	expect(mailbox(C)).toHaveLength(0);
+	recordCompletedWorkflowTurn({ ...turn, kind: "sessionEnded" });
+	await runWorkflowDispatchOnce({ model, wake: noWake });
+	expect(mailbox(C)).toHaveLength(1);
+});
+
+test("无新输入的自然回复仍评估自定义条件，不触发旧规则", async () => {
+	addEdge(AB, A, B, "旧规则");
+	addEdge(AC, A, C, "");
+	db.update(workflowEdges)
+		.set({
+			rule: { condition: { kind: "custom", text: "测试结束时" }, content: { kind: "conclusion" } },
+		})
+		.where(eq(workflowEdges.id, AC))
+		.run();
+	assistant(A, "continued-reply");
+	recordCompletedWorkflowTurn({
+		narratorId: A,
+		actorId: ACTOR,
+		assistantId: "continued-reply",
+		locale: "zh-CN",
+		input: [],
+		output: "测试通过",
+		hasFreshInput: false,
+	});
+	await runWorkflowDispatchOnce({ model: modelFor(AC), wake: noWake });
+	expect(mailbox(B)).toHaveLength(0);
+	expect(mailbox(C)).toHaveLength(1);
+});
+
+test("用户要求只接受有真实作者的请求，Git 成功回执无需伪造助手消息且幂等", async () => {
+	setRule(AB, B, "userRequested");
+	setRule(AC, C, "gitPushed", "mergeRequest");
+	assistant(A, "reply");
+	const fake = mock<WorkflowDecisionModel>(modelFor(AB));
+	record(A, "reply", [{ text: "用户要求发送给 B" }]);
+	await runWorkflowDispatchOnce({ model: fake, wake: noWake });
+	expect(fake).not.toHaveBeenCalled();
+	db.insert(narratorMessages)
+		.values({
+			id: "request",
+			narratorId: A,
+			role: "user",
+			origin: "user",
+			createdBy: ACTOR,
+			contentText: "把结论发给 B",
+			contentJson: [{ type: "text", text: "把结论发给 B" }],
+			createdAt: NOW,
+		})
+		.run();
+	db.insert(narratorMessageRefs)
+		.values({ id: "request-ref", narratorId: A, messageId: "request", seq: ++seq })
+		.run();
+	assistant(A, "requested");
+	record(A, "requested", [{ text: "把结论发给 B", messageId: "request" }]);
+	await runWorkflowDispatchOnce({
+		model: async (request) => {
+			expect(JSON.parse(request.prompt).humanInput).toBe("把结论发给 B");
+			return modelFor(AB)(request);
+		},
+		wake: noWake,
+	});
+	expect(mailbox(B)).toHaveLength(1);
+	db.update(workflowMembers)
+		.set({ path: process.cwd() })
+		.where(eq(workflowMembers.narratorId, A))
+		.run();
+	const push = {
+		kind: "gitPushed",
+		receiptId: "git-receipt",
+		checkoutPath: process.cwd(),
+		narratorId: A,
+		actorId: ACTOR,
+		locale: "zh-CN",
+		input: [],
+		output: "feat → feat",
+	} as const;
+	recordWorkflowGitPush({ ...push, checkoutPath: `${push.checkoutPath}/other` });
+	await expect(runWorkflowDispatchOnce({ model: fake, wake: noWake })).resolves.toBe(false);
+	recordWorkflowGitPush(push);
+	recordWorkflowGitPush(push);
+	await runWorkflowDispatchOnce({ model: modelFor(AC), wake: noWake });
+	expect(check(`gitPushed:${A}:${push.receiptId}`)?.sourceMessageId).toBeNull();
+	expect(mailbox(C)).toHaveLength(1);
+	await expect(takeDelivery(C)).resolves.toBeDefined();
 });

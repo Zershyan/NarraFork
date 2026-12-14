@@ -117,6 +117,7 @@ export interface ToolContext {
 	recheckAuthorization?: () => Promise<void>;
 	/** Trusted synchronous policy fence; invoke after awaits, immediately before a deferred side effect. */
 	assertFinalExecutionPermission?: () => void;
+	recordGitPush?: (evidence: string, cwd: string, toolUseId: string) => void;
 	narratorId: string;
 	cwd: string;
 	signal: AbortSignal;
@@ -1053,6 +1054,7 @@ export interface AgentConfig {
 	signal: AbortSignal;
 	/** Resolved by server runtime assembly; DB authorization remains the final authority. */
 	runtimePolicy?: RuntimePolicy;
+	recordGitPush?: ToolContext["recordGitPush"];
 	/**
 	 * Where this session's tasks live (`services/task-source`), resolved once per pass. Under
 	 * `outline` every tool route to `spec://` answers with a hint to use the outline tools

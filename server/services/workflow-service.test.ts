@@ -31,7 +31,12 @@ import {
 	readWorkflowRepository,
 	validateWorkflowGitUrl,
 } from "./workflow-git";
-import { mutateWorkflowGraph, readWorkflowGraph, readWorkflowNavigation } from "./workflow-graph";
+import {
+	changeWorkflowNavigation,
+	mutateWorkflowGraph,
+	readWorkflowGraph,
+	readWorkflowNavigation,
+} from "./workflow-graph";
 import {
 	claimWorkflowOperation,
 	failWorkflowOperation,
@@ -44,6 +49,12 @@ import {
 	readWorkflowBranches,
 	refreshWorkflow,
 } from "./workflow-service";
+import {
+	changeWorkflowDuties,
+	readWorkflowDuties,
+	readWorkflowPresets,
+	saveWorkflowPreset,
+} from "./workflow-settings";
 import {
 	changeWorkflowSummary,
 	readWorkflowSummary,
@@ -877,4 +888,73 @@ describe("工作流 Git 生命周期", () => {
 		expect(await listCommunicationTargets(root.id)).toEqual([]);
 		expect(await readWorkflowRepository(repoPath, signal())).not.toBeNull();
 	}, 45_000);
+});
+
+test("个人子工作树排序置顶、预设范围和职责版本相互独立", async () => {
+	const root = await createWorkflow({ cwd: repoPath, requestId: generateId() }, actor, signal());
+	const duties = [
+		{ name: "审阅", text: "验证边界和回归" },
+		{ name: "测试", text: "运行定向回归" },
+	];
+	const a = await addWorkflowWorktree(
+		root.id,
+		{ requestId: generateId(), branch: "alpha", duties },
+		actor,
+		signal(),
+	);
+	const b = await addWorkflowWorktree(
+		root.id,
+		{ requestId: generateId(), branch: "beta", sourceId: a.createdId, inheritPrompt: true },
+		actor,
+		signal(),
+	);
+	expect(readWorkflowDuties(root.id, a.createdId, actor)).toEqual({ revision: 0, duties });
+	expect(readWorkflowDuties(root.id, b.createdId, actor).duties).toEqual([]);
+	const next = changeWorkflowNavigation(root.id, actor, {
+		kind: "move",
+		expectedRevision: 0,
+		childId: b.createdId,
+		beforeId: a.createdId,
+	});
+	expect(next.children.map(({ id }) => id)).toEqual([b.createdId, a.createdId]);
+	const pin = { kind: "pin", childId: a.createdId, pinned: true } as const;
+	expect(() => changeWorkflowNavigation(root.id, actor, { ...pin, expectedRevision: 0 })).toThrow();
+	changeWorkflowNavigation(root.id, actor, { ...pin, expectedRevision: 1 });
+	expect(readWorkflowNavigation([root.id], actor)[0].children[0]).toMatchObject({
+		id: a.createdId,
+		pinned: true,
+	});
+	const other = { userId: generateId(), isAdmin: true };
+	db.insert(users)
+		.values({
+			id: other.userId,
+			username: other.userId,
+			role: "admin",
+			passwordHash: "fixture",
+			createdAt: new Date().toISOString(),
+		})
+		.run();
+	expect(readWorkflowNavigation([root.id], other)[0].children.every(({ pinned }) => !pinned)).toBe(
+		true,
+	);
+	saveWorkflowPreset(root.id, actor, {
+		kind: "duty",
+		scope: "global",
+		name: "私人",
+		value: "自己可用",
+	});
+	saveWorkflowPreset(root.id, actor, {
+		kind: "duty",
+		scope: "workflow",
+		name: "共享",
+		value: "同流可用",
+	});
+	expect(readWorkflowPresets(root.id, actor)).toHaveLength(2);
+	expect(readWorkflowPresets(root.id, other)).toMatchObject([{ scope: "workflow", name: "共享" }]);
+	expect(
+		changeWorkflowDuties(root.id, a.createdId, actor, { expectedRevision: 0, duties: [] }),
+	).toEqual({ revision: 1, duties: [] });
+	expect(() =>
+		changeWorkflowDuties(root.id, a.createdId, actor, { expectedRevision: 0, duties }),
+	).toThrow();
 });

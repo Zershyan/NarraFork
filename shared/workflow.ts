@@ -15,6 +15,9 @@ export const WORKFLOW_LIMITS = {
 	message: 4000,
 	hops: 12,
 	navigationRoots: 64,
+	duties: 8,
+	ruleTextBytes: 2000,
+	presetsPerKind: 24,
 } as const;
 
 const reservedWorktreeDevice = /^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³])$/iu;
@@ -46,6 +49,7 @@ export interface WorkflowNode {
 	role: WorkflowMembership["role"];
 	available: boolean;
 	canRename: boolean;
+	canEdit?: boolean;
 	x: number;
 	y: number;
 }
@@ -61,6 +65,7 @@ export interface WorkflowEdge {
 	toId: string;
 	typeId: string | null;
 	prompt: string;
+	rule?: WorkflowSendRule;
 	revision: number;
 }
 
@@ -91,13 +96,55 @@ export interface WorkflowGraph {
 	}>;
 }
 
-export type WorkflowNavigationChild = Pick<WorkflowNode, "id" | "title" | "status">;
+export type WorkflowNavigationChild = Pick<WorkflowNode, "id" | "title" | "status"> & {
+	pinned?: boolean;
+};
 
 export interface WorkflowNavigationRoot {
 	id: string;
 	canWrite: boolean;
+	orderRevision?: number;
 	children: WorkflowNavigationChild[];
 }
+
+export type WorkflowNavigationMutation = { expectedRevision: number; childId: string } & (
+	| { kind: "move"; beforeId: string | null }
+	| { kind: "pin"; pinned: boolean }
+);
+
+export const workflowConditionPresets = [
+	"beforeContinuation",
+	"sessionEnded",
+	"userRequested",
+	"gitPushed",
+] as const;
+export const workflowContentPresets = ["conclusion", "mergeRequest"] as const;
+
+type WorkflowCustomText = { kind: "custom"; text: string };
+export type WorkflowSendCondition =
+	| { kind: (typeof workflowConditionPresets)[number] }
+	| WorkflowCustomText;
+export type WorkflowSendContent =
+	| { kind: (typeof workflowContentPresets)[number] }
+	| WorkflowCustomText;
+export interface WorkflowSendRule {
+	condition: WorkflowSendCondition;
+	content: WorkflowSendContent;
+}
+
+export type WorkflowDuty = { name: string; text: string };
+export type WorkflowDutySettings = { revision: number; duties: WorkflowDuty[] };
+export type WorkflowPresetScope = "workflow" | "global";
+type WorkflowPresetValue =
+	| { kind: "condition"; value: WorkflowSendCondition }
+	| { kind: "content"; value: WorkflowSendContent }
+	| { kind: "duty"; value: string };
+export type WorkflowPresetInput = WorkflowPresetValue & {
+	name: string;
+	scope: WorkflowPresetScope;
+};
+export type WorkflowPreset = WorkflowPresetInput & { id: string };
+export type WorkflowDispatchEvent = "reply" | "beforeContinuation" | "sessionEnded" | "gitPushed";
 
 export type WorkflowDirectoryState =
 	| "empty"
@@ -158,6 +205,7 @@ export interface WorkflowWorktreeInput {
 	inheritModel?: boolean;
 	inheritPrompt?: boolean;
 	position?: { x: number; y: number };
+	duties?: WorkflowDuty[];
 }
 
 export type WorkflowWorktreeResult = WorkflowGraph & { createdId: string };
@@ -181,6 +229,7 @@ export interface WorkflowEdgeInput {
 	toId: string;
 	typeId: string | null;
 	prompt: string;
+	rule?: WorkflowSendRule;
 }
 
 export type WorkflowGraphMutation =

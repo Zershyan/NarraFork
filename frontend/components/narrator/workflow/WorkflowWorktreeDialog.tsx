@@ -33,6 +33,12 @@ import { describeApiError } from "../../../lib/api-error";
 import { FOLLOW_DEFAULT_MODEL } from "../../../lib/constants";
 import type { RecentTabsScope } from "../../../lib/recent-tabs-owner";
 import { type WorkflowPosition, workflowRequestId } from "../../../lib/workflow-ui";
+import {
+	validWorkflowDuties,
+	type WorkflowDutyDraft,
+	WorkflowDutyFields,
+	workflowDutiesInput,
+} from "./WorkflowDuties";
 
 type Context = NonNullable<WorkflowWorktreeInput["inheritContext"]>;
 const contextValues: Context[] = ["fresh", "compressed", "full"];
@@ -74,6 +80,7 @@ export function WorkflowWorktreeDialog({
 	const [worktreeName, setWorktreeName] = useState("");
 	const [title, setTitle] = useState("");
 	const [advanced, setAdvanced] = useState(false);
+	const [duties, setDuties] = useState<WorkflowDutyDraft[]>([]);
 	const advancedId = useId();
 	const [inheritContext, setInheritContext] = useState<Context>("fresh");
 	const [inheritModel, setInheritModel] = useState(false);
@@ -131,12 +138,14 @@ export function WorkflowWorktreeDialog({
 		inheritContext,
 		inheritModel,
 		inheritPrompt,
+		...(duties.length ? { duties: workflowDutiesInput(duties) } : {}),
 		...(!inheritModel && { model }),
 	};
 	const retryingRequest = action.isError && request.current?.signature === JSON.stringify(fields);
 	const valid =
 		branchValid &&
 		(selectionValid || retryingRequest) &&
+		validWorkflowDuties(duties) &&
 		!nameError &&
 		cleanTitle.length <= WORKFLOW_LIMITS.title;
 	const branchPicker = {
@@ -313,6 +322,13 @@ export function WorkflowWorktreeDialog({
 							value={title}
 							onChange={(event) => setTitle(event.currentTarget.value)}
 							maxLength={WORKFLOW_LIMITS.title}
+							disabled={action.isPending}
+						/>
+						<WorkflowDutyFields
+							rootId={rootId}
+							scope={scope}
+							duties={duties}
+							onChange={setDuties}
 							disabled={action.isPending}
 						/>
 					</Stack>

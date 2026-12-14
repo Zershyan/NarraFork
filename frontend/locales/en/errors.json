@@ -15,6 +15,7 @@
 	"WORKFLOW_INVALID_GIT_URL": "Use an HTTPS or SSH Git URL without embedded credentials.",
 	"WORKFLOW_INVALID_WORKTREE_NAME": "Enter a single directory name under .worktree, not a path or a reserved name.",
 	"WORKFLOW_LIMIT": "The workflow has reached a capacity limit.",
+	"WORKFLOW_PRESET_EXISTS": "A preset with that name already exists in this scope.",
 	"WORKFLOW_MANAGED": "Manage this session's working directory from the workflow.",
 	"WORKFLOW_MEMBER_INACTIVE": "This operation is not available in the member's current state.",
 	"WORKFLOW_OPERATION_UNKNOWN": "The outcome is uncertain. Refresh and retry the same operation; do not start another one.",

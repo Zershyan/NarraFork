@@ -568,6 +568,7 @@ function afterRunRelease(id: string, active: ActiveNarrator | undefined, allowIn
 }
 
 interface RunOutcome {
+	workflowEnd?: import("./input").RuntimeRunOutcome["workflowEnd"];
 	terminalStatus?: import("./input").RuntimeTerminalStatus;
 	finalText?: string;
 	hasError?: boolean;
@@ -614,6 +615,13 @@ async function finishRun(id: string, run: RunControl, outcome: RunOutcome): Prom
 		historyPlacement: run.historyPlacement,
 		expectedLogicalRunId: run.logicalRunId,
 	});
+	if (outcome.workflowEnd && !interrupted && !hasError && !run.cancel.signal.aborted) {
+		const { hasPendingSessionWake } = await import("./pending-wake");
+		if (!(await hasPendingSessionWake(id).catch(() => true)) && !run.cancel.signal.aborted) {
+			const { recordCompletedWorkflowTurn } = await import("../workflow-dispatch");
+			recordCompletedWorkflowTurn(outcome.workflowEnd);
+		}
+	}
 	void import("../subagent-resources").then(({ releaseSubagentBrowsersAtRunEnd }) =>
 		releaseSubagentBrowsersAtRunEnd(id, { stopped, run }),
 	);

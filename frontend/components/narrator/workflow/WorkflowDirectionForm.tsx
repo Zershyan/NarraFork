@@ -8,10 +8,18 @@ import {
 	Switch,
 	Text,
 	Textarea,
-	TextInput,
 } from "@mantine/core";
-import { WORKFLOW_LIMITS, type WorkflowGraph, type WorkflowNode } from "@shared/workflow";
-import { useMemo, useState } from "react";
+import {
+	WORKFLOW_LIMITS,
+	type WorkflowGraph,
+	type WorkflowNode,
+	type WorkflowSendCondition,
+	type WorkflowSendContent,
+	type WorkflowSendRule,
+	workflowConditionPresets,
+	workflowContentPresets,
+} from "@shared/workflow";
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useWorkflowAction } from "../../../hooks/useWorkflow";
 import { ApiError } from "../../../lib/api/client";
@@ -21,121 +29,71 @@ import {
 	isWorkflowConnectionMember,
 	type WorkflowDirectionDraft,
 	type WorkflowDirectionDrafts,
-	type WorkflowSessionPair,
 	workflowDirectionDraft,
 	workflowDirections,
 	workflowPairEdges,
 	workflowPairVersion,
-	workflowPromptChoices,
 } from "../../../lib/workflow-ui";
-import { WorkflowPromptPicker } from "./WorkflowPromptPicker";
+import {
+	useWorkflowPresets,
+	validWorkflowText,
+	type WorkflowPresetLibrary,
+	WorkflowPresetSave,
+	workflowPresetGroups,
+} from "./WorkflowPresets";
 
-type RuleVersion = { revision: number; pair: string };
+const conditions = workflowConditionPresets.map((kind) => ({ kind }));
+const contents = workflowContentPresets.map((kind) => ({ kind }));
 
-export type WorkflowCloneSeed = {
-	values: WorkflowDirectionDrafts;
-	version: RuleVersion;
-	source: WorkflowSessionPair;
-	sourceVersion: string;
-};
-
-type DirectionMember = Pick<WorkflowNode, "id" | "title" | "available" | "status">;
-
-const untyped = "__untyped__";
+function validChoice(value: WorkflowSendCondition | WorkflowSendContent | undefined) {
+	return !!value && (value.kind !== "custom" || validWorkflowText(value.text));
+}
 
 export function WorkflowDirectionForm({
 	first,
 	second,
 	graph,
 	scope,
-	startOutgoing = false,
-	clone,
+	startOutgoing,
 	onBusy,
 	onCancel,
 	onSaved,
 }: {
-	first: DirectionMember;
-	second: DirectionMember;
+	first: WorkflowNode;
+	second: WorkflowNode;
 	graph: WorkflowGraph;
 	scope: RecentTabsScope;
-	startOutgoing?: boolean;
-	clone?: WorkflowCloneSeed & { onRepreview: () => void };
+	startOutgoing: boolean;
 	onBusy: (busy: boolean) => void;
 	onCancel: () => void;
 	onSaved: () => void;
 }) {
 	const { t } = useTranslation("narrators");
 	const action = useWorkflowAction(graph.rootId, scope);
-	const currentEdges = workflowPairEdges(graph.edges, first.id, second.id);
-	const currentVersion = workflowPairVersion(graph.edges, first.id, second.id);
-	const [version, setVersion] = useState<RuleVersion>(
-		() =>
-			clone?.version ?? {
-				revision: graph.revision,
-				pair: currentVersion,
-			},
-	);
-	const [drafts, setDrafts] = useState<WorkflowDirectionDrafts>(
-		() =>
-			clone?.values ?? [
-				workflowDirectionDraft(currentEdges[0], startOutgoing),
-				workflowDirectionDraft(currentEdges[1]),
-			],
-	);
-	const [reuseIndex, setReuseIndex] = useState<0 | 1 | null>(null);
-	const untypedLabel = t("workflow.untyped");
-	const prompts = useMemo(
-		() =>
-			workflowPromptChoices(
-				{ nodes: graph.nodes, edges: graph.edges, types: graph.types },
-				untypedLabel,
-			),
-		[graph.nodes, graph.edges, graph.types, untypedLabel],
-	);
-	const matchesSource =
-		!clone ||
-		(workflowPairVersion(graph.edges, ...clone.source) === clone.sourceVersion &&
-			clone.source.every((id) =>
-				graph.nodes.some((node) => node.id === id && isWorkflowConnectionMember(node)),
-			));
-	const [newType, setNewType] = useState<{ index: 0 | 1; name: string } | null>(null);
+	const library = useWorkflowPresets(graph.rootId, scope);
+	const [outgoing, incoming] = workflowPairEdges(graph.edges, first.id, second.id);
+	const currentPair = workflowPairVersion(graph.edges, first.id, second.id);
+	const [version, setVersion] = useState({ revision: graph.revision, pair: currentPair });
 	const [conflict, setConflict] = useState(false);
+	const [drafts, setDrafts] = useState<WorkflowDirectionDrafts>(() => [
+		workflowDirectionDraft(outgoing, startOutgoing),
+		workflowDirectionDraft(incoming),
+	]);
 	const needsReload =
-		conflict ||
-		currentVersion !== version.pair ||
-		graph.revision !== version.revision ||
-		!matchesSource;
-	const targetAvailable = isWorkflowConnectionMember(first) && isWorkflowConnectionMember(second);
-	const canEdit = graph.canWrite && !action.isPending && (!clone || targetAvailable);
-	const valid = drafts.every((draft) => !draft.enabled || !!draft.prompt.trim());
-	const updateDraft = (index: 0 | 1, patch: Partial<WorkflowDirectionDraft>) =>
-		setDrafts((current) =>
-			index === 0
-				? [{ ...current[0], ...patch }, current[1]]
-				: [current[0], { ...current[1], ...patch }],
-		);
-
-	const addType = async () => {
-		const name = newType?.name.trim();
-		if (clone || !newType || !name || !canEdit || needsReload) return;
-		onBusy(true);
-		try {
-			const result = await action.mutateAsync({ kind: "patch", input: { kind: "addType", name } });
-			const fold = (value: string) => value.normalize("NFKC").toLowerCase();
-			const type = result.types.find((candidate) => fold(candidate.name) === fold(name));
-			if (type) updateDraft(newType.index, { typeId: type.id });
-			setNewType(null);
-			// 新建类型可推进图修订号，但不能覆盖此会话对已被另一个视图编辑的方向。
-			if (workflowPairVersion(result.edges, first.id, second.id) === version.pair)
-				setVersion({ revision: result.revision, pair: version.pair });
-		} catch {
-			// 行内显示 API 错误，未保存的规则保留。
-		} finally {
-			onBusy(false);
-		}
-	};
+		conflict || version.pair !== currentPair || version.revision !== graph.revision;
+	const disabled =
+		action.isPending ||
+		!graph.canWrite ||
+		!isWorkflowConnectionMember(first) ||
+		!isWorkflowConnectionMember(second);
+	const valid = drafts.every(
+		({ enabled, prompt, condition, content }) =>
+			!enabled || !!prompt || (validChoice(condition) && validChoice(content)),
+	);
+	const patch = (index: 0 | 1, next: Partial<WorkflowDirectionDraft>) =>
+		setDrafts(([a, b]) => (index === 0 ? [{ ...a, ...next }, b] : [a, { ...b, ...next }]));
 	const submit = async () => {
-		if (!canEdit || needsReload || !valid) return;
+		if (disabled || needsReload || !valid) return;
 		onBusy(true);
 		try {
 			await action.mutateAsync({
@@ -155,165 +113,100 @@ export function WorkflowDirectionForm({
 			onBusy(false);
 		}
 	};
-
 	return (
 		<Stack gap="sm">
-			<Text size="xs" c="dimmed">
-				{t("workflow.removeDirection")}
-			</Text>
-			{clone && !targetAvailable && (
-				<Alert color="yellow" role="alert">
-					{t("workflow.clone.targetUnavailable")}
-				</Alert>
+			{library.isError && (
+				<Button
+					type="button"
+					variant="subtle"
+					size="compact-xs"
+					onClick={() => void library.refetch()}
+				>
+					{t("workflow.presets.retry")}
+				</Button>
 			)}
-			{needsReload && (
-				<Alert color="yellow" role="alert">
-					<Group gap="xs">
-						<Text size="sm">{t(clone ? "workflow.clone.conflict" : "workflow.ruleConflict")}</Text>
-						<Button
-							size="compact-xs"
-							variant="light"
-							disabled={action.isPending}
-							onClick={() => {
-								if (clone) {
-									clone.onRepreview();
-									return;
-								}
-								setDrafts([
-									workflowDirectionDraft(currentEdges[0]),
-									workflowDirectionDraft(currentEdges[1]),
-								]);
-								setVersion({ revision: graph.revision, pair: currentVersion });
-								setConflict(false);
-								setReuseIndex(null);
-								setNewType(null);
-								action.reset();
-							}}
-						>
-							{t(clone ? "workflow.clone.repreview" : "workflow.reloadRules")}
-						</Button>
-					</Group>
-				</Alert>
-			)}
-			{([0, 1] as const).map((index) => {
+			{(
+				[
+					[0, first, second],
+					[1, second, first],
+				] as const
+			).map(([index, from, to]) => {
 				const draft = drafts[index];
-				const [from, to] = index === 0 ? [first, second] : [second, first];
 				return (
 					<Fieldset
-						key={index}
+						key={from.id}
 						legend={t("workflow.direction", { from: from.title, to: to.title })}
+						disabled={disabled}
 					>
 						<Stack gap="xs">
 							<Switch
 								label={t("workflow.directionEnabled")}
 								checked={draft.enabled}
-								disabled={!canEdit}
-								onChange={(event) => {
-									const enabled = event.currentTarget.checked;
-									if (!enabled && reuseIndex === index) setReuseIndex(null);
-									updateDraft(index, { enabled });
-								}}
+								onChange={(event) => patch(index, { enabled: event.currentTarget.checked })}
 							/>
-							{draft.enabled && (
+							{!draft.enabled ? null : draft.prompt ? (
+								<Alert title={t("workflow.legacyRule")}>
+									<Text size="sm" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+										{draft.prompt}
+									</Text>
+									<Button
+										type="button"
+										size="compact-sm"
+										mt="xs"
+										variant="light"
+										onClick={() => patch(index, { prompt: "", typeId: null })}
+									>
+										{t("workflow.replaceLegacyRule")}
+									</Button>
+								</Alert>
+							) : (
 								<>
-									<Group align="end" gap="xs" wrap="wrap">
-										<Select
-											style={{ flex: 1 }}
-											label={t("workflow.type")}
-											data={[
-												{ value: untyped, label: untypedLabel },
-												...graph.types.map((type) => ({ value: type.id, label: type.name })),
-											]}
-											value={draft.typeId ?? untyped}
-											onChange={(value) =>
-												updateDraft(index, { typeId: value === untyped ? null : value })
-											}
-											disabled={!canEdit}
-											allowDeselect={false}
-											comboboxProps={{ withinPortal: false }}
-										/>
-										{!clone && (
-											<Button
-												variant="light"
-												disabled={
-													!canEdit || needsReload || graph.types.length >= WORKFLOW_LIMITS.types
-												}
-												title={
-													graph.types.length >= WORKFLOW_LIMITS.types
-														? t("workflow.typeLimit")
-														: undefined
-												}
-												onClick={() => setNewType({ index, name: "" })}
-											>
-												{t("workflow.addType")}
-											</Button>
-										)}
-									</Group>
-									{newType?.index === index && (
-										<Group gap="xs" align="end" wrap="wrap">
-											<TextInput
-												style={{ flex: 1 }}
-												label={t("workflow.typeName")}
-												value={newType.name}
-												disabled={!canEdit}
-												onChange={(event) => setNewType({ index, name: event.currentTarget.value })}
-												maxLength={WORKFLOW_LIMITS.typeName}
-												onKeyDown={(event) => {
-													if (event.key === "Enter") void addType();
-												}}
-											/>
-											<Button
-												variant="light"
-												disabled={!canEdit || !newType.name.trim()}
-												onClick={() => void addType()}
-											>
-												{t("workflow.addType")}
-											</Button>
-											<Button variant="subtle" disabled={!canEdit} onClick={() => setNewType(null)}>
-												{t("common:cancel")}
-											</Button>
-										</Group>
-									)}
-									<Textarea
-										label={t("workflow.prompt")}
-										description={t("workflow.promptHint")}
-										value={draft.prompt}
-										disabled={!canEdit}
-										onChange={(event) => updateDraft(index, { prompt: event.currentTarget.value })}
-										maxLength={WORKFLOW_LIMITS.prompt}
-										minRows={3}
-										required
+									<RuleChoice
+										key={`condition:${version.revision}`}
+										kind="condition"
+										value={draft.condition}
+										library={library}
+										disabled={disabled}
+										builtin={conditions}
+										onChange={(condition) => patch(index, { condition })}
 									/>
-									<Group justify="flex-end">
-										<Button
-											variant="subtle"
-											size="compact-xs"
-											disabled={!canEdit}
-											aria-expanded={reuseIndex === index}
-											onClick={() => setReuseIndex((current) => (current === index ? null : index))}
-										>
-											{t("workflow.promptReuse.open")}
-										</Button>
-									</Group>
-									{reuseIndex === index && (
-										<WorkflowPromptPicker
-											choices={prompts}
-											disabled={!canEdit}
-											onClose={() => setReuseIndex(null)}
-											onApply={(prompt) => {
-												updateDraft(index, { prompt });
-												setReuseIndex(null);
-											}}
-										/>
-									)}
+									<RuleChoice
+										key={`content:${version.revision}`}
+										kind="content"
+										value={draft.content}
+										library={library}
+										disabled={disabled}
+										builtin={contents}
+										onChange={(content) => patch(index, { content })}
+									/>
 								</>
 							)}
 						</Stack>
 					</Fieldset>
 				);
 			})}
-			{action.error && !conflict && (
-				<Alert color="red" role="alert" title={t("workflow.actionFailed")}>
+			{needsReload && (
+				<Alert color="yellow" role="status">
+					{t("workflow.ruleConflict")}
+					<Button
+						type="button"
+						variant="subtle"
+						onClick={() => {
+							setDrafts([
+								workflowDirectionDraft(outgoing, startOutgoing),
+								workflowDirectionDraft(incoming),
+							]);
+							setVersion({ revision: graph.revision, pair: currentPair });
+							setConflict(false);
+							action.reset();
+						}}
+					>
+						{t("workflow.reloadRules")}
+					</Button>
+				</Alert>
+			)}
+			{action.isError && !needsReload && (
+				<Alert color="red" role="alert">
 					{describeApiError(action.error, t).message}
 				</Alert>
 			)}
@@ -322,13 +215,95 @@ export function WorkflowDirectionForm({
 					{t("common:cancel")}
 				</Button>
 				<Button
-					disabled={!canEdit || needsReload || !valid}
-					loading={action.isPending}
+					data-workflow-save-rule
 					onClick={() => void submit()}
+					disabled={disabled || needsReload || !valid}
+					loading={action.isPending}
 				>
 					{t("common:save")}
 				</Button>
 			</Group>
+		</Stack>
+	);
+}
+
+type Choice<K extends keyof WorkflowSendRule> = WorkflowSendRule[K];
+
+function RuleChoice<K extends "condition" | "content">({
+	kind,
+	value,
+	onChange,
+	builtin,
+	library,
+	disabled,
+}: {
+	kind: K;
+	value: Choice<K> | undefined;
+	onChange: (value: Choice<K> | undefined) => void;
+	builtin: Array<Choice<K>>;
+	library: WorkflowPresetLibrary;
+	disabled: boolean;
+}) {
+	const { t } = useTranslation("narrators");
+	const [picked, setPicked] = useState<string>();
+	const presets = library.presets.filter((item) => item.kind === kind);
+	const selectedPreset = picked && presets.find(({ id }) => picked === `preset:${id}`);
+	const current = selectedPreset ? picked : (value?.kind ?? null);
+	const custom = value?.kind === "custom" && current === "custom";
+	const label = t(`workflow.send.${kind}`);
+	const draft =
+		validChoice(value) && value
+			? kind === "condition"
+				? ({ kind: "condition", value: value as WorkflowSendCondition } as const)
+				: ({ kind: "content", value: value as WorkflowSendContent } as const)
+			: undefined;
+	return (
+		<Stack gap={4} data-workflow-rule-field={kind}>
+			<Select
+				label={label}
+				placeholder={t("workflow.presets.choose")}
+				searchable
+				comboboxProps={{ withinPortal: false }}
+				value={current}
+				data={[
+					{
+						group: t("workflow.presets.builtin"),
+						items: builtin.map(({ kind }) => ({ value: kind, label: t(`workflow.send.${kind}`) })),
+					},
+					...workflowPresetGroups(presets, t),
+					{ value: "custom", label: t("workflow.send.custom") },
+				]}
+				onChange={(option) => {
+					const preset = presets.find(({ id }) => `preset:${id}` === option);
+					setPicked(preset ? (option ?? undefined) : undefined);
+					if (preset) onChange(preset.value as Choice<K>);
+					else if (option === "custom")
+						onChange({
+							kind: "custom",
+							text: value?.kind === "custom" ? value.text : "",
+						} as Choice<K>);
+					else onChange(builtin.find(({ kind }) => kind === option));
+				}}
+			/>
+			{custom && (
+				<Textarea
+					label={t("workflow.send.customText", { field: label })}
+					value={value.text}
+					maxLength={WORKFLOW_LIMITS.ruleTextBytes}
+					autosize
+					minRows={2}
+					maxRows={6}
+					error={
+						value.text.trim() && !validWorkflowText(value.text)
+							? t("workflow.presets.textLimit")
+							: undefined
+					}
+					onChange={(event) =>
+						onChange({ kind: "custom", text: event.currentTarget.value } as Choice<K>)
+					}
+				/>
+			)}
+			<WorkflowPresetSave library={library} draft={draft} disabled={disabled} />
 		</Stack>
 	);
 }

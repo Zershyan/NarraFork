@@ -38,6 +38,12 @@ import type {
 	OutlineDigestStored,
 } from "@shared/outline-digest";
 import type { ScheduledTaskCleanupPolicy } from "@shared/scheduled-task-cleanup";
+import type {
+	WorkflowDispatchEvent,
+	WorkflowDuty,
+	WorkflowPresetInput,
+	WorkflowSendRule,
+} from "@shared/workflow";
 import { sql } from "drizzle-orm";
 import {
 	type AnySQLiteColumn,
@@ -1989,10 +1995,49 @@ export const workflowMembers = sqliteTable(
 			.default("active"),
 		x: real("x").notNull().default(0),
 		y: real("y").notNull().default(0),
+		duties: text("duties", { mode: "json" }).$type<WorkflowDuty[]>(),
+		dutyRevision: integer("duty_revision").notNull().default(0),
 	},
 	(table) => [
 		uniqueIndex("idx_workflow_member_registration").on(table.rootId, table.registration),
 		index("idx_workflow_member_root_state").on(table.rootId, table.state),
+	],
+);
+
+export const workflowNavigationPreferences = sqliteTable(
+	"workflow_navigation_preferences",
+	{
+		userId: text("user_id")
+			.notNull()
+			.references(() => users.id, { onDelete: "cascade" }),
+		rootId: text("root_id")
+			.notNull()
+			.references(() => workflows.rootId, { onDelete: "cascade" }),
+		order: text("child_order", { mode: "json" }).notNull().$type<string[]>(),
+		pinned: text("pinned_children", { mode: "json" }).notNull().$type<string[]>(),
+		revision: integer("revision").notNull(),
+	},
+	(table) => [
+		primaryKey({ columns: [table.userId, table.rootId] }),
+		index("idx_workflow_navigation_root").on(table.rootId),
+	],
+);
+
+export const workflowPresets = sqliteTable(
+	"workflow_presets",
+	{
+		id: text("id").primaryKey(),
+		rootId: text("root_id").references(() => workflows.rootId, { onDelete: "cascade" }),
+		userId: text("user_id").references(() => users.id, { onDelete: "cascade" }),
+		kind: text("kind", { enum: ["condition", "content", "duty"] }).notNull(),
+		name: text("name").notNull(),
+		nameKey: text("name_key").notNull(),
+		value: text("value", { mode: "json" }).notNull().$type<WorkflowPresetInput["value"]>(),
+	},
+	(table) => [
+		uniqueIndex("idx_workflow_presets_root").on(table.rootId, table.kind, table.nameKey),
+		uniqueIndex("idx_workflow_presets_user").on(table.userId, table.kind, table.nameKey),
+		check("ck_workflow_preset_scope", sql`(${table.rootId} is null) <> (${table.userId} is null)`),
 	],
 );
 
@@ -2060,6 +2105,7 @@ export const workflowEdges = sqliteTable(
 			.references(() => workflowMembers.narratorId, { onDelete: "cascade" }),
 		typeId: text("type_id").references(() => workflowEdgeTypes.id, { onDelete: "set null" }),
 		prompt: text("prompt").notNull(),
+		rule: text("send_rule", { mode: "json" }).$type<WorkflowSendRule>(),
 		revision: integer("revision").notNull().default(0),
 	},
 	(table) => [
@@ -2090,9 +2136,17 @@ export const workflowOperations = sqliteTable(
 export const workflowChecks = sqliteTable(
 	"workflow_checks",
 	{
-		id: text("id")
-			.primaryKey()
-			.references(() => narratorMessages.id, { onDelete: "cascade" }),
+		id: text("id").primaryKey(),
+		sourceMessageId: text("source_message_id").references(() => narratorMessages.id, {
+			onDelete: "cascade",
+		}),
+		event: text("event", { mode: "json" }).$type<{
+			kind: WorkflowDispatchEvent;
+			routes: Array<{ id: string; revision: number }>;
+			humanInput?: string;
+			checkoutPath?: string;
+			expiresAt?: number;
+		}>(),
 		rootId: text("root_id")
 			.notNull()
 			.references(() => workflows.rootId, { onDelete: "cascade" }),
@@ -2114,6 +2168,7 @@ export const workflowChecks = sqliteTable(
 	(table) => [
 		index("idx_workflow_check_root_created").on(table.rootId, table.createdAt),
 		index("idx_workflow_check_queue").on(table.status, table.createdAt),
+		index("idx_workflow_check_source_message").on(table.sourceMessageId),
 	],
 );
 

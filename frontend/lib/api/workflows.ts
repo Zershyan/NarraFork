@@ -3,9 +3,14 @@ import type {
 	WorkflowCreateInput,
 	WorkflowCreateResult,
 	WorkflowDirectoryState,
+	WorkflowDuty,
+	WorkflowDutySettings,
 	WorkflowGraph,
 	WorkflowGraphMutation,
+	WorkflowNavigationMutation,
 	WorkflowNavigationRoot,
+	WorkflowPreset,
+	WorkflowPresetInput,
 	WorkflowSummaryState,
 	WorkflowWorktreeInput,
 	WorkflowWorktreeResult,
@@ -60,6 +65,39 @@ export const workflowsApi = {
 			method: "POST",
 			maxResponseBytes: 4096,
 		}),
+	changeNavigation: (rootId: string, input: WorkflowNavigationMutation) =>
+		request<WorkflowNavigationRoot>(`${rootPath(rootId)}/navigation`, {
+			method: "PATCH",
+			body: JSON.stringify(input),
+		}),
+	presets: (rootId: string, signal: AbortSignal) =>
+		request<{ presets: WorkflowPreset[] }>(`${rootPath(rootId)}/presets`, {
+			signal,
+			maxResponseBytes: 2 * 1024 * 1024,
+		}),
+	savePreset: (rootId: string, input: WorkflowPresetInput) =>
+		request<WorkflowPreset>(`${rootPath(rootId)}/presets`, {
+			method: "POST",
+			body: JSON.stringify(input),
+		}),
+	duties: (rootId: string, memberId: string, signal: AbortSignal) =>
+		request<WorkflowDutySettings>(
+			`${rootPath(rootId)}/members/${encodeURIComponent(memberId)}/duties`,
+			{ signal },
+		),
+	changeDuties: (
+		rootId: string,
+		memberId: string,
+		expectedRevision: number,
+		duties: WorkflowDuty[],
+	) =>
+		request<WorkflowDutySettings>(
+			`${rootPath(rootId)}/members/${encodeURIComponent(memberId)}/duties`,
+			{
+				method: "PATCH",
+				body: JSON.stringify({ expectedRevision, duties }),
+			},
+		),
 	action: (rootId: string, action: WorkflowAction) => {
 		const root = rootPath(rootId);
 		switch (action.kind) {

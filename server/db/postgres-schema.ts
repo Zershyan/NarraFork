@@ -1117,10 +1117,49 @@ export const workflowMembers = pgTable(
 		state: text("state").notNull().default("active"),
 		x: doublePrecision("x").notNull().default(0),
 		y: doublePrecision("y").notNull().default(0),
+		duties: jsonText("duties"),
+		dutyRevision: integer("duty_revision").notNull().default(0),
 	},
 	(table) => [
 		uniqueIndex("idx_workflow_member_registration").on(table.rootId, table.registration),
 		index("idx_workflow_member_root_state").on(table.rootId, table.state),
+	],
+);
+
+export const workflowNavigationPreferences = pgTable(
+	"workflow_navigation_preferences",
+	{
+		userId: text("user_id")
+			.notNull()
+			.references((): PgColumn => users.id, { onDelete: "cascade" }),
+		rootId: text("root_id")
+			.notNull()
+			.references((): PgColumn => workflows.rootId, { onDelete: "cascade" }),
+		order: jsonText("child_order").notNull(),
+		pinned: jsonText("pinned_children").notNull(),
+		revision: integer("revision").notNull(),
+	},
+	(table) => [
+		index("idx_workflow_navigation_root").on(table.rootId),
+		primaryKey({ columns: [table.userId, table.rootId] }),
+	],
+);
+
+export const workflowPresets = pgTable(
+	"workflow_presets",
+	{
+		id: text("id").primaryKey().notNull(),
+		rootId: text("root_id").references((): PgColumn => workflows.rootId, { onDelete: "cascade" }),
+		userId: text("user_id").references((): PgColumn => users.id, { onDelete: "cascade" }),
+		kind: text("kind").notNull(),
+		name: text("name").notNull(),
+		nameKey: text("name_key").notNull(),
+		value: jsonText("value").notNull(),
+	},
+	(table) => [
+		uniqueIndex("idx_workflow_presets_root").on(table.rootId, table.kind, table.nameKey),
+		uniqueIndex("idx_workflow_presets_user").on(table.userId, table.kind, table.nameKey),
+		check("ck_workflow_preset_scope", sql.raw('("root_id" is null) <> ("user_id" is null)')),
 	],
 );
 
@@ -1185,6 +1224,7 @@ export const workflowEdges = pgTable(
 			onDelete: "set null",
 		}),
 		prompt: text("prompt").notNull(),
+		rule: jsonText("send_rule"),
 		revision: integer("revision").notNull().default(0),
 	},
 	(table) => [
@@ -1213,10 +1253,11 @@ export const workflowOperations = pgTable(
 export const workflowChecks = pgTable(
 	"workflow_checks",
 	{
-		id: text("id")
-			.primaryKey()
-			.notNull()
-			.references((): PgColumn => narratorMessages.id, { onDelete: "cascade" }),
+		id: text("id").primaryKey().notNull(),
+		sourceMessageId: text("source_message_id").references((): PgColumn => narratorMessages.id, {
+			onDelete: "cascade",
+		}),
+		event: jsonText("event"),
 		rootId: text("root_id")
 			.notNull()
 			.references((): PgColumn => workflows.rootId, { onDelete: "cascade" }),
@@ -1236,6 +1277,7 @@ export const workflowChecks = pgTable(
 	(table) => [
 		index("idx_workflow_check_root_created").on(table.rootId, table.createdAt),
 		index("idx_workflow_check_queue").on(table.status, table.createdAt),
+		index("idx_workflow_check_source_message").on(table.sourceMessageId),
 	],
 );
 
@@ -4946,8 +4988,8 @@ export const teamWorkEvents = pgTable(
 );
 // biome-ignore format: coverage is parsed as strict JSON by parity tooling.
 export const POSTGRES_SCHEMA_COVERAGE = {
-  "tableCount": 161,
-  "columnCount": 2062,
+  "tableCount": 163,
+  "columnCount": 2079,
   "tables": [
     {
       "exportName": "permissionRuleRequests",
@@ -11196,6 +11238,27 @@ export const POSTGRES_SCHEMA_COVERAGE = {
           "unique": false,
           "defaultValue": "0",
           "defaultExpression": "0"
+        },
+        {
+          "property": "duties",
+          "name": "duties",
+          "kind": "text",
+          "mode": "json",
+          "pgType": "text",
+          "notNull": false,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "dutyRevision",
+          "name": "duty_revision",
+          "kind": "integer",
+          "pgType": "integer",
+          "notNull": true,
+          "primary": false,
+          "unique": false,
+          "defaultValue": "0",
+          "defaultExpression": "0"
         }
       ],
       "indexes": [
@@ -11218,6 +11281,210 @@ export const POSTGRES_SCHEMA_COVERAGE = {
       ],
       "checks": [],
       "checkDefinitions": [],
+      "foreignKeys": [],
+      "uniqueConstraints": [],
+      "primaryKeys": []
+    },
+    {
+      "exportName": "workflowNavigationPreferences",
+      "name": "workflow_navigation_preferences",
+      "columns": [
+        {
+          "property": "userId",
+          "name": "user_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false,
+          "references": {
+            "table": "users",
+            "column": "id",
+            "onDelete": "cascade",
+            "constraintName": "workflow_navigation_preferences_user_id_users_id_fk"
+          },
+          "emitAsTableConstraint": false
+        },
+        {
+          "property": "rootId",
+          "name": "root_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false,
+          "references": {
+            "table": "workflows",
+            "column": "rootId",
+            "onDelete": "cascade",
+            "constraintName": "workflow_navigation_preferences_root_id_workflows_root_id_fk"
+          },
+          "emitAsTableConstraint": false
+        },
+        {
+          "property": "order",
+          "name": "child_order",
+          "kind": "text",
+          "mode": "json",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "pinned",
+          "name": "pinned_children",
+          "kind": "text",
+          "mode": "json",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "revision",
+          "name": "revision",
+          "kind": "integer",
+          "pgType": "integer",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_workflow_navigation_root",
+          "columns": [
+            "rootId"
+          ],
+          "unique": false
+        }
+      ],
+      "checks": [],
+      "checkDefinitions": [],
+      "foreignKeys": [],
+      "uniqueConstraints": [],
+      "primaryKeys": [
+        {
+          "columns": [
+            "userId",
+            "rootId"
+          ]
+        }
+      ]
+    },
+    {
+      "exportName": "workflowPresets",
+      "name": "workflow_presets",
+      "columns": [
+        {
+          "property": "id",
+          "name": "id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": true,
+          "unique": false
+        },
+        {
+          "property": "rootId",
+          "name": "root_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": false,
+          "primary": false,
+          "unique": false,
+          "references": {
+            "table": "workflows",
+            "column": "rootId",
+            "onDelete": "cascade",
+            "constraintName": "workflow_presets_root_id_workflows_root_id_fk"
+          },
+          "emitAsTableConstraint": false
+        },
+        {
+          "property": "userId",
+          "name": "user_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": false,
+          "primary": false,
+          "unique": false,
+          "references": {
+            "table": "users",
+            "column": "id",
+            "onDelete": "cascade",
+            "constraintName": "workflow_presets_user_id_users_id_fk"
+          },
+          "emitAsTableConstraint": false
+        },
+        {
+          "property": "kind",
+          "name": "kind",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "name",
+          "name": "name",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "nameKey",
+          "name": "name_key",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "value",
+          "name": "value",
+          "kind": "text",
+          "mode": "json",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_workflow_presets_root",
+          "columns": [
+            "rootId",
+            "kind",
+            "nameKey"
+          ],
+          "unique": true
+        },
+        {
+          "name": "idx_workflow_presets_user",
+          "columns": [
+            "userId",
+            "kind",
+            "nameKey"
+          ],
+          "unique": true
+        }
+      ],
+      "checks": [
+        "ck_workflow_preset_scope"
+      ],
+      "checkDefinitions": [
+        {
+          "name": "ck_workflow_preset_scope",
+          "expression": "(\"root_id\" is null) <> (\"user_id\" is null)"
+        }
+      ],
       "foreignKeys": [],
       "uniqueConstraints": [],
       "primaryKeys": []
@@ -11519,6 +11786,16 @@ export const POSTGRES_SCHEMA_COVERAGE = {
           "unique": false
         },
         {
+          "property": "rule",
+          "name": "send_rule",
+          "kind": "text",
+          "mode": "json",
+          "pgType": "text",
+          "notNull": false,
+          "primary": false,
+          "unique": false
+        },
+        {
           "property": "revision",
           "name": "revision",
           "kind": "integer",
@@ -11673,14 +11950,33 @@ export const POSTGRES_SCHEMA_COVERAGE = {
           "pgType": "text",
           "notNull": true,
           "primary": true,
+          "unique": false
+        },
+        {
+          "property": "sourceMessageId",
+          "name": "source_message_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": false,
+          "primary": false,
           "unique": false,
           "references": {
             "table": "narratorMessages",
             "column": "id",
             "onDelete": "cascade",
-            "constraintName": "workflow_checks_id_narrator_messages_id_fk"
+            "constraintName": "workflow_checks_source_message_id_narrator_messages_id_fk"
           },
           "emitAsTableConstraint": false
+        },
+        {
+          "property": "event",
+          "name": "event",
+          "kind": "text",
+          "mode": "json",
+          "pgType": "text",
+          "notNull": false,
+          "primary": false,
+          "unique": false
         },
         {
           "property": "rootId",
@@ -11815,6 +12111,13 @@ export const POSTGRES_SCHEMA_COVERAGE = {
           "columns": [
             "status",
             "createdAt"
+          ],
+          "unique": false
+        },
+        {
+          "name": "idx_workflow_check_source_message",
+          "columns": [
+            "sourceMessageId"
           ],
           "unique": false
         }

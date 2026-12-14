@@ -3,6 +3,7 @@ import {
 	type WorkflowEdgeInput,
 	type WorkflowGraph,
 	type WorkflowGraphMutation,
+	type WorkflowNavigationMutation,
 	type WorkflowNavigationRoot,
 	type WorkflowNode,
 } from "@shared/workflow";
@@ -15,6 +16,7 @@ import {
 	workflowEdges,
 	workflowEdgeTypes,
 	workflowMembers,
+	workflowNavigationPreferences,
 	workflows,
 } from "../db/schema";
 import { AppError, NotFoundError, ValidationError } from "../lib/errors";
@@ -119,6 +121,7 @@ function nodeOf(row: {
 		status: row.status,
 		available,
 		canRename: role === "worktree" && available && row.canWrite,
+		canEdit: available && row.canWrite,
 		x: row.x,
 		y: row.y,
 	};
@@ -129,9 +132,17 @@ export function readWorkflowNavigation(
 	candidate: NarratorPrincipal,
 ): WorkflowNavigationRoot[] {
 	if (activeDatabaseBackend !== "sqlite" || ids.length === 0) return [];
-	const principal = currentCommunicationPrincipalTx(db, candidate.userId);
+	return readNavigation(db, ids, candidate);
+}
+
+function readNavigation(
+	tx: Pick<Tx, "all" | "select">,
+	ids: string[],
+	candidate: NarratorPrincipal,
+) {
+	const principal = currentCommunicationPrincipalTx(tx, candidate.userId);
 	const writable = narratorWritePredicate(principal);
-	const roots = db
+	const roots = tx
 		.select({
 			id: workflows.rootId,
 			canWrite: sql<boolean>`CASE WHEN ${writable} THEN 1 ELSE 0 END`.mapWith(Boolean),
@@ -150,7 +161,7 @@ export function readWorkflowNavigation(
 		.map((row): WorkflowNavigationRoot => ({ ...row, children: [] }));
 	if (!roots.length) return [];
 	const byId = new Map(roots.map((root) => [root.id, root]));
-	const children = db
+	const children = tx
 		.select({
 			id: workflowMembers.narratorId,
 			rootId: workflowMembers.rootId,
@@ -182,7 +193,72 @@ export function readWorkflowNavigation(
 			list.push({ id: row.id, title: workflowMemberTitle(row), status: row.status });
 		}
 	}
+	const preferences = tx
+		.select()
+		.from(workflowNavigationPreferences)
+		.where(
+			and(
+				eq(workflowNavigationPreferences.userId, principal.userId),
+				inArray(workflowNavigationPreferences.rootId, [...byId.keys()]),
+			),
+		)
+		.limit(L.navigationRoots)
+		.all();
+	for (const preference of preferences) {
+		const root = byId.get(preference.rootId);
+		if (!root) continue;
+		const order = new Map(preference.order.map((id, index) => [id, index]));
+		const pinned = new Set(preference.pinned);
+		root.orderRevision = preference.revision;
+		root.children = root.children
+			.map((child) => (pinned.has(child.id) ? { ...child, pinned: true } : child))
+			.sort(
+				(a, b) =>
+					Number(!!b.pinned) - Number(!!a.pinned) ||
+					(order.get(a.id) ?? L.members) - (order.get(b.id) ?? L.members),
+			);
+	}
 	return roots;
+}
+
+export function changeWorkflowNavigation(
+	rootId: string,
+	candidate: NarratorPrincipal,
+	input: WorkflowNavigationMutation,
+) {
+	requireWorkflowBackend();
+	return db.transaction((tx) => {
+		const [root] = readNavigation(tx, [rootId], candidate);
+		if (!root) throw new NotFoundError("Workflow", rootId);
+		const revision = root.orderRevision ?? 0;
+		if (input.expectedRevision !== revision) throw workflowConflict("Workflow navigation changed");
+		const child = root.children.find((item) => item.id === input.childId);
+		if (!child) throw new NotFoundError("Workflow member", input.childId);
+		const pinned = new Set(root.children.flatMap((item) => (item.pinned ? [item.id] : [])));
+		const order = root.children.filter((item) => item.id !== child.id).map((item) => item.id);
+		if (input.kind === "pin") {
+			if (input.pinned === pinned.has(child.id)) return root;
+			if (input.pinned) pinned.add(child.id);
+			else pinned.delete(child.id);
+			order.unshift(child.id);
+		} else {
+			if (input.beforeId === child.id) return root;
+			const before = root.children.find((item) => item.id === input.beforeId);
+			if (input.beforeId && (!before || !!before.pinned !== !!child.pinned)) {
+				throw new ValidationError("Invalid workflow navigation target");
+			}
+			order.splice(before ? order.indexOf(before.id) : order.length, 0, child.id);
+		}
+		const next = { order, pinned: [...pinned], revision: revision + 1 };
+		tx.insert(workflowNavigationPreferences)
+			.values({ userId: candidate.userId, rootId, ...next })
+			.onConflictDoUpdate({
+				target: [workflowNavigationPreferences.userId, workflowNavigationPreferences.rootId],
+				set: next,
+			})
+			.run();
+		return readNavigation(tx, [rootId], candidate)[0];
+	});
 }
 
 export function readWorkflowGraph(id: string, candidate: NarratorPrincipal): WorkflowGraph {
@@ -227,6 +303,7 @@ export function readWorkflowGraph(id: string, candidate: NarratorPrincipal): Wor
 					typeId: workflowEdges.typeId,
 					prompt: workflowEdges.prompt,
 					revision: workflowEdges.revision,
+					rule: workflowEdges.rule,
 				})
 				.from(workflowEdges)
 				.where(
@@ -239,6 +316,7 @@ export function readWorkflowGraph(id: string, candidate: NarratorPrincipal): Wor
 				.orderBy(asc(workflowEdges.id))
 				.limit(L.edges)
 				.all()
+				.map(({ rule, ...edge }) => (rule ? { ...edge, rule } : edge))
 		: [];
 	const types = db
 		.select({ id: workflowEdgeTypes.id, name: workflowEdgeTypes.name })
@@ -379,9 +457,18 @@ function applyEdgeChanges(
 	for (const edge of pairEdges) {
 		const input = desired.get(edge.fromId);
 		if (!input) tx.delete(workflowEdges).where(eq(workflowEdges.id, edge.id)).run();
-		else if (input.prompt !== edge.prompt || input.typeId !== edge.typeId) {
+		else if (
+			input.prompt !== edge.prompt ||
+			input.typeId !== edge.typeId ||
+			JSON.stringify(input.rule ?? null) !== JSON.stringify(edge.rule)
+		) {
 			tx.update(workflowEdges)
-				.set({ prompt: input.prompt, typeId: input.typeId, revision: edge.revision + 1 })
+				.set({
+					prompt: input.prompt,
+					typeId: input.typeId,
+					rule: input.rule ?? null,
+					revision: edge.revision + 1,
+				})
 				.where(eq(workflowEdges.id, edge.id))
 				.run();
 		}

@@ -1,5 +1,9 @@
 import { useDebouncedValue } from "@mantine/hooks";
-import type { WorkflowGraph, WorkflowNavigationRoot } from "@shared/workflow";
+import type {
+	WorkflowGraph,
+	WorkflowNavigationMutation,
+	WorkflowNavigationRoot,
+} from "@shared/workflow";
 import {
 	type QueryClient,
 	useMutation,
@@ -118,6 +122,60 @@ function combineNavigation(
 	return { roots, failed: queries.some((query) => query.isError) };
 }
 
+export function useWorkflowMenuGraph(
+	rootId: string | undefined,
+	scope: RecentTabsScope,
+	enabled: boolean,
+) {
+	const query = useQuery({
+		queryKey: graphKey(scope, rootId),
+		queryFn: async ({ signal }) => {
+			requireRecentTabsScope(scope);
+			if (!rootId) throw new DOMException("No workflow selected", "AbortError");
+			const graph = await workflowsApi.graph(rootId, signal, true);
+			requireRecentTabsScope(scope);
+			return graph;
+		},
+		enabled: !!rootId && enabled,
+		retry: false,
+		staleTime: 0,
+	});
+	return {
+		graph: query.isError ? undefined : query.data,
+		error: query.error,
+		loading: query.isFetching,
+	};
+}
+
+export function useChangeWorkflowNavigation(rootId: string, scope: RecentTabsScope) {
+	const qc = useQueryClient();
+	const queryKey = [...workflowNavigationKey, scope];
+	return useMutation({
+		meta: { suppressErrorToast: true },
+		mutationFn: async (input: WorkflowNavigationMutation) => {
+			requireRecentTabsScope(scope);
+			const next = await workflowsApi.changeNavigation(rootId, input);
+			requireRecentTabsScope(scope);
+			await qc.cancelQueries({ queryKey });
+			requireRecentTabsScope(scope);
+			qc.setQueriesData<{ roots: WorkflowNavigationRoot[] }>(
+				{ queryKey },
+				(data) =>
+					data && {
+						roots: data.roots.map((root) =>
+							root.id === rootId && (root.orderRevision ?? 0) <= (next.orderRevision ?? 0)
+								? next
+								: root,
+						),
+					},
+			);
+			void qc.invalidateQueries({ queryKey });
+		},
+		onError: () => {
+			if (isRecentTabsScopeCurrent(scope)) void qc.invalidateQueries({ queryKey });
+		},
+	});
+}
 export function useWorkflowGraph(
 	rootId: string | undefined,
 	scope: RecentTabsScope | null,

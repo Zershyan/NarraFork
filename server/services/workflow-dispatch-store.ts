@@ -1,9 +1,15 @@
-import { WORKFLOW_LIMITS, type WorkflowChain } from "@shared/workflow";
-import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
+import {
+	WORKFLOW_LIMITS,
+	type WorkflowChain,
+	type WorkflowDispatchEvent,
+	type WorkflowSendCondition,
+} from "@shared/workflow";
+import { and, asc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { db } from "../db";
 import {
 	narratorMessageRefs,
 	narratorMessages,
+	narrators,
 	workflowChecks,
 	workflowDeliveries,
 	workflowEdges,
@@ -11,6 +17,7 @@ import {
 	workflowMembers,
 } from "../db/schema";
 import { LOCAL_DEVICE_ID } from "../lib/agent/execution/backend";
+import { localPathSemantics } from "../lib/agent/execution/path-semantics";
 import type { AgentInputPart } from "../lib/agent/types";
 import { AppError } from "../lib/errors";
 import { getDisabledToolSet } from "../lib/narrator-custom-traits";
@@ -30,8 +37,7 @@ export type DispatchCheck = typeof workflowChecks.$inferSelect;
 export type DispatchDelivery = typeof workflowDeliveries.$inferSelect;
 type ReadTx = Pick<RuntimeTx, "select" | "all">;
 
-export interface CompletedWorkflowTurn {
-	assistantId: string;
+interface WorkflowEventEvidence {
 	narratorId: string;
 	actorId: string;
 	locale: string;
@@ -39,42 +45,118 @@ export interface CompletedWorkflowTurn {
 	output: string;
 }
 
-export function recordWorkflowCheck(turn: CompletedWorkflowTurn): boolean {
-	const member = db
-		.select({ rootId: workflowMembers.rootId })
-		.from(workflowMembers)
+export interface CompletedWorkflowTurn extends WorkflowEventEvidence {
+	assistantId: string;
+	kind?: "reply" | "beforeContinuation" | "sessionEnded";
+	expiresAt?: number;
+	hasFreshInput?: boolean;
+}
+
+export interface WorkflowGitPush extends WorkflowEventEvidence {
+	kind: "gitPushed";
+	receiptId: string;
+	checkoutPath: string;
+}
+
+export type WorkflowEventInput = CompletedWorkflowTurn | WorkflowGitPush;
+
+function conditionMatches(
+	condition: WorkflowSendCondition | undefined,
+	kind: WorkflowDispatchEvent,
+	humanInput: string,
+) {
+	if (!condition || condition.kind === "custom") return kind === "reply";
+	if (condition.kind === "userRequested") return kind === "reply" && !!humanInput;
+	return condition.kind === kind;
+}
+
+function explicitHumanInput(tx: ReadTx, event: WorkflowEventInput): string {
+	const ids = [
+		...new Set(
+			event.input.filter((part) => !part.mailboxOrigin).flatMap((part) => part.messageId ?? []),
+		),
+	];
+	if (!ids.length) return "";
+	const rows = tx
+		.select({ text: narratorMessages.contentText })
+		.from(narratorMessages)
+		.innerJoin(narratorMessageRefs, eq(narratorMessageRefs.messageId, narratorMessages.id))
 		.where(
-			and(eq(workflowMembers.narratorId, turn.narratorId), eq(workflowMembers.state, "active")),
+			and(
+				eq(narratorMessages.narratorId, event.narratorId),
+				eq(narratorMessageRefs.narratorId, event.narratorId),
+				eq(narratorMessages.role, "user"),
+				eq(narratorMessages.createdBy, event.actorId),
+				or(eq(narratorMessages.origin, "user"), isNull(narratorMessages.origin)),
+				isNull(narratorMessages.parentToolUseId),
+				inArray(narratorMessages.id, ids),
+			),
 		)
-		.get();
-	if (!member) return false;
+		.orderBy(asc(narratorMessageRefs.seq))
+		.limit(WORKFLOW_TURN_INPUTS)
+		.all();
+	return boundedWorkflowText(rows.map((row) => boundedWorkflowText(row.text ?? "")).join("\n\n"));
+}
+
+export function recordWorkflowCheck(turn: WorkflowEventInput): string | undefined {
+	const kind = turn.kind ?? "reply";
+	const sourceMessageId = "assistantId" in turn ? turn.assistantId : null;
+	const checkoutPath = turn.kind === "gitPushed" ? turn.checkoutPath : undefined;
+	const expiresAt = "expiresAt" in turn ? turn.expiresAt : undefined;
+	const allowLegacy = !("hasFreshInput" in turn && turn.hasFreshInput === false);
+	const id =
+		turn.kind === "gitPushed"
+			? `gitPushed:${turn.narratorId}:${turn.receiptId}`
+			: kind === "reply"
+				? turn.assistantId
+				: `${kind}:${turn.assistantId}`;
+	if (turn.input.length > WORKFLOW_TURN_INPUTS) return;
 	return runAtomicWrite(db, "workflow.recordCheck", (tx) => {
-		const assistant = tx
-			.select({ id: narratorMessages.id })
-			.from(narratorMessages)
-			.innerJoin(narratorMessageRefs, eq(narratorMessageRefs.messageId, narratorMessages.id))
+		const member = getWorkflowEventMember(tx, turn.narratorId);
+		if (!member || (checkoutPath && !sameCheckout(member, checkoutPath))) return;
+		if (sourceMessageId && !hasWorkflowReply(tx, turn.narratorId, sourceMessageId)) return;
+		const principal = currentCommunicationPrincipalTx(tx, turn.actorId);
+		assertWorkflowSource(tx, turn.narratorId, principal);
+		const candidates = tx
+			.select({
+				id: workflowEdges.id,
+				toId: workflowEdges.toId,
+				revision: workflowEdges.revision,
+				rule: workflowEdges.rule,
+			})
+			.from(workflowEdges)
 			.where(
-				and(
-					eq(narratorMessages.id, turn.assistantId),
-					eq(narratorMessages.narratorId, turn.narratorId),
-					eq(narratorMessageRefs.narratorId, turn.narratorId),
-					eq(narratorMessages.role, "assistant"),
-					isNull(narratorMessages.parentToolUseId),
-				),
+				and(eq(workflowEdges.fromId, turn.narratorId), eq(workflowEdges.rootId, member.rootId)),
 			)
-			.limit(1)
-			.get();
-		if (!assistant) return false;
-		const chain = readTurnChain(tx, turn, member.rootId);
+			.limit(WORKFLOW_LIMITS.members)
+			.all();
+		const humanInput =
+			kind === "reply" && candidates.some(({ rule }) => rule?.condition.kind === "userRequested")
+				? explicitHumanInput(tx, turn)
+				: "";
+		const routes = candidates.flatMap(({ id, toId, revision, rule }) => {
+			if ((!rule && !allowLegacy) || !conditionMatches(rule?.condition, kind, humanInput))
+				return [];
+			try {
+				targetAuthority(tx, turn.narratorId, toId, principal);
+				return [{ id, revision }];
+			} catch (error) {
+				if (error instanceof WorkflowDeliveryRevoked) return [];
+				throw error;
+			}
+		});
+		if (!routes.length && (kind !== "reply" || !allowLegacy)) return;
+		const chain = readTurnChain(tx, turn, member.rootId, sourceMessageId ?? id);
 		const skip = !chain
 			? "chain_provenance_unavailable"
 			: chain.edgeIds.length >= WORKFLOW_LIMITS.hops
 				? "chain_limit"
 				: null;
-		return !!tx
+		const inserted = tx
 			.insert(workflowChecks)
 			.values({
-				id: assistant.id,
+				id,
+				sourceMessageId,
 				rootId: member.rootId,
 				narratorId: turn.narratorId,
 				actorId: turn.actorId,
@@ -82,12 +164,16 @@ export function recordWorkflowCheck(turn: CompletedWorkflowTurn): boolean {
 				input: skip
 					? ""
 					: boundedWorkflowText(
-							turn.input
-								.slice(0, WORKFLOW_TURN_INPUTS)
-								.map((part) => part.text)
-								.join("\n\n"),
+							turn.input.map((part) => boundedWorkflowText(part.text)).join("\n\n"),
 						),
 				output: skip ? "" : boundedWorkflowText(turn.output),
+				event: {
+					kind,
+					routes,
+					humanInput: skip || !humanInput ? undefined : humanInput,
+					checkoutPath,
+					expiresAt,
+				},
 				chainJson: chain ?? null,
 				status: skip ? "skipped" : "pending",
 				error: skip,
@@ -95,17 +181,53 @@ export function recordWorkflowCheck(turn: CompletedWorkflowTurn): boolean {
 			})
 			.onConflictDoNothing()
 			.returning({ id: workflowChecks.id })
-			.get();
+			.get()?.id;
+		return skip ? undefined : inserted;
 	});
+}
+
+function getWorkflowEventMember(tx: ReadTx, narratorId: string) {
+	return tx
+		.select({ rootId: workflowMembers.rootId, path: workflowMembers.path, cwd: narrators.cwd })
+		.from(workflowMembers)
+		.innerJoin(narrators, eq(narrators.id, workflowMembers.narratorId))
+		.where(and(eq(workflowMembers.narratorId, narratorId), eq(workflowMembers.state, "active")))
+		.get();
+}
+
+function sameCheckout(member: { path: string; cwd: string | null }, checkoutPath: string) {
+	return (
+		!!member.cwd &&
+		localPathSemantics.equals(member.path, checkoutPath) &&
+		localPathSemantics.equals(member.cwd, checkoutPath)
+	);
+}
+
+function hasWorkflowReply(tx: ReadTx, narratorId: string, messageId: string) {
+	return !!tx
+		.select({ id: narratorMessages.id })
+		.from(narratorMessages)
+		.innerJoin(narratorMessageRefs, eq(narratorMessageRefs.messageId, narratorMessages.id))
+		.where(
+			and(
+				eq(narratorMessages.id, messageId),
+				eq(narratorMessages.narratorId, narratorId),
+				eq(narratorMessageRefs.narratorId, narratorId),
+				eq(narratorMessages.role, "assistant"),
+				isNull(narratorMessages.parentToolUseId),
+			),
+		)
+		.get();
 }
 
 function readTurnChain(
 	tx: ReadTx,
-	turn: CompletedWorkflowTurn,
+	turn: WorkflowEventEvidence,
 	rootId: string,
+	chainAnchor: string,
 ): WorkflowChain | null {
 	const workflowInputs = turn.input.filter((part) => part.mailboxOrigin === "workflow");
-	if (!workflowInputs.length) return { id: turn.assistantId, edgeIds: [] };
+	if (!workflowInputs.length) return { id: chainAnchor, edgeIds: [] };
 	if (
 		workflowInputs.length > WORKFLOW_TURN_INPUTS ||
 		workflowInputs.some((part) => !part.messageId)
@@ -167,26 +289,37 @@ function localEndpoint(tx: ReadTx, narratorId: string) {
 	return endpoint;
 }
 
+export function workflowCheckSourceMessage(check: DispatchCheck) {
+	return check.sourceMessageId ?? (check.event ? null : check.id);
+}
+
+function assertWorkflowSource(tx: ReadTx, narratorId: string, principal: NarratorPrincipal) {
+	const source = localEndpoint(tx, narratorId);
+	assertCommunicationAccessTx(tx, narratorId, principal, "write");
+	assertCommunicationCeilingTx(tx, narratorId, principal.userId);
+	if (getDisabledToolSet(source.traits).has("Send")) throw new WorkflowDeliveryRevoked();
+	return source;
+}
+
 function sourceAuthority(tx: ReadTx, check: DispatchCheck) {
 	try {
-		const ref = tx
-			.select({ id: narratorMessageRefs.id })
-			.from(narratorMessageRefs)
-			.where(
-				and(
-					eq(narratorMessageRefs.narratorId, check.narratorId),
-					eq(narratorMessageRefs.messageId, check.id),
-				),
+		const sourceMessageId = workflowCheckSourceMessage(check);
+		if (sourceMessageId) {
+			if (!hasWorkflowReply(tx, check.narratorId, sourceMessageId))
+				throw new WorkflowDeliveryRevoked();
+		} else {
+			const path = check.event?.checkoutPath;
+			const member = getWorkflowEventMember(tx, check.narratorId);
+			if (
+				check.event?.kind !== "gitPushed" ||
+				!path ||
+				member?.rootId !== check.rootId ||
+				!sameCheckout(member, path)
 			)
-			.limit(1)
-			.get();
-		if (!ref) throw new WorkflowDeliveryRevoked();
+				throw new WorkflowDeliveryRevoked();
+		}
 		const principal = currentCommunicationPrincipalTx(tx, check.actorId);
-		const source = localEndpoint(tx, check.narratorId);
-		assertCommunicationAccessTx(tx, check.narratorId, principal, "write");
-		assertCommunicationCeilingTx(tx, check.narratorId, principal.userId);
-		if (getDisabledToolSet(source.traits).has("Send")) throw new WorkflowDeliveryRevoked();
-		return { principal, title: source.title };
+		return { principal, title: assertWorkflowSource(tx, check.narratorId, principal).title };
 	} catch (error) {
 		return detectDenied(error);
 	}
@@ -245,6 +378,7 @@ export function eligibleWorkflowRoutes(check: DispatchCheck) {
 				toId: workflowEdges.toId,
 				revision: workflowEdges.revision,
 				typeId: workflowEdges.typeId,
+				rule: workflowEdges.rule,
 				type: workflowEdgeTypes.name,
 			})
 			.from(workflowEdges)
@@ -259,7 +393,7 @@ export function eligibleWorkflowRoutes(check: DispatchCheck) {
 				and(
 					eq(workflowEdges.fromId, check.narratorId),
 					eq(workflowEdges.rootId, check.rootId),
-					sql`length(trim(${workflowEdges.prompt})) > 0`,
+					or(isNotNull(workflowEdges.rule), sql`length(trim(${workflowEdges.prompt})) > 0`),
 				),
 			)
 			.orderBy(asc(workflowEdges.id))
@@ -275,8 +409,11 @@ export function eligibleWorkflowRoutes(check: DispatchCheck) {
 		const visited = new Set([...check.chainJson.edgeIds, ...used.map((row) => row.id)]);
 		if (visited.size >= WORKFLOW_LIMITS.hops) return [];
 		const source = sourceAuthority(tx, check);
+		const snapshot =
+			check.event && new Map(check.event.routes.map(({ id, revision }) => [id, revision]));
 		return edges.filter((edge) => {
 			if (visited.has(edge.id) || (edge.typeId !== null && edge.type === null)) return false;
+			if (snapshot ? snapshot.get(edge.id) !== edge.revision : edge.rule !== null) return false;
 			try {
 				targetAuthority(tx, check.narratorId, edge.toId, source.principal);
 				return true;
@@ -298,12 +435,12 @@ export function readWorkflowRoutePrompts(check: DispatchCheck, routes: readonly 
 			try {
 				const title = targetAuthority(tx, check.narratorId, route.toId, source.principal);
 				const current = tx
-					.select({ prompt: workflowEdges.prompt })
+					.select({ prompt: workflowEdges.prompt, rule: workflowEdges.rule })
 					.from(workflowEdges)
 					.where(and(eq(workflowEdges.id, route.id), eq(workflowEdges.revision, route.revision)))
 					.get();
-				if (!current?.prompt.trim()) return [];
-				return [{ ...route, title: title.slice(0, 180), prompt: current.prompt }];
+				if (!current || (!current.rule && !current.prompt.trim())) return [];
+				return [{ ...route, title: title.slice(0, 180), ...current }];
 			} catch (error) {
 				if (error instanceof WorkflowDeliveryRevoked) return [];
 				throw error;

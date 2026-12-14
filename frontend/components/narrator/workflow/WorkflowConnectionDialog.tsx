@@ -3,6 +3,7 @@ import type { WorkflowGraph } from "@shared/workflow";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { RecentTabsScope } from "../../../lib/recent-tabs-owner";
+import { isWorkflowConnectionMember, workflowConnectionLabels } from "../../../lib/workflow-ui";
 import { WorkflowDirectionForm } from "./WorkflowDirectionForm";
 
 export interface WorkflowConnectionSelection {
@@ -27,6 +28,7 @@ export function WorkflowConnectionDialog({
 	const [busy, setBusy] = useState(false);
 	const first = graph.nodes.find((node) => node.id === selection.firstId);
 	const second = graph.nodes.find((node) => node.id === secondId);
+	const labels = workflowConnectionLabels(graph.nodes);
 	return (
 		<Modal opened onClose={() => !busy && onClose()} title={t("workflow.editRule")} size="lg">
 			<Stack gap="sm">
@@ -34,8 +36,8 @@ export function WorkflowConnectionDialog({
 					<Select
 						label={t("workflow.linkTarget")}
 						data={graph.nodes
-							.filter((node) => node.id !== first?.id && node.available)
-							.map((node) => ({ value: node.id, label: node.title }))}
+							.filter((node) => node.id !== first?.id && isWorkflowConnectionMember(node))
+							.map((node) => ({ value: node.id, label: labels.get(node.id) ?? node.title }))}
 						value={secondId}
 						onChange={setSecondId}
 						disabled={busy}

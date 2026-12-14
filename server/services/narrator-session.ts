@@ -215,7 +215,11 @@ import {
 import { deliverInjection } from "./narrator-injection";
 import { isFirstUserTurn } from "./narrator-message-count";
 import { resolveNarratorProjectId as resolveSharedNarratorProjectId } from "./narrator-project";
-import { buildEffectiveSystemPrompt, taskSectionFor } from "./narrator-prompt";
+import {
+	buildEffectiveSystemPrompt,
+	taskSectionFor,
+	withPrivateBehaviorFence,
+} from "./narrator-prompt";
 import type { QuestionExecutionPrincipal } from "./narrator-question-service";
 import { getNarratorMessageRefsPort } from "./narrator-refs/store";
 import {
@@ -3360,6 +3364,7 @@ export interface ContextManagementOptions {
 		contract: string;
 		parts: import("../../shared/prefix-context").PromptPart[];
 		compactMessageId?: string | null;
+		workflowFence?: string;
 	}>;
 	/** Compatibility path for callers not yet supplying named prompt parts. */
 	rebuildSystemPrompt?: (preparation?: ModelHistoryPreparation) => Promise<string | null>;
@@ -3455,7 +3460,10 @@ export function buildContextManagementHooks(opts: ContextManagementOptions): {
 			});
 			const { prompt: prefixPrompt, toolLoading, sourceMessages: rawMsgs } = preparedPrefix;
 			preparation.recordPhase("systemPrompt");
-			let systemPrompt = preparedPrefix.reconciled?.systemPrompt;
+			let systemPrompt = withPrivateBehaviorFence(
+				preparedPrefix.reconciled?.systemPrompt,
+				prefixPrompt?.workflowFence,
+			);
 			// The in-memory history is now rebuilt from the latest (post-compact)
 			// messages, so any pending-compact guard can be released.
 			clearActiveHistoryCompactPending(narratorId);

@@ -6,12 +6,16 @@ import { narratorPrincipalOf } from "../lib/narrator-access";
 import {
 	workflowCreateSchema,
 	workflowDirectorySchema,
+	workflowDutiesSchema,
 	workflowGraphMutationSchema,
+	workflowNavigationMutationSchema,
 	workflowNavigationSchema,
 	workflowOperationSchema,
+	workflowPresetSchema,
 	workflowWorktreeSchema,
 } from "../lib/validators/workflows";
 import {
+	changeWorkflowNavigation,
 	mutateWorkflowGraph,
 	readWorkflowGraph,
 	readWorkflowNavigation,
@@ -24,6 +28,12 @@ import {
 	refreshWorkflow,
 	workflowDirectoryState,
 } from "../services/workflow-service";
+import {
+	changeWorkflowDuties,
+	readWorkflowDuties,
+	readWorkflowPresets,
+	saveWorkflowPreset,
+} from "../services/workflow-settings";
 import { changeWorkflowSummary, readWorkflowSummary } from "../services/workflow-summary";
 
 export const workflowRoutes = new Hono();
@@ -81,6 +91,30 @@ workflowRoutes.patch("/:id", async (c) => {
 	return c.json(mutateWorkflowGraph(c.req.param("id"), narratorPrincipalOf(c), input));
 });
 
+workflowRoutes.patch("/:id/navigation", async (c) => {
+	const input = await parseBody(c, workflowNavigationMutationSchema);
+	return c.json(changeWorkflowNavigation(c.req.param("id"), narratorPrincipalOf(c), input));
+});
+
+workflowRoutes.get("/:id/presets", (c) =>
+	c.json({ presets: readWorkflowPresets(c.req.param("id"), narratorPrincipalOf(c)) }),
+);
+
+workflowRoutes.post("/:id/presets", async (c) => {
+	const input = await parseBody(c, workflowPresetSchema);
+	return c.json(saveWorkflowPreset(c.req.param("id"), narratorPrincipalOf(c), input), 201);
+});
+
+workflowRoutes.get("/:id/members/:memberId/duties", (c) =>
+	c.json(readWorkflowDuties(c.req.param("id"), c.req.param("memberId"), narratorPrincipalOf(c))),
+);
+
+workflowRoutes.patch("/:id/members/:memberId/duties", async (c) => {
+	const input = await parseBody(c, workflowDutiesSchema);
+	return c.json(
+		changeWorkflowDuties(c.req.param("id"), c.req.param("memberId"), narratorPrincipalOf(c), input),
+	);
+});
 workflowRoutes.get("/:id/branches", async (c) =>
 	c.json(await readWorkflowBranches(c.req.param("id"), narratorPrincipalOf(c), c.req.raw.signal)),
 );

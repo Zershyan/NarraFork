@@ -3,15 +3,7 @@ import "./workflow-canvas.css";
 import { ActionIcon, Alert, Box, Button, Group, Text, useComputedColorScheme } from "@mantine/core";
 import { useReducedMotion } from "@mantine/hooks";
 import { WORKFLOW_LIMITS, type WorkflowGraph, type WorkflowNode } from "@shared/workflow";
-import {
-	IconArchive,
-	IconCopy,
-	IconGitBranch,
-	IconHistory,
-	IconLink,
-	IconPencil,
-	IconRefresh,
-} from "@tabler/icons-react";
+import { IconArchive, IconGitBranch, IconHistory, IconRefresh } from "@tabler/icons-react";
 import {
 	type AriaLabelConfig,
 	Background,
@@ -31,7 +23,7 @@ import { useTranslation } from "react-i18next";
 import { useWorkflowAction } from "../../../hooks/useWorkflow";
 import { describeApiError } from "../../../lib/api-error";
 import type { RecentTabsScope } from "../../../lib/recent-tabs-owner";
-import { type WorkflowPosition, workflowPosition } from "../../../lib/workflow-ui";
+import { isWorkflowConnectionMember, workflowNewWorktreePosition } from "../../../lib/workflow-ui";
 import { ContextMenu } from "../../common/ContextMenu";
 import { useWorkflowDragAlignment } from "./useWorkflowDragAlignment";
 import { useWorkflowPositions } from "./useWorkflowPositions";
@@ -41,15 +33,13 @@ import {
 	workflowEdgeTypes,
 	workflowNodeTypes,
 } from "./WorkflowCanvasElements";
-import { WorkflowCloneConnectionsDialog } from "./WorkflowCloneConnectionsDialog";
-import {
-	WorkflowConnectionDialog,
-	type WorkflowConnectionSelection,
-} from "./WorkflowConnectionDialog";
-import { WorkflowLifecycleDialog } from "./WorkflowLifecycleDialog";
 import { WorkflowRecords } from "./WorkflowRecords";
-import { WorkflowRenameDialog } from "./WorkflowRenameDialog";
-import { WorkflowWorktreeDialog } from "./WorkflowWorktreeDialog";
+import {
+	canCreateWorkflowWorktree,
+	type WorkflowSessionAction,
+	WorkflowSessionDialog,
+	workflowSessionMenuItems,
+} from "./WorkflowSessionActions";
 import { workflowCardRect, workflowLinkPorts } from "./workflow-geometry";
 
 type CanvasProps = {
@@ -62,13 +52,6 @@ type CanvasProps = {
 	refreshError: unknown;
 	splitControls?: ReactNode;
 };
-
-type Dialog =
-	| { kind: "worktree"; source?: WorkflowNode; position: WorkflowPosition }
-	| { kind: "connection"; selection: WorkflowConnectionSelection }
-	| { kind: "cloneConnections" }
-	| { kind: "rename"; id: string }
-	| { kind: "archive" | "remove"; member: WorkflowNode };
 
 const primaryPanButtons = [0];
 const coordinateLimit = WORKFLOW_LIMITS.coordinate;
@@ -101,7 +84,7 @@ function WorkflowCanvasBody({
 	const scheme = useComputedColorScheme("dark");
 	const reducedMotion = useReducedMotion();
 	const altPressed = useKeyPress("Alt", { preventDefault: false });
-	const [dialog, setDialog] = useState<Dialog | null>(null);
+	const [dialog, setDialog] = useState<WorkflowSessionAction | null>(null);
 	const [records, setRecords] = useState<"archive" | "checks" | null>(null);
 	const [nodeMenu, setNodeMenu] = useState<{ id: string; x: number; y: number } | null>(null);
 	const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set());
@@ -114,18 +97,9 @@ function WorkflowCanvasBody({
 		void positions.flush();
 	});
 	const root = graph.nodes.find((member) => member.id === graph.rootId);
-	const worktreeSource =
-		dialog?.kind === "worktree"
-			? graph.nodes.find((member) => member.id === (dialog.source?.id ?? graph.rootId))
-			: undefined;
-	const canCreate =
-		graph.canWrite &&
-		graph.gitState === "ready" &&
-		!!root?.available &&
-		graph.nodes.length + graph.archived.length < WORKFLOW_LIMITS.members;
-	const canConnect = graph.canWrite && graph.nodes.filter((node) => node.available).length > 1;
+	const canCreate = canCreateWorkflowWorktree(graph);
+	const canConnect = graph.canWrite && graph.nodes.filter(isWorkflowConnectionMember).length > 1;
 	const members = useMemo(() => new Map(graph.nodes.map((node) => [node.id, node])), [graph.nodes]);
-	const renameTarget = dialog?.kind === "rename" ? members.get(dialog.id) : undefined;
 
 	const showRename = (id: string) => {
 		setNodeMenu(null);
@@ -136,25 +110,14 @@ function WorkflowCanvasBody({
 		(source?: WorkflowNode) => {
 			const anchor = source ?? root;
 			const position = anchor ? (xy.getNode(anchor.id)?.position ?? anchor) : { x: 0, y: 0 };
-			const used = xy.getNodes();
-			const step = 130;
-			let x = position.x + 290;
-			let y = position.y;
-			for (
-				let i = 0;
-				i < WORKFLOW_LIMITS.members &&
-				used.some(
-					(node) => Math.abs(node.position.x - x) < 250 && Math.abs(node.position.y - y) < 105,
-				);
-				i++
-			) {
-				y += step;
-				if (y > coordinateLimit) {
-					y = position.y;
-					x -= 290;
-				}
-			}
-			setDialog({ kind: "worktree", source, position: workflowPosition({ x, y }) });
+			setDialog({
+				kind: "worktree",
+				sourceId: source?.id,
+				position: workflowNewWorktreePosition(
+					position,
+					xy.getNodes().map((node) => node.position),
+				),
+			});
 		},
 		[root, xy],
 	);
@@ -167,7 +130,7 @@ function WorkflowCanvasBody({
 		[],
 	);
 	const nodes = graph.nodes.map((member): CanvasCard => {
-		const canUse = member.available && member.status !== "archived";
+		const canUse = isWorkflowConnectionMember(member);
 		return {
 			id: member.id,
 			type: "workflowCard",
@@ -191,7 +154,7 @@ function WorkflowCanvasBody({
 				create: () => showWorktree(member),
 				connect: () => showConnection(member.id),
 				rename: graph.canWrite && member.canRename ? () => showRename(member.id) : undefined,
-				archive: () => setDialog({ kind: "archive", member }),
+				archive: () => setDialog({ kind: "archive", id: member.id }),
 			},
 		};
 	});
@@ -217,7 +180,9 @@ function WorkflowCanvasBody({
 		if (!source || !target || !sourceRect || !targetRect) return [];
 		const { from, to, forward, stepPosition } = workflowLinkPorts(sourceRect, targetRect);
 		const paired = targetsBySource.get(edge.toId)?.has(edge.fromId);
-		const name = (edge.typeId && typeNames.get(edge.typeId)) || t("workflow.untyped");
+		const name = edge.rule
+			? t(`workflow.send.${edge.rule.content.kind}`)
+			: (edge.typeId && typeNames.get(edge.typeId)) || t("workflow.untyped");
 		const label = `${t("workflow.direction", { from: source.title, to: target.title })} · ${name}`;
 		const color = forward ? "var(--nf-workflow-accent)" : "var(--nf-workflow-edge-return)";
 		return [
@@ -265,7 +230,13 @@ function WorkflowCanvasBody({
 		if (graph.canWrite) positions.onPositionChanges(drag.onChanges(changes));
 	};
 	const menuMember = nodeMenu && members.get(nodeMenu.id);
-	const archiveAvailable = graph.gitState === "ready" && graph.canWrite;
+	const menuItems = menuMember
+		? workflowSessionMenuItems(graph, menuMember.id, t, (selectedAction) => {
+				setNodeMenu(null);
+				if (selectedAction.kind === "worktree") showWorktree(menuMember);
+				else setDialog(selectedAction);
+			})
+		: [];
 	const ariaLabels = useMemo<Partial<AriaLabelConfig>>(
 		() => ({
 			"controls.ariaLabel": t("workflow.view.graph"),
@@ -300,18 +271,6 @@ function WorkflowCanvasBody({
 							disabled={!canCreate}
 						>
 							{t("workflow.createWorktree")}
-						</Button>
-					)}
-					{graph.canWrite && (
-						<Button
-							size="compact-xs"
-							variant="light"
-							leftSection={<IconCopy size={14} />}
-							aria-label={t("workflow.clone.title")}
-							title={t("workflow.clone.title")}
-							onClick={() => setDialog({ kind: "cloneConnections" })}
-						>
-							{t("workflow.clone.title")}
 						</Button>
 					)}
 					<ActionIcon
@@ -440,63 +399,13 @@ function WorkflowCanvasBody({
 					/>
 				</ReactFlow>
 			</Box>
-			{nodeMenu && menuMember && graph.canWrite && menuMember.available && (
+			{nodeMenu && menuMember && menuItems.length > 0 && (
 				<ContextMenu
 					x={nodeMenu.x}
 					y={nodeMenu.y}
 					ariaLabel={t("workflow.cardMenu", { title: menuMember.title })}
 					onClose={() => setNodeMenu(null)}
-					items={[
-						...(canCreate
-							? [
-									{
-										key: "worktree",
-										label: t("workflow.deriveWorktree"),
-										icon: <IconGitBranch size={14} />,
-										onSelect: () => {
-											setNodeMenu(null);
-											showWorktree(menuMember);
-										},
-									},
-								]
-							: []),
-						...(canConnect
-							? [
-									{
-										key: "connect",
-										label: t("workflow.connect"),
-										icon: <IconLink size={14} />,
-										onSelect: () => {
-											setNodeMenu(null);
-											showConnection(menuMember.id);
-										},
-									},
-								]
-							: []),
-						...(menuMember.canRename
-							? [
-									{
-										key: "rename",
-										label: t("workflow.renameSession"),
-										icon: <IconPencil size={14} />,
-										onSelect: () => showRename(menuMember.id),
-									},
-								]
-							: []),
-						...(archiveAvailable && menuMember.role === "worktree"
-							? [
-									{
-										key: "archive",
-										label: t("workflow.archive"),
-										icon: <IconArchive size={14} />,
-										onSelect: () => {
-											setNodeMenu(null);
-											setDialog({ kind: "archive", member: menuMember });
-										},
-									},
-								]
-							: []),
-					]}
+					items={menuItems}
 				/>
 			)}
 			{records && (
@@ -504,51 +413,16 @@ function WorkflowCanvasBody({
 					graph={graph}
 					kind={records}
 					onClose={() => setRecords(null)}
-					onRemove={(member) => setDialog({ kind: "remove", member })}
+					onRemove={(member) => setDialog({ kind: "remove", id: member.id })}
 				/>
 			)}
-			{dialog?.kind === "worktree" && worktreeSource && (
-				<WorkflowWorktreeDialog
-					rootId={graph.rootId}
+			{dialog && (
+				<WorkflowSessionDialog
+					graph={graph}
 					scope={scope}
-					source={worktreeSource}
-					derived={!!dialog.source}
-					position={dialog.position}
+					action={dialog}
+					onClose={() => setDialog(null)}
 					onCreated={onOpenSession}
-					onClose={() => setDialog(null)}
-				/>
-			)}
-			{dialog?.kind === "connection" && (
-				<WorkflowConnectionDialog
-					graph={graph}
-					scope={scope}
-					selection={dialog.selection}
-					onClose={() => setDialog(null)}
-				/>
-			)}
-			{dialog?.kind === "cloneConnections" && (
-				<WorkflowCloneConnectionsDialog
-					graph={graph}
-					scope={scope}
-					onClose={() => setDialog(null)}
-				/>
-			)}
-			{graph.canWrite && renameTarget?.canRename && (
-				<WorkflowRenameDialog
-					key={renameTarget.id}
-					rootId={graph.rootId}
-					member={renameTarget}
-					scope={scope}
-					onClose={() => setDialog(null)}
-				/>
-			)}
-			{(dialog?.kind === "archive" || dialog?.kind === "remove") && (
-				<WorkflowLifecycleDialog
-					rootId={graph.rootId}
-					scope={scope}
-					target={dialog.member}
-					kind={dialog.kind}
-					onClose={() => setDialog(null)}
 				/>
 			)}
 		</Box>

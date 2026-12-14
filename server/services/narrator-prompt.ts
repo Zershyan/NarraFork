@@ -505,3 +505,10 @@ export async function buildEffectiveSystemPrompt(
 		...(Object.keys(displays).length > 0 ? { displays } : {}),
 	};
 }
+
+export function withPrivateBehaviorFence(
+	prompt: string | null | undefined,
+	fence: string | undefined,
+) {
+	return fence ? [prompt, fence].filter(Boolean).join("\n\n") : (prompt ?? undefined);
+}

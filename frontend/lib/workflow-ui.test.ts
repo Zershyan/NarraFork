@@ -1,21 +1,19 @@
 import { describe, expect, test } from "bun:test";
 import { WORKFLOW_LIMITS, type WorkflowEdge, type WorkflowNode } from "@shared/workflow";
 import {
-	filterWorkflowPrompts,
 	parseWorkflowView,
 	readWorkflowLayout,
 	rememberWorkflowLayout,
 	type WorkflowLayout,
-	workflowCloneDrafts,
-	workflowCloneSources,
+	workflowConnectionLabels,
 	workflowCreateFields,
+	workflowDirectionDraft,
 	workflowDirections,
 	workflowDirectoryMatches,
 	workflowGitUrlLooksValid,
 	workflowNavigationBatches,
 	workflowPairVersion,
 	workflowPosition,
-	workflowPromptChoices,
 	workflowRequestId,
 	workflowSplitBounds,
 } from "./workflow-ui";
@@ -192,67 +190,27 @@ function direction(
 	return { id: `${fromId}:${toId}`, fromId, toId, prompt, typeId, revision: 1 };
 }
 
-test("已有提示词按内容、会话和类型搜索，同名会话可区分，不包含无效来源", () => {
-	const original = "完成检查后发送。\n请附上变更摘要。";
-	const catalog = {
-		nodes: [
+test("新规则仅替换所编辑的方向，保留相反方向的旧配置", () => {
+	const outgoing = direction("a", "b", "发送结果", "done");
+	const incoming = direction("b", "a", "旧回复");
+	const rule = { condition: { kind: "gitPushed" }, content: { kind: "mergeRequest" } } as const;
+	const modern = workflowDirectionDraft({ ...outgoing, prompt: "", typeId: null, rule });
+	expect(
+		workflowDirections({ id: "a" }, { id: "b" }, [modern, workflowDirectionDraft(incoming)]),
+	).toEqual([
+		{ fromId: "a", toId: "b", typeId: null, prompt: "", rule },
+		{ fromId: "b", toId: "a", typeId: null, prompt: incoming.prompt },
+	]);
+	expect(
+		workflowDirections({ id: "a" }, { id: "b" }, [
+			workflowDirectionDraft(undefined, true),
+			workflowDirectionDraft(undefined),
+		]),
+	).toEqual([]);
+	expect([
+		...workflowConnectionLabels([
 			connectionMember("a", { title: "审核", branch: "stage" }),
 			connectionMember("b", { title: "审核", branch: "test" }),
-			connectionMember("u", { available: false }),
-			connectionMember("r", { status: "archived" }),
-		],
-		types: [{ id: "result", name: "Result" }],
-		edges: [
-			direction("a", "b", original, "result"),
-			direction("b", "a", " \n"),
-			direction("a", "u", "hidden"),
-			direction("b", "r", "hidden"),
-			direction("a", "missing", "hidden"),
-		],
-	};
-	const choices = workflowPromptChoices(catalog, "无类型");
-	expect(choices).toHaveLength(1);
-	expect(filterWorkflowPrompts(choices, "ＴＥＳＴ result 变更摘要")).toEqual(choices);
-	expect(filterWorkflowPrompts(choices, "hidden")).toEqual([]);
-	expect(choices[0]).toMatchObject({ from: "审核 · stage", to: "审核 · test", prompt: original });
-	expect(workflowCloneSources(catalog)).toMatchObject([
-		{ pair: ["a", "b"], first: "审核 · stage", second: "审核 · test" },
-	]);
-});
-
-test("克隆将源的每个方向映射到按 A、B 顺序选择的目标，且不修改源", () => {
-	const outgoing = direction("a", "b", "第一行\n第二行", "done");
-	const incoming = direction("b", "a", "回复");
-	const old = direction("d", "c", "已有方向", "old");
-	const edges = [outgoing, incoming, old];
-	const catalog = { nodes: ["a", "b", "c", "d"].map((id) => connectionMember(id)), edges };
-	expect(workflowCloneSources(catalog).map(({ pair }) => pair)).toEqual([
-		["a", "b"],
-		["c", "d"],
-	]);
-	const cloned = workflowCloneDrafts(edges, ["a", "b"], ["d", "c"]);
-	expect(cloned).toEqual([
-		{ kind: "overwrite", draft: { enabled: true, typeId: "done", prompt: "第一行\n第二行" } },
-		{ kind: "add", draft: { enabled: true, typeId: null, prompt: "回复" } },
-	]);
-	if (!cloned) throw new Error("缺少克隆草稿");
-	expect(workflowDirections({ id: "d" }, { id: "c" }, [cloned[0].draft, cloned[1].draft])).toEqual([
-		{ fromId: "d", toId: "c", typeId: "done", prompt: "第一行\n第二行" },
-		{ fromId: "c", toId: "d", typeId: null, prompt: "回复" },
-	]);
-	expect(outgoing).toEqual(direction("a", "b", "第一行\n第二行", "done"));
-});
-
-test("仅克隆源存在的方向，保留目标反向，并拒绝原会话对及空来源", () => {
-	const source = direction("b", "a", "从源 B 发给源 A", "done");
-	const existing = direction("a", "c", "保留目标 A 发出的规则", "keep");
-	const edges = [source, existing];
-	expect(workflowCloneDrafts(edges, ["a", "b"], ["a", "c"])).toEqual([
-		{ kind: "keep", draft: { enabled: true, typeId: "keep", prompt: existing.prompt } },
-		{ kind: "add", draft: { enabled: true, typeId: "done", prompt: source.prompt } },
-	]);
-	expect(workflowCloneDrafts(edges, ["a", "b"], ["a", "d"])?.[0].kind).toBe("empty");
-	expect(workflowCloneDrafts(edges, ["a", "b"], ["b", "a"])).toBeNull();
-	expect(workflowCloneDrafts(edges, ["a", "b"], ["c", "c"])).toBeNull();
-	expect(workflowCloneDrafts(edges, ["b", "c"], ["a", "b"])).toBeNull();
+		]).values(),
+	]).toEqual(["审核 · stage", "审核 · test"]);
 });

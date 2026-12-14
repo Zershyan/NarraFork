@@ -15,6 +15,7 @@
 	"WORKFLOW_INVALID_GIT_URL": "请使用不含内嵌凭据的 HTTPS 或 SSH Git 地址。",
 	"WORKFLOW_INVALID_WORKTREE_NAME": "请填写 .worktree 下的单个目录名，不要填写路径或保留名称。",
 	"WORKFLOW_LIMIT": "已达到工作流的容量上限。",
+	"WORKFLOW_PRESET_EXISTS": "此范围内已有同名预设，请换一个名称。",
 	"WORKFLOW_MANAGED": "请在工作流中管理此会话的工作目录。",
 	"WORKFLOW_MEMBER_INACTIVE": "该成员的当前状态不支持此操作。",
 	"WORKFLOW_OPERATION_UNKNOWN": "操作结果尚不明确，请刷新后重试同一操作，不要新开一次操作。",

@@ -1,6 +1,6 @@
 {
-  "id": "2add658f-49d5-417c-8a42-9cb26b5412a5",
-  "prevId": "006dfc67-963a-43b2-807a-e2435dbc32b1",
+  "id": "a74d401b-cc2e-44f4-a8d3-c931b9fbfc46",
+  "prevId": "2add658f-49d5-417c-8a42-9cb26b5412a5",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -28122,6 +28122,18 @@
           "primaryKey": true,
           "notNull": true
         },
+        "source_message_id": {
+          "name": "source_message_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "event": {
+          "name": "event",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "root_id": {
           "name": "root_id",
           "type": "text",
@@ -28233,15 +28245,30 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "idx_workflow_check_source_message": {
+          "name": "idx_workflow_check_source_message",
+          "columns": [
+            {
+              "expression": "source_message_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
-        "workflow_checks_id_narrator_messages_id_fk": {
-          "name": "workflow_checks_id_narrator_messages_id_fk",
+        "workflow_checks_source_message_id_narrator_messages_id_fk": {
+          "name": "workflow_checks_source_message_id_narrator_messages_id_fk",
           "tableFrom": "workflow_checks",
           "tableTo": "narrator_messages",
           "columnsFrom": [
-            "id"
+            "source_message_id"
           ],
           "columnsTo": [
             "id"
@@ -28688,6 +28715,12 @@
           "primaryKey": false,
           "notNull": true
         },
+        "send_rule": {
+          "name": "send_rule",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "revision": {
           "name": "revision",
           "type": "integer",
@@ -28874,6 +28907,19 @@
           "primaryKey": false,
           "notNull": true,
           "default": 0
+        },
+        "duties": {
+          "name": "duties",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "duty_revision": {
+          "name": "duty_revision",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
         }
       },
       "indexes": {
@@ -28949,6 +28995,100 @@
         }
       },
       "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.workflow_navigation_preferences": {
+      "name": "workflow_navigation_preferences",
+      "schema": "",
+      "columns": {
+        "user_id": {
+          "name": "user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "root_id": {
+          "name": "root_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "child_order": {
+          "name": "child_order",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "pinned_children": {
+          "name": "pinned_children",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "revision": {
+          "name": "revision",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "idx_workflow_navigation_root": {
+          "name": "idx_workflow_navigation_root",
+          "columns": [
+            {
+              "expression": "root_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "workflow_navigation_preferences_user_id_users_id_fk": {
+          "name": "workflow_navigation_preferences_user_id_users_id_fk",
+          "tableFrom": "workflow_navigation_preferences",
+          "tableTo": "users",
+          "columnsFrom": [
+            "user_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "workflow_navigation_preferences_root_id_workflows_root_id_fk": {
+          "name": "workflow_navigation_preferences_root_id_workflows_root_id_fk",
+          "tableFrom": "workflow_navigation_preferences",
+          "tableTo": "workflows",
+          "columnsFrom": [
+            "root_id"
+          ],
+          "columnsTo": [
+            "root_id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "workflow_navigation_preferences_user_id_root_id_pk": {
+          "name": "workflow_navigation_preferences_user_id_root_id_pk",
+          "columns": [
+            "user_id",
+            "root_id"
+          ]
+        }
+      },
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},
@@ -29036,6 +29176,148 @@
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.workflow_presets": {
+      "name": "workflow_presets",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "root_id": {
+          "name": "root_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "user_id": {
+          "name": "user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "kind": {
+          "name": "kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "name": {
+          "name": "name",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "name_key": {
+          "name": "name_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "value": {
+          "name": "value",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "idx_workflow_presets_root": {
+          "name": "idx_workflow_presets_root",
+          "columns": [
+            {
+              "expression": "root_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "kind",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "name_key",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "idx_workflow_presets_user": {
+          "name": "idx_workflow_presets_user",
+          "columns": [
+            {
+              "expression": "user_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "kind",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "name_key",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "workflow_presets_root_id_workflows_root_id_fk": {
+          "name": "workflow_presets_root_id_workflows_root_id_fk",
+          "tableFrom": "workflow_presets",
+          "tableTo": "workflows",
+          "columnsFrom": [
+            "root_id"
+          ],
+          "columnsTo": [
+            "root_id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "workflow_presets_user_id_users_id_fk": {
+          "name": "workflow_presets_user_id_users_id_fk",
+          "tableFrom": "workflow_presets",
+          "tableTo": "users",
+          "columnsFrom": [
+            "user_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "ck_workflow_preset_scope": {
+          "name": "ck_workflow_preset_scope",
+          "value": "(\"root_id\" is null) <> (\"user_id\" is null)"
+        }
+      },
       "isRLSEnabled": false
     },
     "public.workflows": {
