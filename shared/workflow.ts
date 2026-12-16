@@ -134,6 +134,7 @@ export interface WorkflowSendRule {
 
 export type WorkflowDuty = { name: string; text: string };
 export type WorkflowDutySettings = { revision: number; duties: WorkflowDuty[] };
+export type WorkflowDutyPresetUpdate = WorkflowDuty & { expected: WorkflowDuty };
 export type WorkflowPresetScope = "workflow" | "global";
 type WorkflowPresetValue =
 	| { kind: "condition"; value: WorkflowSendCondition }

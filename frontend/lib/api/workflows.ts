@@ -4,6 +4,7 @@ import type {
 	WorkflowCreateResult,
 	WorkflowDirectoryState,
 	WorkflowDuty,
+	WorkflowDutyPresetUpdate,
 	WorkflowDutySettings,
 	WorkflowGraph,
 	WorkflowGraphMutation,
@@ -105,6 +106,12 @@ export const workflowsApi = {
 		request<WorkflowPreset>(`${rootPath(rootId)}/presets`, {
 			method: "POST",
 			body: JSON.stringify(input),
+		}),
+	updateGlobalDutyPreset: (rootId: string, presetId: string, input: WorkflowDutyPresetUpdate) =>
+		request<WorkflowPreset>(`${rootPath(rootId)}/presets/${encodeURIComponent(presetId)}`, {
+			method: "PATCH",
+			body: JSON.stringify(input),
+			maxResponseBytes: 16 * 1024,
 		}),
 	duties: (rootId: string, memberId: string, signal: AbortSignal) =>
 		request<WorkflowDutySettings>(

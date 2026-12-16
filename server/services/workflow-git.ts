@@ -1,7 +1,12 @@
 import { constants } from "node:fs";
 import { lstat, mkdir, open, opendir, realpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { GIT_BRANCH_LIST_LIMIT, isValidGitBranchName } from "@shared/git-branches";
+import {
+	GIT_BRANCH_LIST_LIMIT,
+	isValidGitBranchName,
+	matchingRemoteName,
+	upstreamBranchName,
+} from "@shared/git-branches";
 import {
 	isValidWorkflowWorktreeName,
 	isWorkflowBranchRef,
@@ -24,6 +29,7 @@ import {
 	parseProgramConfig,
 	untrustedProgramOverrides,
 } from "../lib/git-exec-hardening";
+import { PROJECT_PROMPT_FILENAMES } from "../lib/global-prompt-paths";
 import { envWithAmbientProxy } from "../lib/net/proxy-env";
 import { DEV_NULL } from "../lib/platform";
 import { type SafeSpawnResult, safeSpawn } from "../lib/spawn";
@@ -334,47 +340,160 @@ async function listRepositoryWorktrees(repo: WorkflowRepository, signal: AbortSi
 	return entries;
 }
 
+async function readWorkflowRefRows(
+	repo: WorkflowRepository,
+	prefix: "refs/heads" | "refs/remotes",
+	signal: AbortSignal,
+	limit: number,
+	sort: "refname" | "-committerdate",
+) {
+	const output = requireSuccess(
+		await git(
+			repo.cwd,
+			[
+				"for-each-ref",
+				`--sort=${sort}`,
+				`--count=${limit + 1}`,
+				"--format=%(refname)%00%(symref)",
+				prefix,
+			],
+			signal,
+			{ maxBytes: LIST_BYTES },
+		),
+		"listing branches",
+	);
+	return output.trimEnd().split(/\r?\n/u).filter(Boolean);
+}
+
+function workflowBranchRefOf(row: string): WorkflowBranchRef | undefined {
+	const [ref, symref] = row.split("\0");
+	return symref === "" && isWorkflowBranchRef(ref) ? ref : undefined;
+}
+
 export async function listWorkflowBranches(
 	repo: WorkflowRepository,
 	signal: AbortSignal,
 ): Promise<WorkflowBranchOptions> {
-	const readRefs = async (prefix: "refs/heads" | "refs/remotes") => {
-		const output = requireSuccess(
-			await git(
-				repo.cwd,
-				[
-					"for-each-ref",
-					"--sort=refname",
-					`--count=${GIT_BRANCH_LIST_LIMIT + 1}`,
-					"--format=%(refname)%00%(symref)",
-					prefix,
-				],
-				signal,
-				{ maxBytes: LIST_BYTES },
-			),
-			"listing branches",
-		);
-		return output.trimEnd().split(/\r?\n/u).filter(Boolean);
-	};
 	const [worktrees, local, remote] = await Promise.all([
 		listRepositoryWorktrees(repo, signal),
-		readRefs("refs/heads"),
-		readRefs("refs/remotes"),
+		readWorkflowRefRows(repo, "refs/heads", signal, GIT_BRANCH_LIST_LIMIT, "refname"),
+		readWorkflowRefRows(repo, "refs/remotes", signal, GIT_BRANCH_LIST_LIMIT, "refname"),
 	]);
 	const occupied = new Set(worktrees.map((entry) => entry.branch));
 	const branches = [
 		...local.slice(0, GIT_BRANCH_LIST_LIMIT),
 		...remote.slice(0, GIT_BRANCH_LIST_LIMIT),
-	].flatMap((line) => {
-		const [ref, symref] = line.split("\0");
-		return symref === "" && isWorkflowBranchRef(ref)
-			? [{ ref, checkedOut: occupied.has(ref) }]
-			: [];
+	].flatMap((row) => {
+		const ref = workflowBranchRefOf(row);
+		return ref ? [{ ref, checkedOut: occupied.has(ref) }] : [];
 	});
 	return {
 		branches,
 		truncated: local.length > GIT_BRANCH_LIST_LIMIT || remote.length > GIT_BRANCH_LIST_LIMIT,
 	};
+}
+
+const namingDocs = [...PROJECT_PROMPT_FILENAMES, "CONTRIBUTING.md", ".github/CONTRIBUTING.md"];
+const namingDocumentMaxBytes = 32 * 1024;
+const namingRefSampleSize = 64;
+
+async function readWorkflowNamingDocs(source: string, signal: AbortSignal) {
+	// 从来源提交读普通文档对象，不跟随工作目录中的文件链接。
+	const tree = requireSuccess(
+		await git(source, ["ls-tree", "-l", "-z", "HEAD", "--", ...namingDocs], signal),
+		"locating branch naming documents",
+	);
+	const blobs = new Map<string, string>();
+	for (const entry of tree.split("\0")) {
+		const match = /^100(?:644|755) blob ([\da-f]{40}|[\da-f]{64}) +([0-9]+)\t(.+)$/u.exec(entry);
+		if (match && Number(match[2]) <= namingDocumentMaxBytes) blobs.set(match[3], match[1]);
+	}
+	return Promise.all(
+		namingDocs.flatMap((filename) => {
+			const blob = blobs.get(filename);
+			return blob
+				? [
+						git(source, ["cat-file", "blob", blob], signal, {
+							maxBytes: namingDocumentMaxBytes,
+						}).then((result) => requireSuccess(result, "reading branch naming documents")),
+					]
+				: [];
+		}),
+	);
+}
+
+export async function readWorkflowBranchNamingEvidence(
+	repo: WorkflowRepository,
+	source: string,
+	signal: AbortSignal,
+) {
+	const [local, tracked, remotes, documents] = await Promise.all([
+		readWorkflowRefRows(repo, "refs/heads", signal, namingRefSampleSize, "-committerdate"),
+		readWorkflowRefRows(repo, "refs/remotes", signal, namingRefSampleSize, "-committerdate"),
+		git(repo.cwd, ["remote"], signal).then((result) =>
+			requireSuccess(result, "listing remotes").trimEnd().split(/\r?\n/u).filter(Boolean),
+		),
+		readWorkflowNamingDocs(source, signal),
+	]);
+	const examples = [
+		...local.slice(0, namingRefSampleSize).flatMap((row) => {
+			const ref = workflowBranchRefOf(row);
+			return ref?.startsWith("refs/heads/") ? [ref.slice("refs/heads/".length)] : [];
+		}),
+		...tracked.slice(0, namingRefSampleSize).flatMap((row) => {
+			const ref = workflowBranchRefOf(row);
+			if (!ref?.startsWith("refs/remotes/")) return [];
+			const upstream = ref.slice("refs/remotes/".length);
+			const remote = matchingRemoteName(remotes, upstream);
+			const branch = remote && upstreamBranchName(upstream, remote);
+			return branch ? [branch] : [];
+		}),
+	];
+	return { documents, examples };
+}
+
+export async function availableWorkflowBranchName(
+	repo: WorkflowRepository,
+	candidate: string,
+	signal: AbortSignal,
+) {
+	if (!isValidGitBranchName(candidate) || candidate === "HEAD")
+		throw new ValidationError("Invalid Git branch name", "WORKFLOW_INVALID_BRANCH");
+	const ignoreCase = process.platform === "win32" || process.platform === "darwin";
+	const findRef = async (ref: string) =>
+		requireSuccess(
+			await git(
+				repo.cwd,
+				[
+					"for-each-ref",
+					"--count=1",
+					"--format=%(refname)",
+					...(ignoreCase ? ["--ignore-case"] : []),
+					ref,
+				],
+				signal,
+			),
+			"checking branch availability",
+		).trim();
+	for (
+		let index = candidate.indexOf("/");
+		index !== -1;
+		index = candidate.indexOf("/", index + 1)
+	) {
+		const parentRef = `refs/heads/${candidate.slice(0, index)}`;
+		const found = await findRef(parentRef);
+		if (ignoreCase ? found.toLowerCase() === parentRef.toLowerCase() : found === parentRef)
+			throw workflowConflict(
+				"A local branch occupies the requested namespace",
+				"WORKFLOW_WORKTREE_EXISTS",
+			);
+	}
+	for (let attempt = 1; attempt <= 8; attempt++) {
+		const name = attempt === 1 ? candidate : `${candidate}-${attempt}`;
+		if (!isValidGitBranchName(name)) break;
+		if (!(await findRef(`refs/heads/${name}`))) return name;
+	}
+	throw workflowConflict("No available branch name in this namespace", "WORKFLOW_WORKTREE_EXISTS");
 }
 
 export async function listWorkflowCheckouts(repo: WorkflowRepository, signal: AbortSignal) {

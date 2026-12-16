@@ -1,11 +1,12 @@
 import {
 	WORKFLOW_LIMITS,
 	type WorkflowDuty,
+	type WorkflowDutyPresetUpdate,
 	type WorkflowDutySettings,
 	type WorkflowPreset,
 	type WorkflowPresetInput,
 } from "@shared/workflow";
-import { and, asc, eq, or } from "drizzle-orm";
+import { and, asc, eq, isNull, or } from "drizzle-orm";
 import { db } from "../db";
 import { workflowMembers, workflowPresets } from "../db/schema";
 import { NotFoundError } from "../lib/errors";
@@ -98,6 +99,13 @@ export function readWorkflowPresets(rootId: string, candidate: NarratorPrincipal
 		.map(presetOf);
 }
 
+const workflowPresetNameKey = (name: string) => name.normalize("NFKC").toLowerCase();
+const workflowPresetNameConflict = () =>
+	workflowConflict(
+		"A preset with this name already exists in this scope",
+		"WORKFLOW_PRESET_EXISTS",
+	);
+
 export function saveWorkflowPreset(
 	rootId: string,
 	candidate: NarratorPrincipal,
@@ -110,7 +118,7 @@ export function saveWorkflowPreset(
 		const scope = global
 			? eq(workflowPresets.userId, actor.userId)
 			: eq(workflowPresets.rootId, rootId);
-		const nameKey = input.name.normalize("NFKC").toLowerCase();
+		const nameKey = workflowPresetNameKey(input.name);
 		const existing = tx
 			.select()
 			.from(workflowPresets)
@@ -120,10 +128,7 @@ export function saveWorkflowPreset(
 		const sameName = existing.find((item) => item.nameKey === nameKey);
 		if (sameName) {
 			if (JSON.stringify(sameName.value) === JSON.stringify(input.value)) return presetOf(sameName);
-			throw workflowConflict(
-				"A preset with this name already exists in this scope",
-				"WORKFLOW_PRESET_EXISTS",
-			);
+			throw workflowPresetNameConflict();
 		}
 		if (existing.length >= WORKFLOW_LIMITS.presetsPerKind)
 			throw workflowConflict("Workflow preset limit reached", "WORKFLOW_LIMIT");
@@ -141,5 +146,45 @@ export function saveWorkflowPreset(
 			.returning()
 			.get();
 		return presetOf(created);
+	});
+}
+
+export function updateGlobalDutyPreset(
+	rootId: string,
+	presetId: string,
+	candidate: NarratorPrincipal,
+	input: WorkflowDutyPresetUpdate,
+) {
+	requireWorkflowBackend();
+	return db.transaction((tx) => {
+		const actor = requireRoot(tx, rootId, candidate.userId, "read");
+		const owner = and(
+			eq(workflowPresets.userId, actor.userId),
+			isNull(workflowPresets.rootId),
+			eq(workflowPresets.kind, "duty"),
+		);
+		const target = and(owner, eq(workflowPresets.id, presetId));
+		const current = tx.select().from(workflowPresets).where(target).get();
+		if (!current) throw new NotFoundError("Workflow preset", presetId);
+		if (current.name === input.name && current.value === input.text) return presetOf(current);
+		if (current.name !== input.expected.name || current.value !== input.expected.text)
+			throw workflowConflict("The duty preset changed", "WORKFLOW_PRESET_CHANGED");
+		const nameKey = workflowPresetNameKey(input.name);
+		if (nameKey !== current.nameKey) {
+			const duplicate = tx
+				.select({ id: workflowPresets.id })
+				.from(workflowPresets)
+				.where(and(owner, eq(workflowPresets.nameKey, nameKey)))
+				.get();
+			if (duplicate) throw workflowPresetNameConflict();
+		}
+		const updated = tx
+			.update(workflowPresets)
+			.set({ name: input.name, nameKey, value: input.text })
+			.where(target)
+			.returning()
+			.get();
+		if (!updated) throw new NotFoundError("Workflow preset", presetId);
+		return presetOf(updated);
 	});
 }

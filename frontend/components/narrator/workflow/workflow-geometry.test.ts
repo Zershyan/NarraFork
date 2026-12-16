@@ -5,6 +5,7 @@ import {
 	intersectsWorkflowViewport,
 	workflowBounds,
 	workflowCardRect,
+	workflowLinkDetour,
 	workflowLinkPorts,
 } from "./workflow-geometry";
 
@@ -35,6 +36,55 @@ test("实测边距决定斜排和横排端口，反向使用相对端口", () =>
 		to: "right",
 		forward: false,
 	});
+});
+
+const horizontalLink = {
+	sourceId: "source",
+	targetId: "target",
+	source: { x: 100, y: 40 },
+	target: { x: 580, y: 40 },
+	from: "right" as const,
+	offset: 14,
+	stepPosition: 0.5,
+	lane: 0 as const,
+};
+
+const routingCards = (...obstacles: ReturnType<typeof card>[]) =>
+	new Map(
+		[card("source", 0, 2, 100), card("target", 580, 2), ...obstacles].map((rect) => [
+			rect.id,
+			rect,
+		]),
+	);
+
+test("只有原折线附近的非端点卡片才触发绕行", () => {
+	expect(
+		workflowLinkDetour(horizontalLink, routingCards(card("elsewhere", 210, 125))),
+	).toBeUndefined();
+	const detour = workflowLinkDetour(horizontalLink, routingCards(card("between", 210, 2)));
+	expect(detour?.path).toStartWith("M100,40");
+	expect(detour?.path).toEndWith("L580,40");
+	expect(Math.abs((detour?.label.y ?? 40) - 40)).toBeGreaterThan(38);
+});
+
+test("可在错落的障碍间换边通过，不局限于单侧绕路", () => {
+	const detour = workflowLinkDetour(
+		horizontalLink,
+		routingCards(card("above", 175, -600, 130, 720), card("below", 365, 0, 130, 620)),
+	);
+	expect(detour?.path.match(/Q/g)?.length).toBeGreaterThanOrEqual(6);
+});
+
+test("卡片很近时缩小让距；端口被盖住或附近无路线时保留原线", () => {
+	expect(
+		workflowLinkDetour(horizontalLink, routingCards(card("narrow", 111, -10, 180, 100))),
+	).toBeDefined();
+	expect(
+		workflowLinkDetour(horizontalLink, routingCards(card("covers-port", 90, 0, 180, 100))),
+	).toBeUndefined();
+	expect(
+		workflowLinkDetour(horizontalLink, routingCards(card("wall", 180, -700, 130, 1500))),
+	).toBeUndefined();
 });
 
 test("中心与边缘分别选择各轴最近的同类锚点", () => {

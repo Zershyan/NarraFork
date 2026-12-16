@@ -2,20 +2,22 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type {
-	WorkflowBranchOptions,
-	WorkflowCreateInput,
-	WorkflowDutySettings,
-	WorkflowGraph,
-	WorkflowGraphMutation,
-	WorkflowNavigationMutation,
-	WorkflowNode,
-	WorkflowPreset,
-	WorkflowPresetInput,
-	WorkflowSummaryState,
-	WorkflowWorktreeInput,
-	WorkflowWorktreeTask,
-	WorkflowWorktreeTaskInput,
+import {
+	WORKFLOW_LIMITS,
+	type WorkflowBranchOptions,
+	type WorkflowCreateInput,
+	type WorkflowDutyPresetUpdate,
+	type WorkflowDutySettings,
+	type WorkflowGraph,
+	type WorkflowGraphMutation,
+	type WorkflowNavigationMutation,
+	type WorkflowNode,
+	type WorkflowPreset,
+	type WorkflowPresetInput,
+	type WorkflowSummaryState,
+	type WorkflowWorktreeInput,
+	type WorkflowWorktreeTask,
+	type WorkflowWorktreeTaskInput,
 } from "@shared/workflow";
 import puppeteer, { type Browser, type Page } from "puppeteer-core";
 
@@ -297,6 +299,18 @@ beforeAll(async () => {
 					};
 					summary = { status: "running", failure: null, canRetry: false, canSkip: true };
 					return Response.json({ ...current, createdId: "derived" });
+				}
+				const presetId = pathname.match(/\/presets\/([^/]+)$/u)?.[1];
+				if (request.method === "PATCH" && presetId) {
+					const preset = presets.find(({ id }) => id === decodeURIComponent(presetId));
+					if (!preset || preset.scope !== "global" || preset.kind !== "duty")
+						return Response.json({ code: "NOT_FOUND" }, { status: 404 });
+					const { name, text, expected } = body as WorkflowDutyPresetUpdate;
+					if (preset.name !== expected.name || preset.value !== expected.text)
+						return Response.json({ code: "WORKFLOW_PRESET_CHANGED" }, { status: 409 });
+					const updated = { ...preset, name, value: text };
+					presets = presets.map((item) => (item.id === preset.id ? updated : item));
+					return Response.json(updated);
 				}
 				if (pathname.endsWith("/presets")) {
 					if (request.method === "POST") {
@@ -1894,6 +1908,66 @@ test("上下错位时走上下端口，双向长标签可点击，深浅主题�
 	}, initial);
 }, 20_000);
 
+test("连线绕开中间会话，拖走卡片时恢复原线", async () => {
+	const initial = graph();
+	initial.nodes = [
+		root,
+		{ ...child, x: 0, y: 390 },
+		{ ...child, id: "obstacle", title: "Blocking session", x: 0, y: 160 },
+	];
+	await fixture(async (page) => {
+		const waitForRoutes = (detoured: boolean) =>
+			page.waitForFunction(
+				(detoured) => {
+					const root = document
+						.querySelector('[data-workflow-card="root"]')
+						?.getBoundingClientRect();
+					const obstacle = document
+						.querySelector('[data-workflow-card="obstacle"]')
+						?.getBoundingClientRect();
+					if (!root || !obstacle || obstacle.left < root.right !== detoured) return false;
+					return ["to", "from"].every((id) => {
+						const path = document.querySelector<SVGPathElement>(
+							`.react-flow__edge[data-id="${id}"] .react-flow__edge-path`,
+						);
+						const matrix = path?.getScreenCTM();
+						if (!path || !matrix) return false;
+						const length = path.getTotalLength();
+						let exitsColumn = false;
+						for (let distance = 0; distance < length; distance += 4) {
+							const { x, y } = path.getPointAtLength(distance).matrixTransform(matrix);
+							if (
+								x > obstacle.left &&
+								x < obstacle.right &&
+								y > obstacle.top &&
+								y < obstacle.bottom
+							)
+								return false;
+							if (x < root.left - 2 || x > root.right + 2) exitsColumn = true;
+						}
+						return length > 0 && exitsColumn === detoured;
+					});
+				},
+				{},
+				detoured,
+			);
+		await waitForRoutes(true);
+		await waitForHitTarget(page, [
+			'[data-workflow-direction="to"]',
+			'[data-workflow-direction="from"]',
+		]);
+		const point = await cardPoint(page, "obstacle");
+		await page.mouse.move(point.x, point.y);
+		await page.mouse.down();
+		await page.mouse.move(point.x + 310, point.y, { steps: 8 });
+		await waitForRoutes(false);
+		expect(positionSaves()).toHaveLength(0);
+		await Promise.all([nextPositionSave(page), page.mouse.up()]);
+		await waitForRoutes(false);
+		expect(positionSaves()).toHaveLength(1);
+	}, initial);
+}, 20_000);
+
 function edgeSaves() {
 	return requests
 		.map(({ body }) => body as WorkflowGraphMutation | null)
@@ -2098,6 +2172,88 @@ test("侧栏职责设置可多选工作流和全局职责", async () => {
 				{ name: "Testing guide", text: "Run targeted tests" },
 			],
 		});
+	});
+}, 20_000);
+
+async function openGraphDutySettings(page: Page) {
+	await page.waitForSelector('[data-workflow-card="child"]');
+	const point = await cardPoint(page, "child");
+	await page.mouse.click(point.x, point.y, { button: "right" });
+	await page.locator('[data-context-menu-item="duties"]').click();
+}
+
+test("会话职责已满也能打开全局预设，未保存时显示空状态", async () => {
+	await fixture(async (page) => {
+		duties = {
+			revision: 0,
+			duties: Array.from({ length: WORKFLOW_LIMITS.duties }, (_, index) => ({
+				name: `Duty ${index + 1}`,
+				text: "Existing duty",
+			})),
+		};
+		await openGraphDutySettings(page);
+		await locate(page, "Edit global presets", true).click();
+		await page.locator('::-p-text("No global duty presets yet.")').wait();
+		await page.keyboard.press("Escape");
+		await page.waitForSelector(`${activeDialog} li [title="Duty 1"]`);
+		expect(await page.$$(`${activeDialog} li`)).toHaveLength(WORKFLOW_LIMITS.duties);
+	});
+}, 20_000);
+
+test("可编辑个人全局职责预设，过期时保留输入，更新不改会话职责", async () => {
+	await fixture(async (page) => {
+		const original = { name: "Testing guide", text: "Run tests" };
+		const newer = { ...original, text: "Run the smoke tests first" };
+		const updated = { name: "Release checklist", text: "Run release checks" };
+		const personal = { id: "personal", kind: "duty", scope: "global" } as const;
+		presets = [
+			{ ...personal, name: original.name, value: original.text },
+			{ id: "shared", kind: "duty", scope: "workflow", name: "Team duty", value: "Shared text" },
+			{
+				id: "delivery",
+				kind: "content",
+				scope: "global",
+				name: "Reply",
+				value: { kind: "conclusion" },
+			},
+		];
+		const previousDuties = { revision: 0, duties: [original] };
+		duties = previousDuties;
+		await openGraphDutySettings(page);
+		await locate(page, "Edit global presets", true).click();
+		const option = await workflowOption(page, "Global duty preset", original.name, "");
+		expect(
+			await page.$$eval(`${activeDialog} [role="option"]`, (items) =>
+				items.map((item) => item.textContent?.trim()),
+			),
+		).toEqual([original.name]);
+		await option.click();
+		await page.waitForSelector(dutyDescriptionInput);
+		expect(await page.$eval(dutyDescriptionInput, (area) => area.value)).toBe(original.text);
+
+		presets[0] = { ...personal, name: newer.name, value: newer.text };
+		await fillDutyForm(page, updated.name, updated.text);
+		await locate(page, "Save", true).click();
+		await page.locator('::-p-text("This preset changed in another window.")').wait();
+		expect(await page.$eval(dutyDescriptionInput, (area) => area.value)).toBe(updated.text);
+		await locate(page, "Load latest preset", true).click();
+		await page.waitForFunction(
+			(dialog, expected) =>
+				document.querySelector<HTMLTextAreaElement>(`${dialog} textarea`)?.value === expected,
+			{},
+			activeDialog,
+			newer.text,
+		);
+		await fillDutyForm(page, updated.name, updated.text);
+		await locate(page, "Save", true).click();
+		await page.waitForSelector(dutyNameInput, { hidden: true });
+		expect(presets[0]).toEqual({ ...personal, name: updated.name, value: updated.text });
+		expect(duties).toEqual(previousDuties);
+		await chooseWorkflowOption(page, "Add a preset duty", updated.name);
+		await page.waitForSelector(`${activeDialog} li [title="${updated.name}"]`);
+		await locate(page, "Save", true).click();
+		await page.waitForSelector('[role="dialog"]', { hidden: true });
+		expect(duties).toEqual({ revision: 1, duties: [original, updated] });
 	});
 }, 20_000);
 

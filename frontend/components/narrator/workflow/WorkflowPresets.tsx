@@ -1,5 +1,10 @@
 import { Button, Group, Popover, Stack, Text, TextInput } from "@mantine/core";
-import { WORKFLOW_LIMITS, type WorkflowPreset, type WorkflowPresetInput } from "@shared/workflow";
+import {
+	WORKFLOW_LIMITS,
+	type WorkflowDutyPresetUpdate,
+	type WorkflowPreset,
+	type WorkflowPresetInput,
+} from "@shared/workflow";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { TFunction } from "i18next";
 import { useState } from "react";
@@ -14,10 +19,28 @@ export const validWorkflowText = (text: string) =>
 export const validWorkflowName = (name: string) =>
 	!!name.trim() && name.trim().length <= WORKFLOW_LIMITS.typeName && !/\p{Cc}/u.test(name.trim());
 
-export function useWorkflowPresets(rootId: string, scope: RecentTabsScope) {
+const workflowPresetsKey = (scope: RecentTabsScope) => ["workflow-presets", scope] as const;
+
+function useWorkflowPresetMutation<T>(
+	scope: RecentTabsScope,
+	submit: (input: T) => Promise<WorkflowPreset>,
+) {
 	const qc = useQueryClient();
+	return useMutation({
+		meta: { suppressErrorToast: true },
+		mutationFn: async (input: T) => {
+			requireRecentTabsScope(scope);
+			const result = await submit(input);
+			requireRecentTabsScope(scope);
+			return result;
+		},
+		onSuccess: () => qc.invalidateQueries({ queryKey: workflowPresetsKey(scope) }),
+	});
+}
+
+export function useWorkflowPresets(rootId: string, scope: RecentTabsScope) {
 	const query = useQuery({
-		queryKey: ["workflow-presets", scope, rootId],
+		queryKey: [...workflowPresetsKey(scope), rootId],
 		queryFn: async ({ signal }) => {
 			requireRecentTabsScope(scope);
 			const result = await workflowsApi.presets(rootId, signal);
@@ -27,17 +50,18 @@ export function useWorkflowPresets(rootId: string, scope: RecentTabsScope) {
 		retry: false,
 		staleTime: 10_000,
 	});
-	const save = useMutation({
-		meta: { suppressErrorToast: true },
-		mutationFn: async (input: WorkflowPresetInput) => {
-			requireRecentTabsScope(scope);
-			const result = await workflowsApi.savePreset(rootId, input);
-			requireRecentTabsScope(scope);
-			return result;
-		},
-		onSuccess: () => qc.invalidateQueries({ queryKey: ["workflow-presets", scope] }),
-	});
+	const save = useWorkflowPresetMutation(scope, (input: WorkflowPresetInput) =>
+		workflowsApi.savePreset(rootId, input),
+	);
 	return { ...query, presets: query.data?.presets ?? [], save };
+}
+
+export function useUpdateGlobalDutyPreset(rootId: string, scope: RecentTabsScope) {
+	return useWorkflowPresetMutation(
+		scope,
+		({ presetId, input }: { presetId: string; input: WorkflowDutyPresetUpdate }) =>
+			workflowsApi.updateGlobalDutyPreset(rootId, presetId, input),
+	);
 }
 
 export type WorkflowPresetLibrary = ReturnType<typeof useWorkflowPresets>;

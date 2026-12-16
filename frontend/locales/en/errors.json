@@ -18,6 +18,7 @@
 	"WORKFLOW_INHERIT_LIMIT": "The selected session configuration is too large. Select fewer items and retry.",
 	"WORKFLOW_SOURCE_CONFIG_CHANGED": "The source session configuration changed. Please retry.",
 	"WORKTREE_NAME_GENERATION_FAILED": "Could not generate a branch name. Retry or enter a custom branch name.",
+	"WORKFLOW_PRESET_CHANGED": "This preset changed in another window. Load the latest preset before saving.",
 	"WORKFLOW_PRESET_EXISTS": "A preset with that name already exists in this scope.",
 	"WORKFLOW_MANAGED": "Manage this session's working directory from the workflow.",
 	"WORKFLOW_MEMBER_INACTIVE": "This operation is not available in the member's current state.",

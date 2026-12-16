@@ -38,11 +38,11 @@ const custom = z.strictObject({ kind: z.literal("custom"), text: ruleText });
 const condition = z.union([z.strictObject({ kind: z.enum(workflowConditionPresets) }), custom]);
 const content = z.union([z.strictObject({ kind: z.enum(workflowContentPresets) }), custom]);
 const rule = z.strictObject({ condition, content });
-const duties = z
-	.array(z.strictObject({ name: presetName, text: ruleText }))
-	.max(WORKFLOW_LIMITS.duties);
+const duty = z.strictObject({ name: presetName, text: ruleText });
+const duties = z.array(duty).max(WORKFLOW_LIMITS.duties);
 
 export const workflowDutiesSchema = z.strictObject({ expectedRevision: revision, duties });
+export const workflowDutyPresetUpdateSchema = duty.extend({ expected: duty });
 
 const scope = z.enum(["workflow", "global"]);
 export const workflowPresetSchema = z.discriminatedUnion("kind", [

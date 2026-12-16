@@ -971,7 +971,7 @@ describe("工作树命名与配置继承", () => {
 			generateWorktreeBranchName(() => new Promise<string>(() => {}), signal(), { timeoutMs: 10 }),
 		).rejects.toMatchObject({ code: "WORKTREE_NAME_GENERATION_FAILED" });
 		const result = await suggestWorkflowWorktreeBranch(root.id, input, actor, signal(), generate);
-		expect(result.branch).toMatch(/^nf\/verify-worktree-[a-f\d]{10}$/u);
+		expect(result.branch).toBe("verify-worktree");
 		expect(
 			(await readWorkflowBranches(root.id, actor, signal())).branches.map(({ ref }) => ref),
 		).toEqual(["refs/heads/main"]);
@@ -1013,6 +1013,85 @@ describe("工作树命名与配置继承", () => {
 			),
 		).rejects.toMatchObject({ code: "WORKFLOW_MEMBER_INACTIVE" });
 		expect(modelCalls).toBe(1);
+	}, 20_000);
+
+	test("参考本地和缓存远端分支，普通名字只在重名或子引用冲突时追加数字", async () => {
+		const root = await createWorkflow({ cwd: repoPath, requestId: generateId() }, actor, signal());
+		for (const branch of [
+			"feat/older-panel",
+			"fix/older-error",
+			"nf/generated-task",
+			"team/generated-task",
+		]) {
+			await git(repoPath, "branch", branch);
+		}
+		await git(repoPath, "remote", "add", "origin", "https://example.invalid/workflow.git");
+		await git(repoPath, "update-ref", "refs/remotes/origin/docs/guide", "HEAD");
+		const input = { sourceId: root.id, requirement: "实现聊天面板" };
+		const model = spyOn(agent, "summaryGenerate").mockResolvedValue({ text: "feat/chat-panel" });
+		try {
+			expect(await suggestWorkflowWorktreeBranch(root.id, input, actor, signal())).toEqual({
+				branch: "feat/chat-panel",
+			});
+			const prompt = model.mock.calls[0]?.[1];
+			for (const example of ["feat/older-panel", "fix/older-error", "docs/guide"])
+				expect(prompt).toContain(example);
+			expect(prompt).not.toContain("nf/generated-task");
+			expect(prompt).not.toContain("team/generated-task");
+			expect(prompt).not.toContain("origin/docs/guide");
+
+			await git(repoPath, "branch", "feat/chat-panel");
+			await git(repoPath, "branch", "feat/chat-panel-2/wip");
+			const refs = await git(repoPath, "for-each-ref", "--format=%(refname)", "refs/heads");
+			expect(await suggestWorkflowWorktreeBranch(root.id, input, actor, signal())).toEqual({
+				branch: "feat/chat-panel-3",
+			});
+			expect(await git(repoPath, "for-each-ref", "--format=%(refname)", "refs/heads")).toBe(refs);
+		} finally {
+			model.mockRestore();
+		}
+	}, 20_000);
+
+	test("来源提交中的命名约定优先，错误前缀和被占用的命名空间不改 Git", async () => {
+		await writeFile(
+			join(repoPath, "AGENTS.md"),
+			"# 内部说明\n只供内部阅读\n## 分支命名\n使用 `change/<名称>`\n",
+		);
+		await git(repoPath, "add", "--", "AGENTS.md");
+		await git(
+			repoPath,
+			"-c",
+			"user.email=test@example.invalid",
+			"-c",
+			"user.name=Test",
+			"commit",
+			"-qm",
+			"branch instructions",
+		);
+		await git(repoPath, "branch", "feat/historical");
+		const root = await createWorkflow({ cwd: repoPath, requestId: generateId() }, actor, signal());
+		const input = { sourceId: root.id, requirement: "整理面板" };
+		const model = spyOn(agent, "summaryGenerate")
+			.mockResolvedValueOnce({ text: "feat/panel" })
+			.mockResolvedValue({ text: "change/panel" });
+		try {
+			await expect(
+				suggestWorkflowWorktreeBranch(root.id, input, actor, signal()),
+			).rejects.toMatchObject({ reason: "invalid" });
+			expect(await suggestWorkflowWorktreeBranch(root.id, input, actor, signal())).toEqual({
+				branch: "change/panel",
+			});
+			expect(model.mock.calls[0]?.[1]).toContain('"change/"');
+			expect(model.mock.calls[0]?.[1]).not.toContain("只供内部阅读");
+			await git(repoPath, "branch", "change");
+			const refs = await git(repoPath, "for-each-ref", "--format=%(refname)", "refs/heads");
+			await expect(
+				suggestWorkflowWorktreeBranch(root.id, input, actor, signal()),
+			).rejects.toMatchObject({ code: "WORKFLOW_WORKTREE_EXISTS" });
+			expect(await git(repoPath, "for-each-ref", "--format=%(refname)", "refs/heads")).toBe(refs);
+		} finally {
+			model.mockRestore();
+		}
 	}, 20_000);
 
 	test("全局摘要模型优先，留空时回退到工作树预设或继承的来源模型", async () => {
@@ -1310,7 +1389,8 @@ describe("后台工作树创建", () => {
 		return listWorkflowCheckouts(repo, signal());
 	};
 
-	test("HTTP 先返回 202，断开后仍完成，同一提交只命名和创建一次", async () => {
+	test("HTTP 先返回 202，断开后仍按项目规范完成，同一提交只命名和创建一次", async () => {
+		await git(repoPath, "branch", "feat/queued-worktree");
 		const root = await createWorkflow({ cwd: repoPath, requestId: generateId() }, actor, signal());
 		const app = new Hono();
 		app.use("*", async (c, next) => {
@@ -1322,14 +1402,23 @@ describe("后台工作树创建", () => {
 			return c.json({ code: error.code }, error.statusCode as ContentfulStatusCode);
 		});
 		app.route("/", workflowRoutes);
-		const model = Promise.withResolvers<{ branch: string }>();
+		const model = Promise.withResolvers<string>();
 		let modelCalls = 0;
 		startWorkflowWorktreeQueue(true, {
-			suggest: (_root, _input, signalActor) => {
-				modelCalls++;
-				expect(signalActor.userId).toBe(actor.userId);
-				return model.promise;
-			},
+			suggest: (rootId, input, requester, active) =>
+				suggestWorkflowWorktreeBranch(
+					rootId,
+					input,
+					requester,
+					active,
+					(principal, _source, _requirement, _signal, _fallback, guide) => {
+						modelCalls++;
+						expect(principal.userId).toBe(actor.userId);
+						expect(guide.prefixes).toEqual(["feat/"]);
+						return model.promise;
+					},
+					{ background: true },
+				),
 		});
 		const client = new AbortController();
 		const input = proposal(root.id, { title: "后台会话", inheritConfig: [] });
@@ -1355,11 +1444,14 @@ describe("后台工作树创建", () => {
 			expect(await replay.json()).toMatchObject({ task: { id: input.requestId } });
 			const conflict = await submit({ ...input, requirement: "另一份需求" });
 			expect(conflict.status).toBe(409);
-			model.resolve({ branch: "nf/queued-worktree-1234567890" });
+			model.resolve("feat/queued-worktree");
 			const result = await waitForTask(root.id, input.requestId, "succeeded");
 			expect(result.createdId).toBeTruthy();
+			expect(result.branch).toBe("feat/queued-worktree-2");
 			expect(modelCalls).toBe(1);
-			expect(await checkouts()).toHaveLength(1);
+			const created = await checkouts();
+			expect(created).toHaveLength(1);
+			expect(created[0].branch).toBe(result.branch);
 			const detail = await app.request(`${path}/${input.requestId}`);
 			expect(await detail.json()).toEqual({ task: result });
 			expect(
@@ -1373,7 +1465,7 @@ describe("后台工作树创建", () => {
 					.get(),
 			).toEqual({ requirement: null, options: null });
 		} finally {
-			model.resolve({ branch: "nf/queued-worktree-1234567890" });
+			model.resolve("feat/queued-worktree");
 		}
 	}, 25_000);
 
@@ -1600,3 +1692,93 @@ test("个人子工作树排序置顶、预设范围和职责版本相互独立",
 		changeWorkflowDuties(root.id, a.createdId, actor, { expectedRevision: 0, duties }),
 	).toThrow();
 });
+
+test("HTTP 只原地编辑自己的全局职责预设，拒绝重名、过期和越权更新", async () => {
+	const root = await createWorkflow({ cwd: repoPath, requestId: generateId() }, actor, signal());
+	const admin = { userId: generateId(), isAdmin: true };
+	db.insert(users)
+		.values({
+			id: admin.userId,
+			username: admin.userId,
+			role: "admin",
+			passwordHash: "fixture",
+			createdAt: new Date().toISOString(),
+		})
+		.run();
+	const old = { name: "审阅", text: "旧说明" };
+	const next = { name: "发布职责", text: "新说明" };
+	const personal = (name: string, value: string, principal = actor) =>
+		saveWorkflowPreset(root.id, principal, { kind: "duty", scope: "global", name, value });
+	const preset = personal(old.name, old.text);
+	const duplicate = personal("QA", "测试说明");
+	const others = personal(next.name, "管理员的说明", admin);
+	const shared = saveWorkflowPreset(root.id, actor, {
+		kind: "duty",
+		scope: "workflow",
+		name: next.name,
+		value: "当前工作流说明",
+	});
+	const condition = saveWorkflowPreset(root.id, actor, {
+		kind: "condition",
+		scope: "global",
+		name: next.name,
+		value: { kind: "userRequested" },
+	});
+	const duties = changeWorkflowDuties(root.id, root.id, actor, {
+		expectedRevision: 0,
+		duties: [old],
+	});
+
+	const patchAs = (principal: typeof actor) => {
+		const app = new Hono();
+		app.use("*", async (c, forward) => {
+			c.set("user", {
+				sub: principal.userId,
+				role: principal.isAdmin ? "admin" : "user",
+				iat: 0,
+				exp: 0,
+			});
+			await forward();
+		});
+		app.onError((error, c) => {
+			if (!(error instanceof AppError)) throw error;
+			return c.json({ code: error.code }, error.statusCode as ContentfulStatusCode);
+		});
+		app.route("/", workflowRoutes);
+		return (id: string, body: unknown) =>
+			app.request(`/${root.id}/presets/${id}`, {
+				method: "PATCH",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify(body),
+			});
+	};
+	const patch = patchAs(actor);
+	const input = { ...next, expected: old };
+	for (const [asUser, id] of [
+		[patchAs(admin), preset.id],
+		[patch, others.id],
+		[patch, shared.id],
+		[patch, condition.id],
+	] as const) {
+		expect((await asUser(id, input)).status).toBe(404);
+	}
+	expect((await patch(preset.id, { ...input, scope: "workflow" })).status).toBe(400);
+	const collision = await patch(preset.id, { ...input, name: "ｑａ" });
+	expect(collision.status).toBe(409);
+	expect(await collision.json()).toEqual({ code: "WORKFLOW_PRESET_EXISTS" });
+
+	const updated = { ...preset, name: next.name, value: next.text };
+	for (let i = 0; i < 2; i++) {
+		const response = await patch(preset.id, input);
+		expect(response.status).toBe(200);
+		expect(await response.json()).toEqual(updated);
+	}
+	const stale = await patch(preset.id, { ...input, text: "过期的修改" });
+	expect(stale.status).toBe(409);
+	expect(await stale.json()).toEqual({ code: "WORKFLOW_PRESET_CHANGED" });
+	expect(readWorkflowPresets(root.id, actor)).toEqual(
+		expect.arrayContaining([updated, duplicate, shared, condition]),
+	);
+	expect(readWorkflowPresets(root.id, actor)).toHaveLength(4);
+	expect(readWorkflowDuties(root.id, root.id, actor)).toEqual(duties);
+}, 20_000);

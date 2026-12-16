@@ -47,6 +47,7 @@ import {
 } from "./workflow-archive";
 import {
 	addWorkflowCheckout,
+	availableWorkflowBranchName,
 	canonicalWorkflowDirectory,
 	cloneWorkflowRepository,
 	directoryIsEmpty,
@@ -54,6 +55,7 @@ import {
 	inspectWorkflowDirectory,
 	listWorkflowBranches,
 	listWorkflowCheckouts,
+	readWorkflowBranchNamingEvidence,
 	readWorkflowRepository,
 	requireWorkflowDevice,
 	unlockWorkflowAttachment,
@@ -89,7 +91,12 @@ import {
 } from "./workflow-session-inheritance";
 import { enqueueWorkflowSummary, wakeWorkflowSummaryQueue } from "./workflow-summary";
 import { withWorkspaceRepositoryLock } from "./workspace-context-service";
-import { generateWorktreeBranchName, requestWorktreeBranchSlug } from "./worktree-branch-naming";
+import {
+	generateWorkflowBranchName,
+	requestWorkflowBranchCandidate,
+	WorktreeBranchNameError,
+	workflowBranchNamingGuide,
+} from "./worktree-branch-naming";
 import { revalidateLifecycleTarget, withLifecycleContext } from "./worktree-lifecycle-guard";
 
 type Narrator = typeof narrators.$inferSelect;
@@ -370,17 +377,7 @@ export async function suggestWorkflowWorktreeBranch(
 	input: WorkflowBranchNamingInput,
 	candidate: NarratorPrincipal,
 	signal: AbortSignal,
-	generate = (
-		actor: NarratorPrincipal,
-		sourceId: string,
-		requirement: string,
-		signal: AbortSignal,
-		fallbackModel?: string,
-	) =>
-		requestWorktreeBranchSlug(actor, sourceId, requirement, signal, {
-			workflow: true,
-			fallbackModel,
-		}),
+	generate = requestWorkflowBranchCandidate,
 	options: { background?: boolean } = {},
 ): Promise<{ branch: string }> {
 	requireWorkflowBackend();
@@ -389,8 +386,12 @@ export async function suggestWorkflowWorktreeBranch(
 	const { member, source } = await loadWorkflowSource(root.id, input.sourceId, actor, signal);
 	const repo = await authorizeWorkflowRepository(binding, signal);
 	await assertSourceRepository(repo, member.path, signal);
-	return {
-		branch: await generateWorktreeBranchName(
+	const gitSignal = () => AbortSignal.any([signal, AbortSignal.timeout(8_000)]);
+	try {
+		const guide = workflowBranchNamingGuide(
+			await readWorkflowBranchNamingEvidence(repo, member.path, gitSignal()),
+		);
+		const branch = await generateWorkflowBranchName(
 			(namingSignal) =>
 				generate(
 					actor,
@@ -398,11 +399,22 @@ export async function suggestWorkflowWorktreeBranch(
 					input.requirement,
 					namingSignal,
 					selectedWorktreeModel(source, input) ?? workflowSourceModelOf(source),
+					guide,
 				),
+			guide,
 			signal,
 			options,
-		),
-	};
+		);
+		return { branch: await availableWorkflowBranchName(repo, branch, gitSignal()) };
+	} catch (error) {
+		signal.throwIfAborted();
+		if (
+			error instanceof WorktreeBranchNameError ||
+			(error instanceof AppError && error.code === "WORKFLOW_WORKTREE_EXISTS")
+		)
+			throw error;
+		throw new WorktreeBranchNameError("generation_failed");
+	}
 }
 async function withWorkflowRepository<T>(
 	rootId: string,

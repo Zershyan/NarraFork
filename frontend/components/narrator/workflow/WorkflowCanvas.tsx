@@ -130,16 +130,24 @@ function WorkflowCanvasBody({
 		},
 		[],
 	);
-	const nodes = graph.nodes.map((member): CanvasCard => {
+	const previewPositions = drag.preview?.positions;
+	const { cards, rects } = useMemo(() => {
+		const cards = graph.nodes.map((member) => ({
+			id: member.id,
+			member,
+			position: previewPositions?.get(member.id) ??
+				positions.local.get(member.id) ?? { x: member.x, y: member.y },
+			measured: measured.get(member.id),
+		}));
+		return { cards, rects: new Map(cards.map((card) => [card.id, workflowCardRect(card)])) };
+	}, [graph.nodes, measured, positions.local, previewPositions]);
+	const nodes = cards.map(({ member, ...geometry }): CanvasCard => {
 		const canUse = isWorkflowConnectionMember(member);
 		return {
-			id: member.id,
+			...geometry,
 			type: "workflowCard",
-			position: drag.preview?.positions.get(member.id) ??
-				positions.local.get(member.id) ?? { x: member.x, y: member.y },
-			dragging: drag.preview?.positions.has(member.id) ?? false,
+			dragging: previewPositions?.has(member.id) ?? false,
 			selected: selected.has(member.id),
-			measured: measured.get(member.id),
 			draggable: graph.canWrite && canUse,
 			connectable: canConnect && canUse,
 			ariaLabel: member.title,
@@ -159,7 +167,6 @@ function WorkflowCanvasBody({
 			},
 		};
 	});
-	const rects = new Map(nodes.map((node) => [node.id, workflowCardRect(node)]));
 	const typeNames = useMemo(
 		() => new Map(graph.types.map((type) => [type.id, type.name])),
 		[graph.types],
@@ -202,6 +209,7 @@ function WorkflowCanvasBody({
 					label,
 					lane: paired ? (forward ? -1 : 1) : 0,
 					stepPosition: paired ? stepPosition : 0.5,
+					cardRects: rects,
 					open: () => showConnection(source.id, target.id, false),
 				},
 			},

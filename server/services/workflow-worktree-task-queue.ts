@@ -111,7 +111,9 @@ async function runWorktreeTask(queue: Queue, job: WorkflowWorktreeTaskRow) {
 			? "naming_timeout"
 			: error instanceof WorktreeBranchNameError
 				? (`naming_${error.reason}` as const)
-				: "source_unavailable";
+				: error instanceof AppError && error.code === "WORKFLOW_WORKTREE_EXISTS"
+					? error.code
+					: "source_unavailable";
 		failWorkflowWorktreeNaming(job, failure);
 		return;
 	}

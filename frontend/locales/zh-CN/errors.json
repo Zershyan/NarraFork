@@ -18,6 +18,7 @@
 	"WORKFLOW_INHERIT_LIMIT": "要继承的会话配置过长，请减少勾选项后重试。",
 	"WORKFLOW_SOURCE_CONFIG_CHANGED": "来源会话的配置已经变化，请重试。",
 	"WORKTREE_NAME_GENERATION_FAILED": "未能生成分支名，可以重试或改用自定义分支名。",
+	"WORKFLOW_PRESET_CHANGED": "此预设已在其他窗口修改，请加载最新预设后再保存。",
 	"WORKFLOW_PRESET_EXISTS": "此范围内已有同名预设，请换一个名称。",
 	"WORKFLOW_MANAGED": "请在工作流中管理此会话的工作目录。",
 	"WORKFLOW_MEMBER_INACTIVE": "该成员的当前状态不支持此操作。",

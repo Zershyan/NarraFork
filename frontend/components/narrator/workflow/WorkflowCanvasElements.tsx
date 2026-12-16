@@ -19,10 +19,16 @@ import {
 	type NodeProps,
 	Position,
 } from "@xyflow/react";
-import { memo } from "react";
+import { memo, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { NarratorStatusIcon } from "../../nav/NarratorStatusIcon";
-import { WORKFLOW_CARD_HEIGHT, WORKFLOW_CARD_WIDTH } from "./workflow-geometry";
+import {
+	WORKFLOW_CARD_HEIGHT,
+	WORKFLOW_CARD_WIDTH,
+	WORKFLOW_LINK_RADIUS,
+	type WorkflowCardRect,
+	workflowLinkDetour,
+} from "./workflow-geometry";
 
 export type CanvasCard = Node<
 	{
@@ -47,6 +53,7 @@ export type CanvasDirection = Edge<
 		label: string;
 		lane: -1 | 0 | 1;
 		stepPosition: number;
+		cardRects: ReadonlyMap<string, WorkflowCardRect>;
 		open: () => void;
 	},
 	"workflowDirection"
@@ -184,25 +191,64 @@ const WorkflowCard = memo(function WorkflowCard({ data, selected }: NodeProps<Ca
 });
 
 const WorkflowDirection = memo(function WorkflowDirection(props: EdgeProps<CanvasDirection>) {
-	const { data, sourcePosition, targetX, sourceX, targetY, sourceY } = props;
+	const { data, source, target, sourcePosition, targetX, sourceX, targetY, sourceY } = props;
+	const { lane = 0, cardRects, stepPosition = 0.5 } = data ?? {};
 	const vertical = sourcePosition === Position.Top || sourcePosition === Position.Bottom;
 	const gap = vertical ? targetY - sourceY : targetX - sourceX;
 	const facing = sourcePosition === Position.Top || sourcePosition === Position.Left ? -1 : 1;
+	const offset = Math.min(14, Math.max(0, (gap * facing) / 4));
+	const detour = useMemo(
+		() =>
+			cardRects &&
+			workflowLinkDetour(
+				{
+					source: { x: sourceX, y: sourceY },
+					target: { x: targetX, y: targetY },
+					from: sourcePosition,
+					sourceId: source,
+					targetId: target,
+					offset,
+					stepPosition,
+					lane,
+				},
+				cardRects,
+			),
+		[
+			cardRects,
+			sourceX,
+			sourceY,
+			targetX,
+			targetY,
+			sourcePosition,
+			source,
+			target,
+			offset,
+			stepPosition,
+			lane,
+		],
+	);
 	const [path, x, y] = getSmoothStepPath({
 		...props,
-		borderRadius: 8,
-		offset: Math.min(14, Math.max(0, (gap * facing) / 4)),
-		stepPosition: data?.stepPosition,
+		borderRadius: WORKFLOW_LINK_RADIUS,
+		offset,
+		stepPosition,
 	});
-	const lane = data?.lane ?? 0;
 	const horizontalPlacement = lane === 0 ? "-50%" : lane > 0 ? "0%" : "-100%";
 	const placement =
 		vertical && lane !== 0 ? `${lane < 0 ? "-100%" : "0%"}, -50%` : `-50%, ${horizontalPlacement}`;
-	const labelX = vertical ? x + lane * 5 : (sourceX + targetX) / 2;
-	const labelY = vertical ? (sourceY + targetY) / 2 : y + lane * 5;
+	const labelX =
+		(detour?.label.x ?? (vertical ? x : (sourceX + targetX) / 2)) + (vertical ? lane * 5 : 0);
+	const labelY =
+		(detour?.label.y ?? (vertical ? (sourceY + targetY) / 2 : y)) + (vertical ? 0 : lane * 5);
+	const labelSpan = detour?.labelSpan ?? gap * facing;
 	return (
 		<>
-			<BaseEdge id={props.id} path={path} markerEnd={props.markerEnd} style={props.style} />
+			<BaseEdge
+				id={props.id}
+				path={detour?.path ?? path}
+				markerEnd={props.markerEnd}
+				style={props.style}
+			/>
 			{data && (
 				<EdgeLabelRenderer>
 					<button
@@ -210,7 +256,7 @@ const WorkflowDirection = memo(function WorkflowDirection(props: EdgeProps<Canva
 						className="nodrag nopan nf-workflow-direction-label"
 						style={{
 							transform: `translate(${labelX}px, ${labelY}px) translate(${placement})`,
-							maxWidth: vertical ? undefined : `min(8rem, ${Math.max(24, gap * facing + 4)}px)`,
+							maxWidth: vertical ? undefined : `min(8rem, ${Math.max(24, labelSpan + 4)}px)`,
 						}}
 						aria-label={data.label}
 						title={data.label}
