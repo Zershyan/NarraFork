@@ -9,7 +9,11 @@ import {
 	runtimePublicationOutbox as outbox,
 } from "../../db/schema";
 import { generateId } from "../../lib/id";
-import { workflowMailboxSourceKey } from "../workflow-dispatch-provenance";
+import {
+	isWorkflowMailboxRow,
+	WORKFLOW_MAILBOX_SOURCE_PREFIX,
+	workflowMailboxSourceKey,
+} from "../workflow-dispatch-provenance";
 import { MAILBOX_LIMITS as L } from "./limits";
 // The dialect-neutral kernel lives in mailbox-shared.ts so the PostgreSQL adapter never
 // runtime-imports this SQLite module. The re-export below keeps existing call sites stable.
@@ -50,6 +54,21 @@ type HostWorkflowMailboxInput = Omit<
 	"sourceToolCallId" | "sourceAttempt" | "sourceKey"
 > & { workflow: { checkId: string; edgeId: string } };
 type SqliteMailboxInput = MailboxInput | HostWorkflowMailboxInput;
+
+// 预览先按宿主来源遮蔽，认领还要排除带工具尝试号的异常记录。
+export const workflowMailboxEnvelope = sql`${mailbox.sourceToolCallId} IS NULL
+	AND substr(${mailbox.sourceKey}, 1, ${WORKFLOW_MAILBOX_SOURCE_PREFIX.length}) = ${WORKFLOW_MAILBOX_SOURCE_PREFIX}`;
+export const workflowMailboxFlag = sql<boolean>`CASE WHEN ${mailbox.kind} = 'agent_message'
+	AND ${mailbox.sourceAttempt} IS NULL AND ${workflowMailboxEnvelope}
+	THEN 1 ELSE 0 END`.mapWith(Boolean);
+
+// 树间来信是下一份工作，不能挡住当前工作的回单、通知和用户输入。
+export const inboxQueueOrder = [
+	desc(mailbox.priority),
+	workflowMailboxFlag,
+	sql`CASE WHEN ${mailbox.kind} = 'user_input' THEN ${mailbox.seq} ELSE ${mailbox.arrivalSeq} END`,
+	asc(mailbox.arrivalSeq),
+];
 
 const pendingStates = ["queued", "claimed", "failed"] as const;
 const now = () => new Date().toISOString();
@@ -463,6 +482,7 @@ export function createMailboxStore(db: RuntimeDb) {
 				id: mailbox.id,
 				narratorId: mailbox.narratorId,
 				kind: mailbox.kind,
+				workflowMessage: workflowMailboxFlag,
 				metadataJson: mailbox.metadataJson,
 				projectedByteSize: mailbox.projectedByteSize,
 				arrivalSeq: mailbox.arrivalSeq,
@@ -479,11 +499,7 @@ export function createMailboxStore(db: RuntimeDb) {
 					barrier == null ? undefined : lt(mailbox.arrivalSeq, barrier),
 				),
 			)
-			.orderBy(
-				desc(mailbox.priority),
-				sql`CASE WHEN ${mailbox.kind} = 'user_input' THEN ${mailbox.seq} ELSE ${mailbox.arrivalSeq} END`,
-				asc(mailbox.arrivalSeq),
-			)
+			.orderBy(...inboxQueueOrder)
 			.limit(count)
 			.all();
 	}
@@ -714,6 +730,8 @@ export function createMailboxStore(db: RuntimeDb) {
 					if (
 						claimed.length &&
 						(candidate.kind === "user_input" ||
+							candidate.workflowMessage ||
+							isWorkflowMailboxRow(claimed[0]) ||
 							claimed[0]?.kind === "user_input" ||
 							bytes + candidate.projectedByteSize >
 								Math.min(budget.bytes ?? L.batchBytes, L.batchBytes))

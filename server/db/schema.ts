@@ -43,6 +43,7 @@ import type {
 	WorkflowDuty,
 	WorkflowPresetInput,
 	WorkflowSendRule,
+	WorkflowTriggerSource,
 	WorkflowWorktreeTaskFailure,
 	WorkflowWorktreeTaskOptions,
 	WorkflowWorktreeTaskStatus,
@@ -2184,6 +2185,7 @@ export const workflowChecks = sqliteTable(
 			kind: WorkflowDispatchEvent;
 			routes: Array<{ id: string; revision: number }>;
 			humanInput?: string;
+			triggerSource?: WorkflowTriggerSource;
 			checkoutPath?: string;
 			expiresAt?: number;
 		}>(),

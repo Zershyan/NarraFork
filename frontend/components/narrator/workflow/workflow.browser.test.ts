@@ -2035,6 +2035,33 @@ test("只有一个可用目标时，打开配置就显示双向规则", async ()
 		expect(edgeSaves()).toHaveLength(0);
 	});
 }, 20_000);
+test("向触发来源回传结论可搭配结束条件，保存后回显在原方向", async () => {
+	await fixture(async (page) => {
+		const direction = '[data-workflow-direction="to"]';
+		const label = "Send a conclusion to the triggering session";
+		await page.waitForSelector(direction);
+		await page.click(direction);
+		await switchFirstWorkflowRule(page);
+		await chooseWorkflowOption(page, "Send condition", "After the session ends");
+		await chooseWorkflowOption(page, "Message content", label);
+		await page.locator('::-p-text("Without a trigger, nothing is sent.")').wait();
+		await page.click("[data-workflow-save-rule]");
+		await page.waitForSelector('[role="dialog"]', { hidden: true });
+		expect(current.edges.find(({ id }) => id === "to")?.rule).toEqual({
+			condition: { kind: "sessionEnded" },
+			content: { kind: "conclusionToTrigger" },
+		});
+		expect(current.edges.find(({ id }) => id === "from")?.prompt).toBe("Send an answer");
+		await page.locator(direction).click();
+		await page.locator('::-p-text("Without a trigger, nothing is sent.")').wait();
+		expect(
+			await page.$eval(inputField("Message content"), (input) => (input as HTMLInputElement).value),
+		).toBe(label);
+		await chooseWorkflowOption(page, "Send condition", "Custom");
+		await page.locator('::-p-text("triggerSource.id")').wait();
+	});
+}, 20_000);
+
 test("发送条件和内容默认选择预设，支持自定义并只迁移当前方向", async () => {
 	await fixture(async (page) => {
 		await page.waitForSelector('[data-workflow-direction="to"]');

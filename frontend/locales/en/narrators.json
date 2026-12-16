@@ -173,6 +173,9 @@
 			"userRequested": "When the user requests it",
 			"gitPushed": "After a Git push",
 			"conclusion": "Send a conclusion",
+			"conclusionToTrigger": "Send a conclusion to the triggering session",
+			"triggerHint": "Return a conclusion only if the target of this connection directly triggered the work and the send condition is met. Without a trigger, nothing is sent.",
+			"customTriggerHint": "Use triggerSource.id for the session that directly triggered this work. For example, “Send only if the target is the triggering session.” Without a trigger, triggerSource is null.",
 			"mergeRequest": "Send a merge request",
 			"custom": "Custom",
 			"customText": "Custom: {{field}}"

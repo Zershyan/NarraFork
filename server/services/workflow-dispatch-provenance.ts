@@ -1,9 +1,18 @@
+import type { WorkflowSendContent, WorkflowTriggerSource } from "@shared/workflow";
 import type { AgentInputPart } from "../lib/agent/types";
 import type { RuntimeMailboxRow } from "./agent-runtime/runtime-queue-port";
 import type { ExecuteLoopResult } from "./narrator-executor";
 
 export const WORKFLOW_INJECTION_SOURCE = "workflow_message";
 export const WORKFLOW_MAILBOX_SOURCE_PREFIX = "workflow:";
+
+export function matchesWorkflowTarget(
+	content: WorkflowSendContent | undefined,
+	targetId: string,
+	triggerSource?: WorkflowTriggerSource,
+): boolean {
+	return content?.kind !== "conclusionToTrigger" || triggerSource?.id === targetId;
+}
 
 export function workflowMailboxSourceKey(checkId: string, edgeId: string): string {
 	return `${WORKFLOW_MAILBOX_SOURCE_PREFIX}${JSON.stringify([checkId, edgeId])}`;
@@ -88,7 +97,6 @@ export interface WorkflowTurnHistoryRow {
 	contentJson: unknown;
 }
 
-/** 只取本轮输入，不取已经回答过的对话和工具输出。 */
 export function workflowTurnHistoryInputs(
 	narratorId: string,
 	messages: readonly WorkflowTurnHistoryRow[],
@@ -96,61 +104,45 @@ export function workflowTurnHistoryInputs(
 ): AgentInputPart[] {
 	const result: AgentInputPart[] = [];
 	let replayed: Set<string> | undefined;
-	for (let i = messages.length - 1; i >= 0; i--) {
+	let seenUser = false;
+	for (let i = messages.length - 1; i >= 0 && result.length <= WORKFLOW_TURN_INPUTS; i--) {
 		const row = messages[i];
 		if (row.parentToolUseId) continue;
 		if (row.role === "assistant") break;
-		if (row.narratorId !== narratorId) continue;
+		if (row.narratorId !== narratorId || (row.role !== "sys" && row.role !== "user")) continue;
+		const blocks = Array.isArray(row.contentJson) ? row.contentJson : [];
 		if (row.role === "user") {
+			if (seenUser) break;
+			seenUser = true;
 			if (
 				(row.origin == null || row.origin === "user") &&
-				!(
-					Array.isArray(row.contentJson) &&
-					row.contentJson.some((block) => block?.type === "segment_compact")
-				)
-			)
+				!blocks.some((block) => block?.type === "segment_compact")
+			) {
 				result.push({ text: boundedWorkflowText(row.contentText ?? ""), messageId: row.id });
-			else addNotice(row);
-			// 紧跟这条人类输入前的工作流通知也属于这一实际请求。
-			for (let j = i - 1; j >= 0; j--) {
-				const preceding = messages[j];
-				if (preceding.parentToolUseId) continue;
-				if (preceding.role === "user" || preceding.role === "assistant") break;
-				addNotice(preceding);
+				continue;
 			}
-			break;
 		}
-		addNotice(row);
-	}
-	return result.reverse();
-
-	function addNotice(row: WorkflowTurnHistoryRow) {
+		// 一份工作只从自己的来信开始；用户独立请求不沿用前一封来信。
+		const workflow = blocks.some(isWorkflowInputBlock);
+		if (workflow && seenUser) break;
 		if (
-			// 多保留一个让调用者判明超限；不能默默丢掉工作流链来源。
-			result.length > WORKFLOW_TURN_INPUTS ||
-			(row.role !== "sys" && row.role !== "user") ||
-			row.narratorId !== narratorId ||
-			!row.contentText ||
-			!Array.isArray(row.contentJson)
-		)
-			return;
-		const workflowOrigin = row.contentJson.some(isWorkflowInputBlock);
-		if (
-			!workflowOrigin &&
-			!row.contentJson.some(
+			!workflow &&
+			!blocks.some(
 				(block) =>
 					block?.type === "system_injection" &&
 					block.body?.kind === "messages" &&
 					["subagent_message", "agent_message", "team_message"].includes(block.source),
 			)
 		)
-			return;
+			continue;
 		replayed ??= new Set(replayedIds);
-		if (replayed.has(row.id))
-			result.push({
-				text: boundedWorkflowText(row.contentText),
-				messageId: row.id,
-				mailboxOrigin: workflowOrigin ? "workflow" : "send",
-			});
+		if (!row.contentText || !replayed.has(row.id)) continue;
+		result.push({
+			text: boundedWorkflowText(row.contentText),
+			messageId: row.id,
+			mailboxOrigin: workflow ? "workflow" : "send",
+		});
+		if (workflow) break;
 	}
+	return result.reverse();
 }

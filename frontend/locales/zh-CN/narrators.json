@@ -173,6 +173,9 @@
 			"userRequested": "用户要求时",
 			"gitPushed": "Git 推送后",
 			"conclusion": "发送结论",
+			"conclusionToTrigger": "发送结论到触发来源",
+			"triggerHint": "仅当本次工作由这条连线的目标会话直接触发，且满足发送条件时，才沿此方向回传结论。没有来源时不发送。",
+			"customTriggerHint": "可用 triggerSource.id 表示直接触发本次工作的会话 ID，例如「仅当目标会话是触发来源时发送」。没有来源时 triggerSource 为 null。",
 			"mergeRequest": "发送合并请求",
 			"custom": "自定义",
 			"customText": "自定义{{field}}"

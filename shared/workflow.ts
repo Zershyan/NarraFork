@@ -118,7 +118,11 @@ export const workflowConditionPresets = [
 	"userRequested",
 	"gitPushed",
 ] as const;
-export const workflowContentPresets = ["conclusion", "mergeRequest"] as const;
+export const workflowContentPresets = [
+	"conclusion",
+	"conclusionToTrigger",
+	"mergeRequest",
+] as const;
 
 type WorkflowCustomText = { kind: "custom"; text: string };
 export type WorkflowSendCondition =
@@ -313,6 +317,12 @@ export type WorkflowGraphMutation =
 			secondId: string;
 			directions: WorkflowEdgeInput[];
 	  };
+
+/** 直接发送会话及本次工作采用的收件消息，不是链路根节点。 */
+export interface WorkflowTriggerSource {
+	id: string;
+	messageId: string;
+}
 
 export interface WorkflowChain {
 	id: string;

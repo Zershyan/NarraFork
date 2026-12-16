@@ -10,7 +10,12 @@ import {
 	narrators,
 	narratorToolCalls,
 	users,
+	workflowEdges,
+	workflowMembers,
+	workflows,
 } from "../../db/schema";
+import { sendTool } from "../../lib/agent/tools/send";
+import type { ToolContext } from "../../lib/agent/types";
 import { executionPrincipalOf } from "../../lib/runtime-source";
 import { delegationRegistration } from "../../lib/validators/runtime-registration";
 import {
@@ -18,6 +23,7 @@ import {
 	resolveSubagentTargets,
 	sendSubagentMessageDetailed,
 } from "../agent-communication";
+import { createAgentMessageDelivery } from "../agent-message-delivery";
 import * as inbox from "../agent-runtime/inbox";
 import * as communication from "../narrator-communication";
 import { authorizeAgentControl } from "../narrator-control";
@@ -130,6 +136,128 @@ function request(callerNarratorId: string, ids: string[]) {
 function queued() {
 	return db.select().from(narratorBufferedMessages).all();
 }
+
+function connectWorkflowPeer() {
+	db.insert(workflows)
+		.values({ rootId: "root", repositoryKey: "workflow", repositoryPath: process.cwd() })
+		.run();
+	db.insert(workflowMembers)
+		.values(["root", "peer"].map((id) => ({ rootId: "root", narratorId: id, path: id })))
+		.run();
+	db.insert(workflowEdges)
+		.values({ id: "forward", rootId: "root", fromId: "root", toId: "peer", prompt: "转交结论" })
+		.run();
+}
+
+test("工作流连线和已有 peer 都不能用于普通直发，混合目标在首条入队前拒绝", async () => {
+	connectWorkflowPeer();
+	expect(communication.communicationReachableTx(db, "root", "peer")).toBe(true);
+	const display = (await communication.listCommunicationTargets("root")).map(({ id }) => id);
+	expect(display).not.toContain("peer");
+	expect(display).toContain("branch-a");
+	await expectRejected(
+		resolveCommunicationSendTargets({ callerNarratorId: "root", id: "peer" }),
+		"No direct message sent",
+	);
+	const onDeliveryResolved = spyOn({ capture: () => undefined }, "capture");
+	await expectRejected(
+		sendSubagentMessageDetailed({ ...request("root", ["branch-a", "peer"]), onDeliveryResolved }),
+		"No direct message sent",
+	);
+	expect(queued()).toEqual([]);
+	expect(onDeliveryResolved).not.toHaveBeenCalled();
+	expect(wake).not.toHaveBeenCalled();
+	const direct = await sendSubagentMessageDetailed(request("root", ["branch-a"]));
+	expect(direct.targets[0]?.status).toBe("queued");
+});
+
+test("按名拒绝工作流普通消息，不能静默改投同名的工作流外会话", async () => {
+	connectWorkflowPeer();
+	db.update(narrators).set({ title: "验收" }).where(eq(narrators.id, "peer")).run();
+	const input = request("root", []);
+	const result = await sendTool.execute({ name: "验收", message: input.message }, {
+		narratorId: "root",
+		currentToolUseId: input.toolUseId,
+		toolCallBinding: input.toolCallBinding,
+		signal: input.signal,
+		locale: "zh-CN",
+	} as ToolContext);
+	expect(result.isError).toBe(true);
+	expect(result.output).toContain("未直发");
+	expect(result.metadata).toBeUndefined();
+	db.update(narrators).set({ title: "验收" }).where(eq(narrators.id, "branch-a")).run();
+	await expectRejected(
+		sendSubagentMessageDetailed({ ...request("root", []), name: "验收" }),
+		"Ambiguous communication target",
+	);
+	expect(queued()).toEqual([]);
+	expect(wake).not.toHaveBeenCalled();
+});
+
+test("预检后加入同一工作流，逐目标复核和收件箱写入均拒绝普通消息", async () => {
+	const input = request("root", ["peer"]);
+	const result = await sendSubagentMessageDetailed({
+		...input,
+		onTargetsResolved: connectWorkflowPeer,
+	});
+	expect(result.targets[0]).toMatchObject({
+		status: "failed",
+		error: expect.stringContaining("No direct message sent"),
+	});
+	const delivery = createAgentMessageDelivery(
+		"peer",
+		{ id: "root", label: "root", isParent: false },
+		input.toolUseId,
+		input.message,
+		input.toolCallBinding,
+	);
+	await expect(
+		inbox.enqueueInboxAgent(delivery, input.message, { channel: "team" }),
+	).rejects.toMatchObject({
+		code: "WORKFLOW_SYSTEM_DELIVERY_ONLY",
+	});
+	expect(queued()).toEqual([]);
+	expect(wake).not.toHaveBeenCalled();
+});
+
+test("显式派单与回单仍按各自的连线方向鉴权", async () => {
+	connectWorkflowPeer();
+	db.update(narrators)
+		.set({ handle: "Review", handleFold: "review" })
+		.where(eq(narrators.id, "peer"))
+		.run();
+	const assigned = await sendSubagentMessageDetailed({
+		...request("root", []),
+		name: "@review",
+		task: "核对结果",
+	});
+	const taskId = assigned.targets[0]?.taskId;
+	if (!taskId) throw new Error("未生成任务 ID");
+	const resolve = () => sendSubagentMessageDetailed({ ...request("peer", []), resolve: taskId });
+	await expectRejected(resolve(), "unavailable or disconnected");
+	db.insert(workflowEdges)
+		.values({ id: "back", rootId: "root", fromId: "peer", toId: "root", prompt: "回报结论" })
+		.run();
+	const receipt = await resolve();
+	const receiptMessageId = queued().find((row) => row.narratorId === "root")?.recipientMessageId;
+	if (!receiptMessageId) throw new Error("入队的回单缺少收件消息 ID");
+	expect(receipt.targets[0]).toMatchObject({ id: "root", taskId, receiptMessageId });
+	expect((await resolve()).targets[0]?.receiptMessageId).toBe(receiptMessageId);
+	expect(queued()).toHaveLength(2);
+});
+
+test("无权访问对端时不暴露工作流连接", async () => {
+	connectWorkflowPeer();
+	db.update(narrators)
+		.set({ visibility: "private", writeAudience: "owner" })
+		.where(eq(narrators.id, "peer"))
+		.run();
+	await expectRejected(
+		sendSubagentMessageDetailed(request("root", ["peer"])),
+		"Narrator not found",
+	);
+	expect(queued()).toEqual([]);
+});
 
 test("Send reaches all levels and branches while the generic team resolver stays unchanged", async () => {
 	for (const [callerNarratorId, ids] of [

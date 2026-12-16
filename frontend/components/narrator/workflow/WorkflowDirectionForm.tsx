@@ -286,9 +286,15 @@ function RuleChoice<K extends "condition" | "content">({
 					else onChange(builtin.find(({ kind }) => kind === option));
 				}}
 			/>
+			{value?.kind === "conclusionToTrigger" && (
+				<Text size="xs" c="dimmed">
+					{t("workflow.send.triggerHint")}
+				</Text>
+			)}
 			{custom && (
 				<Textarea
 					label={t("workflow.send.customText", { field: label })}
+					description={t("workflow.send.customTriggerHint")}
 					value={value.text}
 					maxLength={WORKFLOW_LIMITS.ruleTextBytes}
 					autosize

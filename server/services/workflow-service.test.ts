@@ -879,7 +879,7 @@ describe("工作流 Git 生命周期", () => {
 		expect(readWorkflowGraph(root.id, actor).nodes.map((node) => node.id)).toContain(child.id);
 	}, 25_000);
 
-	test("连线对精确发送和按名选人都是单向且非传递", async () => {
+	test("工作流连线只提供单向非传递的可达性和名称解析，不列入普通直发名单", async () => {
 		const root = await createWorkflow({ cwd: repoPath, requestId: generateId() }, actor, signal());
 		await addWorkflowWorktree(
 			root.id,
@@ -915,7 +915,10 @@ describe("工作流 Git 生命周期", () => {
 		expect(communicationReachableTx(db, root.id, first)).toBe(true);
 		expect(communicationReachableTx(db, first, root.id)).toBe(false);
 		expect(communicationReachableTx(db, root.id, second)).toBe(false);
-		expect((await listCommunicationTargets(root.id)).map((target) => target.id)).toEqual([first]);
+		const lookup = () =>
+			listCommunicationTargets(root.id, { selector: { name: first, activeAliasIds: [] } });
+		expect((await lookup()).map((target) => target.id)).toEqual([first]);
+		expect(await listCommunicationTargets(root.id)).toEqual([]);
 		mutateWorkflowGraph(root.id, actor, {
 			kind: "edges",
 			expectedRevision: graph.revision,
@@ -924,6 +927,7 @@ describe("工作流 Git 生命周期", () => {
 			directions: [],
 		});
 		expect(communicationReachableTx(db, root.id, first)).toBe(false);
+		expect(await lookup()).toEqual([]);
 		expect(await listCommunicationTargets(root.id)).toEqual([]);
 		expect(await readWorkflowRepository(repoPath, signal())).not.toBeNull();
 	}, 45_000);

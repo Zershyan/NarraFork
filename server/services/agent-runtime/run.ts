@@ -617,7 +617,10 @@ async function finishRun(id: string, run: RunControl, outcome: RunOutcome): Prom
 	});
 	if (outcome.workflowEnd && !interrupted && !hasError && !run.cancel.signal.aborted) {
 		const { hasPendingSessionWake } = await import("./pending-wake");
-		if (!(await hasPendingSessionWake(id).catch(() => true)) && !run.cancel.signal.aborted) {
+		if (
+			!(await hasPendingSessionWake(id, { excludeWorkflow: true }).catch(() => true)) &&
+			!run.cancel.signal.aborted
+		) {
 			const { recordCompletedWorkflowTurn } = await import("../workflow-dispatch");
 			recordCompletedWorkflowTurn(outcome.workflowEnd);
 		}

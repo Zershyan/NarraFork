@@ -1,7 +1,7 @@
 import { readQuery, readQueryFirst } from "@server/db/worker-read";
 import type { AgentInboxBlockedReason, PendingAgentMessageSummary } from "@shared/agent-inbox";
 import { formatOriginLabel, type MessageOriginOptions } from "@shared/message-origin";
-import { and, asc, desc, eq, gt, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, sql } from "drizzle-orm";
 import { db } from "../../db";
 import {
 	agentMessageTasks,
@@ -29,13 +29,16 @@ import { assertCommunicationSendAuthorizedTx } from "../narrator-communication";
 import type { MessagePlacementOptions } from "../narrator-persistence";
 import { getNarratorMessageRefsPort } from "../narrator-refs/store";
 import { ensureReplyContext, syncActiveReplyContext } from "../narrator-reply-context";
-import {
-	isWorkflowMailboxRow,
-	WORKFLOW_MAILBOX_SOURCE_PREFIX,
-} from "../workflow-dispatch-provenance";
+import { isWorkflowMailboxRow } from "../workflow-dispatch-provenance";
 import { trackCommunicationWork } from "./async-work";
 import { MAILBOX_LIMITS } from "./limits";
-import { createMailboxStore, mailboxDedupeKey } from "./mailbox";
+import {
+	createMailboxStore,
+	inboxQueueOrder,
+	mailboxDedupeKey,
+	workflowMailboxEnvelope,
+	workflowMailboxFlag,
+} from "./mailbox";
 import { assertOpenMessageTask, isAwaitedTerminalConsumption } from "./mailbox-shared";
 import type { MailboxClaim, MailboxInput, MailboxKind } from "./mailbox-types";
 import { getExecutionOwner, tryClaimExecution } from "./ownership";
@@ -267,8 +270,13 @@ function enqueueInboxAgentSqlite(
 		)
 			throw new Error("Agent message execution receipt is stale or missing");
 		// Last authority check shares the insert transaction, including parent/TeamStatus paths.
-		assertCommunicationSendAuthorizedTx(tx, delivery.sender.id, delivery.recipientNarratorId);
 		const task = options.messageTask;
+		assertCommunicationSendAuthorizedTx(
+			tx,
+			delivery.sender.id,
+			delivery.recipientNarratorId,
+			task ? "task" : "ordinary",
+		);
 		if (task?.kind === "resolve") {
 			assertOpenMessageTask(
 				tx
@@ -421,11 +429,7 @@ export async function listInboxRows(
 					kinds ? inArray(mailbox.kind, kinds) : undefined,
 				),
 			)
-			.orderBy(
-				desc(mailbox.priority),
-				sql`CASE WHEN ${mailbox.kind} = 'user_input' THEN ${mailbox.seq} ELSE ${mailbox.arrivalSeq} END`,
-				asc(mailbox.arrivalSeq),
-			)
+			.orderBy(...inboxQueueOrder)
 			.limit(100),
 		{ ...options, executionPolicy: "worker-required", maxRows: 100 },
 	);
@@ -476,8 +480,8 @@ export async function listPendingAgentMessages(
 						// 宿主消息在物化事务复验前不对读者公开正文或来源。
 						metadataJson: sql<
 							string | null
-						>`CASE WHEN ${mailbox.sourceToolCallId} IS NULL AND ${mailbox.sourceKey} GLOB ${`${WORKFLOW_MAILBOX_SOURCE_PREFIX}*`} THEN NULL ELSE ${mailbox.metadataJson} END`,
-						text: sql<string>`CASE WHEN ${mailbox.sourceToolCallId} IS NULL AND ${mailbox.sourceKey} GLOB ${`${WORKFLOW_MAILBOX_SOURCE_PREFIX}*`} THEN '' ELSE substr(${mailbox.text}, 1, ${PENDING_AGENT_MESSAGE_PREVIEW_CHARS + 1}) END`,
+						>`CASE WHEN ${workflowMailboxEnvelope} THEN NULL ELSE ${mailbox.metadataJson} END`,
+						text: sql<string>`CASE WHEN ${workflowMailboxEnvelope} THEN '' ELSE substr(${mailbox.text}, 1, ${PENDING_AGENT_MESSAGE_PREVIEW_CHARS + 1}) END`,
 					})
 					.from(mailbox)
 					.where(
@@ -575,11 +579,7 @@ export async function peekInbox(
 				.select()
 				.from(mailbox)
 				.where(and(eq(mailbox.narratorId, narratorId), eq(mailbox.state, "queued")))
-				.orderBy(
-					desc(mailbox.priority),
-					sql`CASE WHEN ${mailbox.kind} = 'user_input' THEN ${mailbox.seq} ELSE ${mailbox.arrivalSeq} END`,
-					asc(mailbox.arrivalSeq),
-				)
+				.orderBy(...inboxQueueOrder)
 				.limit(1),
 			{ ...options, executionPolicy: "worker-required", maxRows: 1 },
 		),
@@ -588,7 +588,7 @@ export async function peekInbox(
 export async function hasInboxKind(
 	narratorId: string,
 	kinds: MailboxKind[],
-	options: InboxReadOptions = {},
+	options: InboxReadOptions & { excludeWorkflow?: boolean } = {},
 ): Promise<boolean> {
 	options.signal?.throwIfAborted();
 	if (isBufferConsumptionHeld(narratorId)) {
@@ -606,6 +606,7 @@ export async function hasInboxKind(
 				and(
 					eq(mailbox.narratorId, narratorId),
 					eq(mailbox.state, "queued"),
+					options.excludeWorkflow ? sql`${workflowMailboxFlag} = 0` : undefined,
 					inArray(mailbox.kind, kinds),
 				),
 			)
@@ -633,11 +634,7 @@ export async function hasWakeEligibleInboxInput(
 				})
 				.from(mailbox)
 				.where(and(eq(mailbox.narratorId, narratorId), eq(mailbox.state, "queued")))
-				.orderBy(
-					desc(mailbox.priority),
-					sql`CASE WHEN ${mailbox.kind} = 'user_input' THEN ${mailbox.seq} ELSE ${mailbox.arrivalSeq} END`,
-					asc(mailbox.arrivalSeq),
-				)
+				.orderBy(...inboxQueueOrder)
 				.limit(limit),
 			{ ...options, executionPolicy: "worker-required", maxRows: limit },
 		);
@@ -737,11 +734,7 @@ async function findQuestionAnswerWake(
 					})
 					.from(mailbox)
 					.where(and(eq(mailbox.narratorId, narratorId), eq(mailbox.state, "queued")))
-					.orderBy(
-						desc(mailbox.priority),
-						sql`CASE WHEN ${mailbox.kind} = 'user_input' THEN ${mailbox.seq} ELSE ${mailbox.arrivalSeq} END`,
-						asc(mailbox.arrivalSeq),
-					)
+					.orderBy(...inboxQueueOrder)
 					.limit(limit),
 				{ ...options, executionPolicy: "worker-required", maxRows: limit },
 			);
@@ -776,7 +769,7 @@ export type InboxEligibleHead = Pick<
 	| "priority"
 	| "createdBy"
 	| "deliveryId"
->;
+> & { workflowMessage?: boolean };
 /** Queue presence is an asynchronous read on both database backends. */
 export async function hasQueuedInboxRow(narratorId: string): Promise<boolean> {
 	if (!getRuntimeQueuePort()) runtimeInbox.initializeLegacy(narratorId);

@@ -2661,7 +2661,7 @@ function resolveCadence(
 async function deliverPendingInjectionsInOrder(
 	narratorId: string,
 	locale: Locale,
-	mode: "busy" | "idle",
+	mode: "busy" | "idle" | "inboxWake",
 	adoptedDeliveries?: AgentMessageDelivery[],
 	adoptedMailbox?: MailboxDeliveryConsumption[],
 	active?: ActiveNarrator,
@@ -2672,25 +2672,14 @@ async function deliverPendingInjectionsInOrder(
 		const schedule = mode === "busy" ? "onNextTurn" : "none";
 		const parts: AgentInputPart[] = [];
 
-		// One injection row PER entry. The queue's global arrival order is the truth, so we
-		// walk `pending` directly rather than grouping consecutive same-kind entries into a
-		// shared row: a row that fans out into N bubbles has no per-bubble address, which is
-		// what made delete/rollback impossible to aim at one of them. A single entry per row
-		// gives every bubble its own blockIndex and its own context-menu target.
-		//
-		// Each entry is delivered inside its own try/catch, matching `flushLoopInjections`.
-		// `drainPendingInjections` empties the bucket atomically, so an escaping throw here
-		// would discard every entry AFTER the failing one — they are no longer in the queue
-		// and nothing re-enqueues them. A single failed INSERT (SQLite busy, WAL full) would
-		// silently swallow a teammate's message or a background result. The batch is best
-		// effort by construction: the entries are independent, so one bad row must not decide
-		// the fate of the rest.
+		// 普通通知逐条落库。只有收件唤醒的首批能单独认领一封树间来信。
 		let projectedBytes = 0;
 		for (let count = 0; count < 16; count++) {
 			const row = await claimInboxHead(
 				narratorId,
 				(candidate) =>
 					candidate.kind !== "user_input" &&
+					(!candidate.workflowMessage || (mode === "inboxWake" && !parts.length)) &&
 					(projectedBytes === 0 ||
 						projectedBytes +
 							(candidate.kind === "task_notice"
@@ -2706,7 +2695,7 @@ async function deliverPendingInjectionsInOrder(
 					if (part) {
 						parts.push(part);
 						adoptedMailbox?.push(inboxConsumption(row));
-						projectedBytes += row.projectedByteSize;
+						break;
 					}
 					continue;
 				}
@@ -2778,7 +2767,7 @@ async function deliverPendingInjectionsInOrder(
 				const text = await deliverPendingInjection(
 					narratorId,
 					locale,
-					mode,
+					mode === "busy" ? "busy" : "idle",
 					schedule,
 					entry,
 					(part) =>
@@ -3015,13 +3004,7 @@ export async function deliverPendingInjection(
 }
 
 /**
- * Deliver everything queued to an IDLE narrator that is about to be woken.
- *
- * Both wake entry points (a finished background task, an inbound subagent message) route
- * here, because they now share ONE queue. Draining only your own kind against a shared
- * queue would silently discard the others: a completion-triggered wake would drop the
- * message that had been queued beside it. As a bonus, a narrator woken by either event
- * receives the whole batch in event order rather than just the trigger.
+ * 在历史重建前物化普通通知。只有真正由收件箱唤醒的新工作才传入 inboxWake。
  *
  * `schedule: "none"` even though the point of this path IS to start a turn: the callers
  * run inside `continuationStartLock` and start the loop themselves once this returns, so
@@ -3030,11 +3013,12 @@ export async function deliverPendingInjection(
 export async function drainAndPersistPendingInjections(
 	active: ActiveNarrator,
 	inputParts?: AgentInputPart[],
+	mode: "idle" | "inboxWake" = "idle",
 ): Promise<string | null> {
 	return deliverPendingInjectionsInOrder(
 		active.narratorId,
 		active.locale,
-		"idle",
+		mode,
 		undefined,
 		undefined,
 		active,

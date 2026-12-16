@@ -294,7 +294,7 @@ export interface CommunicationTarget {
 interface CommunicationTargetReadOptions {
 	limit?: number;
 	signal?: AbortSignal;
-	/** Lookup matches before applying the row limit; the prompt listing omits this. */
+	/** 直发名单排除同一工作流的成员；按名解析保留出站目标，以便派单和识别重名。 */
 	selector?: { name: string; activeAliasIds: readonly string[] };
 }
 export function createCommunicationTargetReader(
@@ -364,15 +364,16 @@ export function createCommunicationTargetReader(
 				]
 			: [];
 		const workflowPairs = guard.backend === "sqlite";
-		const workflowTargetSql = workflowPairs
-			? `
+		const workflowTargetSql =
+			workflowPairs && selector
+				? `
  UNION SELECT e.to_id FROM workflow_edges e
  JOIN workflow_members f ON f.narrator_id=e.from_id AND f.root_id=e.root_id AND f.state='active'
  JOIN workflow_members t ON t.narrator_id=e.to_id AND t.root_id=e.root_id AND t.state='active'
  JOIN workflows w ON w.root_id=e.root_id AND w.git_state='ready'
  JOIN narrators r ON r.id=w.root_id AND r.status<>'archived'
  WHERE e.from_id=?`
-			: "";
+				: "";
 		const legacyTargetFilter = workflowPairs
 			? ` WHERE NOT EXISTS (
  SELECT 1 FROM workflow_members f JOIN workflow_members dest ON dest.root_id=f.root_id
@@ -396,7 +397,8 @@ export function createCommunicationTargetReader(
 				source,
 				source,
 				source,
-				...(workflowPairs ? [source, source] : []),
+				...(workflowPairs ? [source] : []),
+				...(workflowTargetSql ? [source] : []),
 				...selectorParams,
 				source,
 				...guard.params,

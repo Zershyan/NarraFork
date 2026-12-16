@@ -91,7 +91,7 @@ export type EligibleMailboxHead = Pick<
 	| "priority"
 	| "createdBy"
 	| "deliveryId"
->;
+> & { workflowMessage: boolean };
 export type RecoverableMailboxClaim = Pick<
 	MailboxRow,
 	"id" | "narratorId" | "claimToken" | "claimEpoch"

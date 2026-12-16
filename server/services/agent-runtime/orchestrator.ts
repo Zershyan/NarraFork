@@ -280,7 +280,7 @@ import {
 	WORKFLOW_TURN_INPUTS,
 	workflowTurnHistoryInputs,
 } from "../workflow-dispatch-provenance";
-import type { CompletedWorkflowTurn } from "../workflow-dispatch-store";
+import { type CompletedWorkflowTurn, recoverWorkflowInput } from "../workflow-dispatch-store";
 import { readWorkflowBehaviorFence } from "../workflow-fence";
 import { trackCommunicationWork } from "./async-work";
 import { autoForcedSwitchTarget, MAX_AUTO_SWITCHES_PER_RUN } from "./auto-forced-switch";
@@ -506,19 +506,20 @@ export async function runAgentLoopUnlocked(
 	let workflowRecovering = run?.recovered === true;
 	const workflowRoundInput = new Map<string, AgentInputPart>();
 	let workflowInputOverflow = false;
-	let workflowCarriedInput: AgentInputPart[] = [];
+	// 只允许新工作认领的收件或同一运行的确切恢复记录建立来源，历史重建不能换源。
+	let workflowTriggerInput: AgentInputPart | undefined;
 	let workflowEnd: CompletedWorkflowTurn | undefined;
-	const workflowEvidenceInputs = () => [
-		...new Map(
-			[...workflowCarriedInput, ...workflowRoundInput.values()].map((part) => [
-				part.messageId,
-				part,
-			]),
-		).values(),
-	];
+	const workflowEvidenceInputs = () => {
+		const input = [...workflowRoundInput.values()];
+		if (workflowTriggerInput?.messageId && !workflowRoundInput.has(workflowTriggerInput.messageId))
+			input.unshift(workflowTriggerInput);
+		return input;
+	};
 	const rememberWorkflowInputs = (parts: readonly AgentInputPart[]) => {
 		for (const part of parts) {
 			if (!part.messageId || workflowRoundInput.has(part.messageId)) continue;
+			if (part.mailboxOrigin === "workflow" && part.messageId !== workflowTriggerInput?.messageId)
+				continue;
 			if (workflowRoundInput.size >= WORKFLOW_TURN_INPUTS) {
 				workflowInputOverflow = true;
 				return;
@@ -543,7 +544,8 @@ export async function runAgentLoopUnlocked(
 	active._runPersonActed = false;
 	const personRun = () => personSpoke || active._runPersonActed === true;
 	/** What the finalizer restarts the session for, and what will wake it when it finishes. */
-	const workPendingAtEnd = (): Promise<boolean> => hasPendingSessionWake(narratorId);
+	const workPendingAtEnd = (): Promise<boolean> =>
+		hasPendingSessionWake(narratorId, { excludeWorkflow: true });
 	let checkpointPause: CheckpointStop | undefined;
 	const checkpointIdentity = run?.logicalRunId
 		? { narratorId, logicalRunId: run.logicalRunId, executionEpoch: owner.epoch }
@@ -681,6 +683,11 @@ export async function runAgentLoopUnlocked(
 	};
 
 	const adoptHumanPrincipal = async (userId: string | null | undefined) => {
+		if (workflowSource) {
+			clearWorkflowInputs();
+			workflowTriggerInput = undefined;
+			workflowRecovering = false;
+		}
 		if (!userId) return;
 		if (run?.logicalRunId) {
 			const { registerRunPrincipal } = await import("../narrator-runtime-registration");
@@ -914,14 +921,9 @@ export async function runAgentLoopUnlocked(
 				createdBy: buffered.createdBy,
 			});
 			pendingBufferedDelivery = undefined;
-			if (workflowSource) {
-				clearWorkflowInputs();
-				workflowCarriedInput = [];
-				workflowRecovering = false;
-				rememberWorkflowInputs([{ messageId: userMsg.id, text: effectiveBufferedText }]);
-			}
-			// A human's own input establishes the execution principal of what follows.
 			await adoptHumanPrincipal(buffered.createdBy);
+			if (workflowSource)
+				rememberWorkflowInputs([{ messageId: userMsg.id, text: effectiveBufferedText }]);
 			await cleanupBufferedTextFilesAsync(buffered._stagingId ?? buffered.id);
 			broadcastToNarrator(narratorId, {
 				type: "user_message",
@@ -996,6 +998,9 @@ export async function runAgentLoopUnlocked(
 	});
 	try {
 		outlineLeases = keepOutlineTaskLeases(narratorId);
+		if (workflowSource && workflowRecovering && run?.binding?.historyStartSeq != null) {
+			workflowTriggerInput = recoverWorkflowInput(narratorId, run.binding.historyStartSeq);
+		}
 		// An outline session moves its old fence text to its behavior page once, before its first
 		// prompt is built, and the turn-end note measures the run from here (outline plan PR 4).
 		await prepareOutlineRun(active);
@@ -1060,13 +1065,17 @@ export async function runAgentLoopUnlocked(
 			// request exactly once through normal history adoption (including subagents).
 			if (!active.abortController.signal.aborted) {
 				const freshParts: AgentInputPart[] | undefined =
-					workflowSource && workflowRecovering ? [] : undefined;
-				const inboxInput = await (freshParts
-					? drainAndPersistPendingInjections(active, freshParts)
-					: drainAndPersistPendingInjections(active));
+					workflowSource && (requireInboxInput || workflowRecovering) ? [] : undefined;
+				const inboxInput = await drainAndPersistPendingInjections(
+					active,
+					freshParts,
+					requireInboxInput ? "inboxWake" : "idle",
+				);
 				if (freshParts?.some(isWorkflowEvidenceFromInbox)) workflowRecovering = false;
 				if (requireInboxInput) {
 					requireInboxInput = false;
+					workflowTriggerInput = freshParts?.find((part) => part.mailboxOrigin === "workflow");
+					if (workflowTriggerInput) rememberWorkflowInputs([workflowTriggerInput]);
 					// The last queued receipt may have been discarded after the wake probe.
 					if (!inboxInput) break;
 				}
@@ -1541,6 +1550,7 @@ export async function runAgentLoopUnlocked(
 							active._currentUserId,
 							locale,
 							!active._disabledTools?.has("Send") && isRuntimeToolAllowed(runtimePolicy, "Send"),
+							workflowTriggerInput?.messageId,
 						);
 					} catch {
 						logger.warn("无法读取工作流行为护栏", { narratorId });
@@ -1816,7 +1826,6 @@ export async function runAgentLoopUnlocked(
 			};
 			const sendBeforeContinuation = async (turn: CompletedWorkflowTurn | undefined) => {
 				if (!turn) return;
-				workflowCarriedInput = turn.input.filter((part) => part.mailboxOrigin === "workflow");
 				await sendBeforeWorkflowContinuation(turn, config.signal);
 			};
 			const hooks: EventHooks = {

@@ -3,8 +3,9 @@ import {
 	type WorkflowChain,
 	type WorkflowDispatchEvent,
 	type WorkflowSendCondition,
+	type WorkflowTriggerSource,
 } from "@shared/workflow";
-import { and, asc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { db } from "../db";
 import {
 	narratorMessageRefs,
@@ -30,7 +31,11 @@ import {
 	communicationAuthorityText,
 	currentCommunicationPrincipalTx,
 } from "./narrator-communication/access";
-import { boundedWorkflowText, WORKFLOW_TURN_INPUTS } from "./workflow-dispatch-provenance";
+import {
+	boundedWorkflowText,
+	matchesWorkflowTarget,
+	WORKFLOW_TURN_INPUTS,
+} from "./workflow-dispatch-provenance";
 import { workflowDirectionTx } from "./workflow-membership";
 
 export type DispatchCheck = typeof workflowChecks.$inferSelect;
@@ -134,7 +139,10 @@ export function recordWorkflowCheck(turn: WorkflowEventInput): string | undefine
 			kind === "reply" && candidates.some(({ rule }) => rule?.condition.kind === "userRequested")
 				? explicitHumanInput(tx, turn)
 				: "";
+		const origin = readTurnOrigin(tx, turn, member.rootId, sourceMessageId ?? id);
+		const chain = origin?.chain;
 		const routes = candidates.flatMap(({ id, toId, revision, rule }) => {
+			if (!matchesWorkflowTarget(rule?.content, toId, origin?.triggerSource)) return [];
 			if ((!rule && !allowLegacy) || !conditionMatches(rule?.condition, kind, humanInput))
 				return [];
 			try {
@@ -146,7 +154,6 @@ export function recordWorkflowCheck(turn: WorkflowEventInput): string | undefine
 			}
 		});
 		if (!routes.length && (kind !== "reply" || !allowLegacy)) return;
-		const chain = readTurnChain(tx, turn, member.rootId, sourceMessageId ?? id);
 		const skip = !chain
 			? "chain_provenance_unavailable"
 			: chain.edgeIds.length >= WORKFLOW_LIMITS.hops
@@ -171,6 +178,7 @@ export function recordWorkflowCheck(turn: WorkflowEventInput): string | undefine
 					kind,
 					routes,
 					humanInput: skip || !humanInput ? undefined : humanInput,
+					triggerSource: origin?.triggerSource,
 					checkoutPath,
 					expiresAt,
 				},
@@ -220,49 +228,123 @@ function hasWorkflowReply(tx: ReadTx, narratorId: string, messageId: string) {
 		.get();
 }
 
-function readTurnChain(
-	tx: ReadTx,
-	turn: WorkflowEventEvidence,
-	rootId: string,
-	chainAnchor: string,
-): WorkflowChain | null {
-	const workflowInputs = turn.input.filter((part) => part.mailboxOrigin === "workflow");
-	if (!workflowInputs.length) return { id: chainAnchor, edgeIds: [] };
-	if (
-		workflowInputs.length > WORKFLOW_TURN_INPUTS ||
-		workflowInputs.some((part) => !part.messageId)
-	)
-		return null;
-	const ids = [...new Set(workflowInputs.flatMap((part) => part.messageId ?? []))];
-	const rows = tx
+function workflowReceipts(tx: ReadTx, narratorId: string, rootId: string, messageIds: string[]) {
+	return tx
 		.select({
 			chainId: workflowDeliveries.chainId,
 			edgeId: workflowDeliveries.edgeId,
 			chain: workflowChecks.chainJson,
+			id: workflowChecks.narratorId,
+			messageId: narratorMessageRefs.messageId,
 		})
 		.from(workflowDeliveries)
 		.innerJoin(workflowChecks, eq(workflowChecks.id, workflowDeliveries.checkId))
+		.innerJoin(
+			narratorMessageRefs,
+			and(
+				eq(narratorMessageRefs.messageId, workflowDeliveries.recipientMessageId),
+				eq(narratorMessageRefs.narratorId, narratorId),
+			),
+		)
+		.innerJoin(narratorMessages, eq(narratorMessages.id, narratorMessageRefs.messageId))
 		.where(
 			and(
-				eq(workflowDeliveries.recipientId, turn.narratorId),
+				eq(workflowDeliveries.recipientId, narratorId),
 				eq(workflowChecks.rootId, rootId),
-				inArray(workflowDeliveries.recipientMessageId, ids),
+				inArray(workflowDeliveries.recipientMessageId, messageIds),
+				eq(workflowDeliveries.state, "delivered"),
+				eq(narratorMessages.narratorId, narratorId),
+				eq(narratorMessages.role, "sys"),
+				eq(narratorMessages.origin, "system"),
+				isNull(narratorMessages.createdBy),
+				isNull(narratorMessages.parentToolUseId),
+			),
+		)
+		.limit(messageIds.length)
+		.all();
+}
+
+export function readWorkflowTrigger(
+	tx: ReadTx,
+	narratorId: string,
+	rootId: string,
+	messageId: string,
+	chainId?: string,
+): WorkflowTriggerSource | undefined {
+	const row = workflowReceipts(tx, narratorId, rootId, [messageId])[0];
+	if (!row || row.chain?.id !== row.chainId || (chainId && chainId !== row.chainId)) return;
+	return { id: row.id, messageId: row.messageId };
+}
+
+/** 只检查本次登记的历史范围；用户接管、旧批次混收或范围不完整时都不猜来源。 */
+export function recoverWorkflowInput(
+	narratorId: string,
+	historyStartSeq: number,
+): AgentInputPart | undefined {
+	const rows = db
+		.select({
+			messageId: narratorMessageRefs.messageId,
+			role: narratorMessages.role,
+			delivery: workflowDeliveries.recipientMessageId,
+		})
+		.from(narratorMessageRefs)
+		.innerJoin(narratorMessages, eq(narratorMessages.id, narratorMessageRefs.messageId))
+		.leftJoin(
+			workflowDeliveries,
+			and(
+				eq(workflowDeliveries.recipientMessageId, narratorMessageRefs.messageId),
+				eq(workflowDeliveries.recipientId, narratorId),
 				eq(workflowDeliveries.state, "delivered"),
 			),
 		)
-		.limit(ids.length)
+		.where(
+			and(
+				eq(narratorMessageRefs.narratorId, narratorId),
+				gte(narratorMessageRefs.seq, historyStartSeq),
+			),
+		)
+		.orderBy(asc(narratorMessageRefs.seq))
+		.limit(WORKFLOW_TURN_INPUTS + 1)
 		.all();
+	if (rows.length > WORKFLOW_TURN_INPUTS || rows.some((row) => row.role === "user")) return;
+	const receipts = rows.filter((row) => row.delivery);
+	if (receipts.length !== 1) return;
+	const messageId = receipts[0].messageId;
+	const member = getWorkflowEventMember(db, narratorId);
+	if (!member || !readWorkflowTrigger(db, narratorId, member.rootId, messageId)) return;
+	const message = db
+		.select({ text: narratorMessages.contentText })
+		.from(narratorMessages)
+		.where(eq(narratorMessages.id, messageId))
+		.get();
+	return { messageId, text: boundedWorkflowText(message?.text ?? ""), mailboxOrigin: "workflow" };
+}
+
+function readTurnOrigin(
+	tx: ReadTx,
+	turn: WorkflowEventEvidence,
+	rootId: string,
+	chainAnchor: string,
+): { chain: WorkflowChain; triggerSource?: WorkflowTriggerSource } | undefined {
+	const inputs = turn.input.filter((part) => part.mailboxOrigin === "workflow");
+	if (!inputs.length) return { chain: { id: chainAnchor, edgeIds: [] } };
+	if (inputs.some((part) => !part.messageId)) return;
+	const ids = [...new Set(inputs.flatMap((part) => part.messageId ?? []))];
+	const rows = workflowReceipts(tx, turn.narratorId, rootId, ids);
 	const id = rows[0]?.chainId;
-	// 不把来源不明或多条链混合的回复误当成新链；同一链合流时合并已走过的方向。
 	if (
 		!id ||
 		rows.length !== ids.length ||
 		rows.some((row) => row.chainId !== id || row.chain?.id !== id)
 	)
-		return null;
+		return;
+	// 旧批次同链合流仍合并已走方向，但不能选其中一条当作触发来源。
 	return {
-		id,
-		edgeIds: [...new Set(rows.flatMap((row) => [...(row.chain?.edgeIds ?? []), row.edgeId]))],
+		chain: {
+			id,
+			edgeIds: [...new Set(rows.flatMap((row) => [...(row.chain?.edgeIds ?? []), row.edgeId]))],
+		},
+		triggerSource: rows.length === 1 ? { id: rows[0].id, messageId: rows[0].messageId } : undefined,
 	};
 }
 
@@ -303,6 +385,20 @@ function assertWorkflowSource(tx: ReadTx, narratorId: string, principal: Narrato
 
 function sourceAuthority(tx: ReadTx, check: DispatchCheck) {
 	try {
+		const trigger = check.event?.triggerSource;
+		if (
+			trigger &&
+			(!check.chainJson ||
+				!trigger.messageId ||
+				readWorkflowTrigger(
+					tx,
+					check.narratorId,
+					check.rootId,
+					trigger.messageId,
+					check.chainJson.id,
+				)?.id !== trigger.id)
+		)
+			throw new WorkflowDeliveryRevoked();
 		const sourceMessageId = workflowCheckSourceMessage(check);
 		if (sourceMessageId) {
 			if (!hasWorkflowReply(tx, check.narratorId, sourceMessageId))
@@ -350,7 +446,7 @@ export function assertWorkflowRouteTx(
 	},
 ): { sourceTitle: string; targetTitle: string } {
 	const route = tx
-		.select({ id: workflowEdges.id })
+		.select({ rule: workflowEdges.rule })
 		.from(workflowEdges)
 		.where(
 			and(
@@ -362,7 +458,11 @@ export function assertWorkflowRouteTx(
 			),
 		)
 		.get();
-	if (!route) throw new WorkflowDeliveryRevoked();
+	if (
+		!route ||
+		!matchesWorkflowTarget(route.rule?.content, scheduled.recipientId, check.event?.triggerSource)
+	)
+		throw new WorkflowDeliveryRevoked();
 	const source = sourceAuthority(tx, check);
 	return {
 		sourceTitle: source.title,
@@ -412,6 +512,8 @@ export function eligibleWorkflowRoutes(check: DispatchCheck) {
 		const snapshot =
 			check.event && new Map(check.event.routes.map(({ id, revision }) => [id, revision]));
 		return edges.filter((edge) => {
+			if (!matchesWorkflowTarget(edge.rule?.content, edge.toId, check.event?.triggerSource))
+				return false;
 			if (visited.has(edge.id) || (edge.typeId !== null && edge.type === null)) return false;
 			if (snapshot ? snapshot.get(edge.id) !== edge.revision : edge.rule !== null) return false;
 			try {
@@ -440,6 +542,8 @@ export function readWorkflowRoutePrompts(check: DispatchCheck, routes: readonly 
 					.where(and(eq(workflowEdges.id, route.id), eq(workflowEdges.revision, route.revision)))
 					.get();
 				if (!current || (!current.rule && !current.prompt.trim())) return [];
+				if (!matchesWorkflowTarget(current.rule?.content, route.toId, check.event?.triggerSource))
+					return [];
 				return [{ ...route, title: title.slice(0, 180), ...current }];
 			} catch (error) {
 				if (error instanceof WorkflowDeliveryRevoked) return [];

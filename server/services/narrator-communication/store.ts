@@ -65,12 +65,12 @@ export function communicationRootTx(tx: Pick<CommunicationExecutor, "select">, i
 	return communicationDenied();
 }
 
-export function communicationReachableTx(
+function communicationRouteTx(
 	tx: Pick<CommunicationExecutor, "select">,
 	source: string,
 	target: string,
-): boolean {
-	if (source === target) return false;
+): "direct" | "workflow" | null {
+	if (source === target) return null;
 	for (const id of [source, target]) {
 		if (
 			!tx
@@ -80,35 +80,42 @@ export function communicationReachableTx(
 				.limit(1)
 				.get()
 		)
-			return false;
+			return null;
 	}
 	const direction = workflowDirectionTx(tx, source, target);
-	if (direction !== undefined) return direction;
-	// Exact peer authorizes only these initialized endpoints, even when one forest is damaged.
+	if (direction !== undefined) return direction ? "workflow" : null;
+	// 精确连接只对这两个端点有效，不依赖通讯树完整。
 	const [endpointLo, endpointHi] = canonicalCommunicationPair(source, target);
-	const pair = { endpointLo, endpointHi };
 	if (
 		tx
 			.select({ id: peers.id })
 			.from(peers)
-			.where(and(eq(peers.endpointLo, pair.endpointLo), eq(peers.endpointHi, pair.endpointHi)))
+			.where(and(eq(peers.endpointLo, endpointLo), eq(peers.endpointHi, endpointHi)))
 			.limit(1)
 			.get()
 	)
-		return true;
+		return "direct";
 	try {
-		return communicationRootTx(tx, source) === communicationRootTx(tx, target);
+		return communicationRootTx(tx, source) === communicationRootTx(tx, target) ? "direct" : null;
 	} catch {
-		return false;
+		return null;
 	}
+}
+
+export function communicationReachableTx(
+	tx: Pick<CommunicationExecutor, "select">,
+	source: string,
+	target: string,
+): boolean {
+	return communicationRouteTx(tx, source, target) !== null;
 }
 
 export function assertCommunicationReachableTx(
 	tx: Pick<CommunicationExecutor, "select">,
 	source: string,
 	target: string,
-): void {
-	if (!communicationReachableTx(tx, source, target)) communicationDenied();
+) {
+	return communicationRouteTx(tx, source, target) ?? communicationDenied();
 }
 export const assertReachableTx = assertCommunicationReachableTx;
 
