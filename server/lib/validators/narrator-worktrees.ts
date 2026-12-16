@@ -1,3 +1,4 @@
+import { WORKTREE_REQUIREMENT_MAX } from "@shared/narrator-worktrees";
 import { z } from "zod/v4";
 
 const workspaceKey = z.string().min(1).max(256);
@@ -38,7 +39,7 @@ export const worktreePrepareSchema = z
 		expectedRevision: z.number().int().nonnegative(),
 		workspaceKey,
 		name: z.string().max(256).optional(),
-		requirement: z.string().trim().max(2000).optional(),
+		requirement: z.string().trim().max(WORKTREE_REQUIREMENT_MAX).optional(),
 		branchName: z.string().min(1).max(256).optional(),
 		destinationPath: z.string().min(1).max(4096).optional(),
 	})

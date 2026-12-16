@@ -1,4 +1,5 @@
 import { GIT_BRANCH_NAME_MAX, isValidGitBranchName } from "@shared/git-branches";
+import { WORKTREE_REQUIREMENT_MAX } from "@shared/narrator-worktrees";
 import {
 	isValidWorkflowWorktreeName,
 	isWorkflowBranchRef,
@@ -6,6 +7,7 @@ import {
 	type WorkflowBranchRef,
 	workflowConditionPresets,
 	workflowContentPresets,
+	workflowSessionConfigParts,
 } from "@shared/workflow";
 import { z } from "zod";
 
@@ -83,6 +85,10 @@ export const workflowCreateSchema = workflowDirectorySchema.extend({
 	requestId,
 });
 
+export const workflowBranchNamingSchema = z.strictObject({
+	sourceId: id,
+	requirement: z.string().trim().min(1).max(WORKTREE_REQUIREMENT_MAX),
+});
 export const workflowWorktreeSchema = z
 	.strictObject({
 		requestId,
@@ -98,6 +104,11 @@ export const workflowWorktreeSchema = z
 		model: workflowCreateSchema.shape.model,
 		inheritModel: z.boolean().optional(),
 		inheritPrompt: z.boolean().optional(),
+		inheritConfig: z
+			.array(z.enum(workflowSessionConfigParts))
+			.max(workflowSessionConfigParts.length)
+			.transform((parts) => workflowSessionConfigParts.filter((part) => parts.includes(part)))
+			.optional(),
 		position: position.optional(),
 		duties: duties.optional(),
 	})

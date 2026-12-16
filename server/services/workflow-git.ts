@@ -419,9 +419,14 @@ export function workflowCheckoutPath(repo: WorkflowRepository, branch: string, n
 const commitId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
 type BranchSelection = Pick<
 	WorkflowWorktreeInput,
-	"branch" | "branchMode" | "baseRef" | "requestId"
+	"branch" | "branchMode" | "baseRef" | "requestId" | "inheritConfig"
 >;
 
+export function workflowCheckoutReceipt(input: BranchSelection): string | undefined {
+	return input.branchMode === "existing" || input.inheritConfig !== undefined
+		? input.requestId
+		: undefined;
+}
 async function exactBranchCommit(
 	cwd: string,
 	ref: WorkflowBranchRef,
@@ -484,11 +489,13 @@ async function checkoutExistingBranch(
 export async function addWorkflowCheckout(
 	repo: WorkflowRepository,
 	source: string,
-	{ branch, branchMode, baseRef, requestId }: BranchSelection,
+	input: BranchSelection,
 	destination: string,
 	signal: AbortSignal,
 	beforeAdd: () => Promise<void>,
 ) {
+	const { branch, branchMode, baseRef, requestId } = input;
+	const receipt = workflowCheckoutReceipt(input);
 	const worktreeDir = join(repo.cwd, WORKFLOW_WORKTREE_DIR);
 	if (
 		!paths.equals(dirname(destination), worktreeDir) ||
@@ -554,9 +561,8 @@ export async function addWorkflowCheckout(
 					[
 						"worktree",
 						"add",
-						...(existing
-							? ["--detach", "--lock", "--reason", `${attachmentLockPrefix}${requestId}`]
-							: ["-b", branch]),
+						...(existing ? ["--detach"] : ["-b", branch]),
+						...(receipt ? ["--lock", "--reason", `${attachmentLockPrefix}${receipt}`] : []),
 						"--",
 						destination,
 						sha,
@@ -585,8 +591,8 @@ export async function addWorkflowCheckout(
 	const checkout = await findCheckout(branch);
 	if (
 		!checkout ||
-		(existing &&
-			(registration !== checkout.registration || checkout.attachmentRequestId !== requestId))
+		checkout.attachmentRequestId !== receipt ||
+		(existing && registration !== checkout.registration)
 	) {
 		throw workflowConflict("New worktree registration could not be verified");
 	}

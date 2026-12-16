@@ -5,51 +5,89 @@ import {
 	Collapse,
 	type ComboboxItem,
 	Group,
-	Input,
 	Loader,
-	Modal,
-	SegmentedControl,
+	MultiSelect,
 	Select,
 	Stack,
 	Text,
+	Textarea,
 	TextInput,
 } from "@mantine/core";
 import { GIT_BRANCH_NAME_MAX, isValidGitBranchName } from "@shared/git-branches";
+import { WORKTREE_REQUIREMENT_MAX } from "@shared/narrator-worktrees";
 import {
 	isValidWorkflowWorktreeName,
 	isWorkflowBranchRef,
 	WORKFLOW_LIMITS,
+	type WorkflowBranchOptions,
 	type WorkflowBranchRef,
 	type WorkflowNode,
-	type WorkflowWorktreeBranchMode,
 	type WorkflowWorktreeInput,
+	workflowDefaultInheritedConfig,
+	workflowSessionConfigParts,
 } from "@shared/workflow";
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useAllModels } from "../../../hooks/useModels";
 import { useWorkflowAction, useWorkflowBranches } from "../../../hooks/useWorkflow";
 import { ApiError } from "../../../lib/api/client";
+import { workflowsApi } from "../../../lib/api/workflows";
 import { describeApiError } from "../../../lib/api-error";
 import { FOLLOW_DEFAULT_MODEL } from "../../../lib/constants";
-import type { RecentTabsScope } from "../../../lib/recent-tabs-owner";
-import { type WorkflowPosition, workflowRequestId } from "../../../lib/workflow-ui";
+import { type RecentTabsScope, requireRecentTabsScope } from "../../../lib/recent-tabs-owner";
+import { newWorkflowRequestId, type WorkflowPosition } from "../../../lib/workflow-ui";
 import {
 	validWorkflowDuties,
 	type WorkflowDutyDraft,
-	WorkflowDutyFields,
+	WorkflowDutyList,
+	WorkflowDutyListModal,
 	workflowDutiesInput,
 } from "./WorkflowDuties";
+import "./workflow-worktree-dialog.css";
 
 type Context = NonNullable<WorkflowWorktreeInput["inheritContext"]>;
-const contextValues: Context[] = ["fresh", "compressed", "full"];
+const contextValues = ["fresh", "compressed", "full"] as const;
 const localRefPrefix = "refs/heads/";
 const remoteRefPrefix = "refs/remotes/";
 const sourceCommit = "HEAD";
+const inheritSourceModel = "$workflow-source-model";
 const branchSelectionErrors = [
 	"WORKFLOW_BRANCH_CHECKED_OUT",
 	"WORKFLOW_BRANCH_MISSING",
 	"WORKFLOW_INVALID_BASE_BRANCH",
 ];
+const aligned = {
+	root: "nf-workflow-create-field",
+	label: "nf-workflow-create-label",
+	wrapper: "nf-workflow-create-input",
+	description: "nf-workflow-create-description",
+};
+const dropdown = { withinPortal: true };
+
+function branchChoices(
+	branches: WorkflowBranchOptions["branches"],
+	occupiedLabel: (branch: string) => string,
+) {
+	const local: ComboboxItem[] = [];
+	const remote: ComboboxItem[] = [];
+	const existing: ComboboxItem[] = [];
+	for (const { ref, checkedOut } of branches) {
+		const isLocal = ref.startsWith(localRefPrefix);
+		const name = ref.slice(isLocal ? localRefPrefix.length : remoteRefPrefix.length);
+		const option = { value: ref, label: name };
+		if (isLocal) {
+			local.push(option);
+			existing.push(
+				checkedOut ? { ...option, label: occupiedLabel(name), disabled: true } : option,
+			);
+		} else remote.push(option);
+	}
+	return { local, remote, existing };
+}
+
+function validBranch(branch: string) {
+	return branch !== sourceCommit && isValidGitBranchName(branch);
+}
 
 export function WorkflowWorktreeDialog({
 	rootId,
@@ -72,9 +110,14 @@ export function WorkflowWorktreeDialog({
 	const { groupedModels, modelOptionsFilter, allModels } = useAllModels();
 	const action = useWorkflowAction(rootId, scope);
 	const branches = useWorkflowBranches(rootId, scope);
-	const request = useRef<{ signature: string; id: string } | null>(null);
-	const [branchMode, setBranchMode] = useState<WorkflowWorktreeBranchMode>("new");
+	const attempt = useRef<{ signature: string; input: WorkflowWorktreeInput } | null>(null);
+	const pending = useRef<AbortController | null>(null);
+	const [phase, setPhase] = useState<"naming" | "creating" | null>(null);
+	const [failure, setFailure] = useState<unknown>();
+	const [naming, setNaming] = useState<"requirement" | "manual">("requirement");
+	const [requirement, setRequirement] = useState("");
 	const [branch, setBranch] = useState("");
+	const [attaching, setAttaching] = useState(false);
 	const [existingRef, setExistingRef] = useState<string | null>(null);
 	const [baseRef, setBaseRef] = useState<WorkflowBranchRef | typeof sourceCommit>(sourceCommit);
 	const [worktreeName, setWorktreeName] = useState("");
@@ -83,143 +126,177 @@ export function WorkflowWorktreeDialog({
 	const [duties, setDuties] = useState<WorkflowDutyDraft[]>([]);
 	const advancedId = useId();
 	const [inheritContext, setInheritContext] = useState<Context>("fresh");
-	const [inheritModel, setInheritModel] = useState(false);
 	const [inheritPrompt, setInheritPrompt] = useState(false);
+	const [inheritConfig, setInheritConfig] = useState<string[]>([...workflowDefaultInheritedConfig]);
 	const [model, setModel] = useState(FOLLOW_DEFAULT_MODEL);
+	useEffect(() => () => pending.current?.abort(), []);
+
 	const inherited = source.model || FOLLOW_DEFAULT_MODEL;
-	const inheritedOutsideOptions =
-		inheritModel &&
-		!groupedModels.some((group) => group.items.some((item) => item.value === inherited));
-	const modelOptions = inheritedOutsideOptions
-		? [
-				...groupedModels,
-				{
-					value: inherited,
-					label: allModels.find((option) => option.value === inherited)?.label ?? inherited,
-				},
-			]
-		: groupedModels;
-	const local: ComboboxItem[] = [];
-	const remote: ComboboxItem[] = [];
-	const existing: ComboboxItem[] = [];
-	for (const entry of branches.data?.branches ?? []) {
-		const isLocal = entry.ref.startsWith(localRefPrefix);
-		const name = entry.ref.slice(isLocal ? localRefPrefix.length : remoteRefPrefix.length);
-		const option = { value: entry.ref, label: name };
-		if (isLocal) {
-			local.push(option);
-			existing.push(
-				entry.checkedOut
-					? { ...option, label: t("workflow.branchCheckedOut", { branch: name }), disabled: true }
-					: option,
-			);
-		} else remote.push(option);
-	}
-	const attaching = branchMode === "existing";
-	const cleanBranch = attaching ? (existingRef?.slice(localRefPrefix.length) ?? "") : branch.trim();
+	const inheritedLabel =
+		allModels.find(({ value }) => value === inherited)?.label ??
+		(inherited === FOLLOW_DEFAULT_MODEL ? t("workflow.defaultModel") : inherited);
+	const { local, remote, existing } = branchChoices(branches.data?.branches ?? [], (branch) =>
+		t("workflow.branchCheckedOut", { branch }),
+	);
+	const autoName = !attaching && naming === "requirement";
+	const directBranch = attaching
+		? (existingRef?.slice(localRefPrefix.length) ?? "")
+		: branch.trim();
+	const description = requirement.trim();
 	const cleanTitle = title.trim();
-	const branchValid = cleanBranch !== "HEAD" && isValidGitBranchName(cleanBranch);
-	const listingReady = !branches.isFetching && !branches.isError;
-	const selectionValid = attaching
-		? listingReady && existing.some((item) => item.value === existingRef && !item.disabled)
-		: baseRef === sourceCommit ||
-			(listingReady && branches.data?.branches.some((item) => item.ref === baseRef));
 	const nameError =
 		worktreeName && !isValidWorkflowWorktreeName(worktreeName)
 			? t("workflow.invalidWorktreeName", { max: WORKFLOW_LIMITS.worktreeNameBytes })
 			: undefined;
 	const fields = {
-		branch: cleanBranch,
-		...(attaching ? { branchMode } : baseRef !== sourceCommit ? { baseRef } : {}),
+		...(attaching
+			? { branchMode: "existing" as const }
+			: baseRef !== sourceCommit
+				? { baseRef }
+				: {}),
 		...(worktreeName && { worktreeName }),
 		...(cleanTitle && { title: cleanTitle }),
 		position,
 		sourceId: source.id,
 		inheritContext,
-		inheritModel,
 		inheritPrompt,
+		inheritConfig: workflowSessionConfigParts.filter((part) => inheritConfig.includes(part)),
+		...(model === inheritSourceModel ? { inheritModel: true } : { model }),
 		...(duties.length ? { duties: workflowDutiesInput(duties) } : {}),
-		...(!inheritModel && { model }),
-	};
-	const retryingRequest = action.isError && request.current?.signature === JSON.stringify(fields);
+	} satisfies Omit<WorkflowWorktreeInput, "branch" | "requestId">;
+	const signature = JSON.stringify([fields, autoName ? { description } : { directBranch }]);
+	const previous = attempt.current?.signature === signature ? attempt.current.input : undefined;
+	const listingReady = !branches.isFetching && !branches.isError;
+	const selectionValid = attaching
+		? listingReady && existing.some((item) => item.value === existingRef && !item.disabled)
+		: baseRef === sourceCommit ||
+			(listingReady && branches.data?.branches.some((item) => item.ref === baseRef));
 	const valid =
-		branchValid &&
-		(selectionValid || retryingRequest) &&
+		(autoName
+			? !!description && description.length <= WORKTREE_REQUIREMENT_MAX
+			: validBranch(directBranch)) &&
+		(selectionValid || !!previous) &&
 		validWorkflowDuties(duties) &&
-		!nameError &&
-		cleanTitle.length <= WORKFLOW_LIMITS.title;
+		!nameError;
+	const busy = phase !== null;
+	const failureCode = failure instanceof ApiError ? failure.data?.code : undefined;
+	const uncertain =
+		!!previous &&
+		(failureCode === "WORKFLOW_OPERATION_UNKNOWN" ||
+			(!!failure && !(failure instanceof ApiError && failure.status > 0 && failure.status < 500)));
+	const locked = busy || uncertain;
 	const branchPicker = {
 		searchable: true,
 		allowDeselect: false,
 		limit: 100,
 		nothingFoundMessage: t("workflow.branchesNotFound"),
-		comboboxProps: { withinPortal: false },
+		comboboxProps: dropdown,
+		classNames: aligned,
+	};
+
+	const submit = async () => {
+		if (!valid || pending.current) return;
+		const controller = new AbortController();
+		pending.current = controller;
+		setFailure(undefined);
+		try {
+			let input = previous;
+			if (!input) {
+				let resolvedBranch = directBranch;
+				if (autoName) {
+					setPhase("naming");
+					requireRecentTabsScope(scope);
+					const result = await workflowsApi.suggestBranch(
+						rootId,
+						{ sourceId: source.id, requirement: description },
+						controller.signal,
+					);
+					controller.signal.throwIfAborted();
+					requireRecentTabsScope(scope);
+					if (!validBranch(result.branch)) throw new ApiError(t("workflow.invalidBranch"), 502);
+					resolvedBranch = result.branch;
+				}
+				input = { ...fields, branch: resolvedBranch, requestId: newWorkflowRequestId() };
+				attempt.current = { signature, input };
+			}
+			setPhase("creating");
+			const result = await action.mutateAsync({ kind: "worktree", input });
+			if (controller.signal.aborted) return;
+			onClose();
+			if (
+				inheritContext === "compressed" &&
+				"createdId" in result &&
+				typeof result.createdId === "string"
+			) {
+				const id = result.createdId;
+				onCreated(
+					id,
+					result.nodes.find((node) => node.id === id)?.title ?? (cleanTitle || input.branch),
+				);
+			}
+		} catch (error) {
+			if (controller.signal.aborted) return;
+			setFailure(error);
+			if (error instanceof ApiError && typeof error.data?.code === "string") {
+				const code = error.data.code;
+				if (branchSelectionErrors.includes(code) || code === "WORKFLOW_OPERATION_UNKNOWN")
+					void branches.refetch();
+				if (
+					branchSelectionErrors.includes(code) ||
+					[
+						"WORKFLOW_REQUEST_FAILED",
+						"WORKFLOW_WORKTREE_EXISTS",
+						"WORKFLOW_INHERIT_LIMIT",
+						"WORKFLOW_SOURCE_CONFIG_CHANGED",
+					].includes(code)
+				) {
+					attempt.current = null;
+				}
+			}
+		} finally {
+			pending.current = null;
+			if (!controller.signal.aborted) setPhase(null);
+		}
+	};
+	const close = () => {
+		if (phase === "creating") return;
+		pending.current?.abort();
+		onClose();
 	};
 
 	return (
-		<Modal
+		<WorkflowDutyListModal
 			opened
-			onClose={() => !action.isPending && onClose()}
+			onClose={close}
 			title={
 				derived ? t("workflow.deriveTitle", { title: source.title }) : t("workflow.createWorktree")
 			}
+			yOffset="4dvh"
 		>
 			<Stack
+				className="nf-workflow-create"
 				component="form"
 				gap="sm"
 				onSubmit={(event) => {
 					event.preventDefault();
-					if (!valid || action.isPending) return;
-					action.mutate(
-						{
-							kind: "worktree",
-							input: { ...fields, requestId: workflowRequestId(request, fields) },
-						},
-						{
-							onSuccess: (result) => {
-								onClose();
-								if (
-									inheritContext === "compressed" &&
-									"createdId" in result &&
-									typeof result.createdId === "string"
-								) {
-									const id = result.createdId;
-									onCreated(
-										id,
-										result.nodes.find((node) => node.id === id)?.title ??
-											(cleanTitle || cleanBranch),
-									);
-								}
-							},
-							onError: (error) => {
-								if (!(error instanceof ApiError)) return;
-								const code = error.data?.code;
-								if (code === "WORKFLOW_REQUEST_FAILED") request.current = null;
-								if (code === "WORKFLOW_OPERATION_UNKNOWN") void branches.refetch();
-								if (typeof code === "string" && branchSelectionErrors.includes(code)) {
-									request.current = null;
-									void branches.refetch();
-								}
-							},
-						},
-					);
+					void submit();
 				}}
 			>
-				<Input.Wrapper label={t("workflow.branchMode")}>
-					<SegmentedControl
-						aria-label={t("workflow.branchMode")}
-						fullWidth
-						data={[
-							{ value: "new", label: t("workflow.newBranch") },
-							{ value: "existing", label: t("workflow.existingBranch") },
-						]}
-						value={branchMode}
-						onChange={(value) => {
-							if (value === "new" || value === "existing") setBranchMode(value);
-						}}
-						disabled={action.isPending}
-					/>
-				</Input.Wrapper>
+				<Group justify="space-between" gap="xs">
+					<Text size="sm" fw={600}>
+						{t("workflow.basicInfo")}
+					</Text>
+					<Button
+						type="button"
+						variant="subtle"
+						size="compact-sm"
+						aria-expanded={advanced}
+						aria-controls={advancedId}
+						onClick={() => setAdvanced(!advanced)}
+					>
+						{t("workflow.advancedNaming")}
+					</Button>
+				</Group>
 				{attaching ? (
 					<Select
 						{...branchPicker}
@@ -227,21 +304,54 @@ export function WorkflowWorktreeDialog({
 						data={existing}
 						value={existingRef}
 						onChange={setExistingRef}
-						disabled={action.isPending || branches.isError}
+						disabled={locked || branches.isError}
 						required
 					/>
 				) : (
 					<>
-						<TextInput
-							label={t("workflow.branch")}
-							description={t("workflow.branchHint")}
-							value={branch}
-							onChange={(event) => setBranch(event.currentTarget.value)}
-							error={cleanBranch && !branchValid ? t("workflow.invalidBranch") : undefined}
-							maxLength={GIT_BRANCH_NAME_MAX}
-							disabled={action.isPending}
-							required
+						<Select
+							aria-label={t("workflow.branchNaming")}
+							data={[
+								{ value: "requirement", label: t("workflow.autoBranchName") },
+								{ value: "manual", label: t("workflow.manualBranchName") },
+							]}
+							value={naming}
+							onChange={(value) => {
+								if (value === "requirement" || value === "manual") setNaming(value);
+							}}
+							allowDeselect={false}
+							disabled={locked}
+							comboboxProps={dropdown}
 						/>
+						{autoName ? (
+							<Textarea
+								aria-label={t("workflow.branchRequirement")}
+								placeholder={t("workflow.branchRequirement")}
+								value={requirement}
+								onChange={(event) => setRequirement(event.currentTarget.value)}
+								autosize
+								minRows={3}
+								maxRows={7}
+								maxLength={WORKTREE_REQUIREMENT_MAX}
+								disabled={locked}
+								required
+							/>
+						) : (
+							<TextInput
+								aria-label={t("workflow.branch")}
+								placeholder={t("workflow.branch")}
+								value={branch}
+								onChange={(event) => setBranch(event.currentTarget.value)}
+								error={
+									directBranch && !validBranch(directBranch)
+										? t("workflow.invalidBranch")
+										: undefined
+								}
+								maxLength={GIT_BRANCH_NAME_MAX}
+								disabled={locked}
+								required
+							/>
+						)}
 						<Select
 							{...branchPicker}
 							label={t("workflow.baseBranch")}
@@ -256,7 +366,7 @@ export function WorkflowWorktreeDialog({
 								if (value === sourceCommit || (value && isWorkflowBranchRef(value)))
 									setBaseRef(value);
 							}}
-							disabled={action.isPending}
+							disabled={locked}
 						/>
 					</>
 				)}
@@ -286,54 +396,28 @@ export function WorkflowWorktreeDialog({
 						{t("workflow.branchesTruncated")}
 					</Text>
 				)}
-				<Group gap="xs">
-					<Button
-						type="button"
-						variant="subtle"
-						size="compact-sm"
-						aria-expanded={advanced}
-						aria-controls={advancedId}
-						onClick={() => setAdvanced(!advanced)}
-					>
-						{t("workflow.advancedNaming")}
-					</Button>
-					{!advanced && nameError && (
-						<Text size="xs" c="red">
-							{nameError}
-						</Text>
-					)}
-				</Group>
-				<Collapse expanded={advanced} keepMounted={false} id={advancedId}>
-					<Stack gap="sm">
-						<TextInput
-							label={t("workflow.worktreeName")}
-							description={t("workflow.worktreeNameHint")}
-							placeholder={t("workflow.worktreeNameAuto")}
-							value={worktreeName}
-							onChange={(event) => setWorktreeName(event.currentTarget.value)}
-							error={nameError}
-							maxLength={WORKFLOW_LIMITS.worktreeNameBytes}
-							disabled={action.isPending}
-						/>
-						<TextInput
-							label={t("workflow.sessionTitle")}
-							description={t("workflow.sessionTitleHint")}
-							placeholder={cleanBranch || undefined}
-							value={title}
-							onChange={(event) => setTitle(event.currentTarget.value)}
-							maxLength={WORKFLOW_LIMITS.title}
-							disabled={action.isPending}
-						/>
-						<WorkflowDutyFields
-							rootId={rootId}
-							scope={scope}
-							duties={duties}
-							onChange={setDuties}
-							disabled={action.isPending}
-						/>
-					</Stack>
-				</Collapse>
 				<Select
+					classNames={aligned}
+					label={t("workflow.presetModel")}
+					data={[
+						{
+							value: inheritSourceModel,
+							label: t("workflow.inheritModel", { model: inheritedLabel }),
+						},
+						...groupedModels,
+					]}
+					value={model}
+					onChange={(value) => setModel(value ?? FOLLOW_DEFAULT_MODEL)}
+					disabled={locked}
+					allowDeselect={false}
+					searchable
+					filter={modelOptionsFilter}
+					limit={100}
+					maxDropdownHeight={280}
+					comboboxProps={dropdown}
+				/>
+				<Select
+					classNames={aligned}
 					label={t("workflow.inheritContext")}
 					data={contextValues.map((value) => ({ value, label: t(`workflow.${value}`) }))}
 					value={inheritContext}
@@ -342,50 +426,92 @@ export function WorkflowWorktreeDialog({
 							setInheritContext(value);
 					}}
 					description={inheritContext === "compressed" ? t("workflow.summary.hint") : undefined}
-					disabled={action.isPending}
+					disabled={locked}
 					allowDeselect={false}
-					comboboxProps={{ withinPortal: false }}
+					comboboxProps={dropdown}
 				/>
-				<Checkbox
-					label={t("workflow.inheritModel")}
-					checked={inheritModel}
-					disabled={action.isPending}
-					onChange={(event) => setInheritModel(event.currentTarget.checked)}
+				<MultiSelect
+					classNames={aligned}
+					label={t("workflow.inheritConfig.label")}
+					placeholder={inheritConfig.length ? undefined : t("workflow.inheritConfig.none")}
+					data={workflowSessionConfigParts.map((value) => ({
+						value,
+						label: t(`workflow.inheritConfig.${value}`),
+					}))}
+					value={inheritConfig}
+					onChange={setInheritConfig}
+					disabled={locked}
+					comboboxProps={dropdown}
 				/>
-				<Select
-					key={inheritModel ? `inherited:${inherited}` : "manual"}
-					label={t("model")}
-					data={modelOptions}
-					value={inheritModel ? inherited : model}
-					onChange={(value) => setModel(value ?? FOLLOW_DEFAULT_MODEL)}
-					disabled={inheritModel || action.isPending}
-					allowDeselect={false}
-					searchable
-					filter={modelOptionsFilter}
-					limit={100}
-					maxDropdownHeight={280}
-					comboboxProps={{ withinPortal: false }}
-				/>
-				<Checkbox
-					label={t("workflow.inheritPrompt")}
-					checked={inheritPrompt}
-					disabled={action.isPending}
-					onChange={(event) => setInheritPrompt(event.currentTarget.checked)}
-				/>
-				{action.error && (
+				{!advanced && nameError && (
+					<Text size="xs" c="red">
+						{nameError}
+					</Text>
+				)}
+				<Collapse expanded={advanced} keepMounted={false} id={advancedId}>
+					<Stack gap="sm">
+						<Checkbox
+							label={t("workflow.existingBranch")}
+							checked={attaching}
+							onChange={(event) => setAttaching(event.currentTarget.checked)}
+							disabled={locked}
+						/>
+						<TextInput
+							label={t("workflow.worktreeName")}
+							description={t("workflow.worktreeNameHint")}
+							placeholder={t("workflow.worktreeNameAuto")}
+							value={worktreeName}
+							onChange={(event) => setWorktreeName(event.currentTarget.value)}
+							error={nameError}
+							maxLength={WORKFLOW_LIMITS.worktreeNameBytes}
+							disabled={locked}
+						/>
+						<TextInput
+							label={t("workflow.sessionTitle")}
+							description={t("workflow.sessionTitleHint")}
+							placeholder={(autoName ? previous?.branch : directBranch) || undefined}
+							value={title}
+							onChange={(event) => setTitle(event.currentTarget.value)}
+							maxLength={WORKFLOW_LIMITS.title}
+							disabled={locked}
+						/>
+						<Checkbox
+							label={t("workflow.inheritPrompt")}
+							checked={inheritPrompt}
+							onChange={(event) => setInheritPrompt(event.currentTarget.checked)}
+							disabled={locked}
+						/>
+						<WorkflowDutyList
+							rootId={rootId}
+							scope={scope}
+							duties={duties}
+							onChange={setDuties}
+							disabled={locked}
+						/>
+					</Stack>
+				</Collapse>
+				{failure != null && (
 					<Alert color="red" role="alert" title={t("workflow.actionFailed")}>
-						{describeApiError(action.error, t).message}
+						{uncertain
+							? t("workflow.worktreeCreationUncertain")
+							: describeApiError(failure, t).message}
 					</Alert>
 				)}
 				<Group justify="flex-end">
-					<Button variant="default" onClick={onClose} disabled={action.isPending}>
+					<Button type="button" variant="default" onClick={close} disabled={phase === "creating"}>
 						{t("common:cancel")}
 					</Button>
-					<Button type="submit" disabled={!valid} loading={action.isPending}>
-						{t("workflow.createWorktree")}
+					<Button type="submit" disabled={!valid} loading={busy}>
+						{t(
+							phase === "naming"
+								? "workflow.generatingBranchName"
+								: uncertain
+									? "workflow.retryWorktreeCreation"
+									: "workflow.createWorktree",
+						)}
 					</Button>
 				</Group>
 			</Stack>
-		</Modal>
+		</WorkflowDutyListModal>
 	);
 }

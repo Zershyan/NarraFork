@@ -5,6 +5,7 @@ import {
 	WORKFLOW_LIMITS as L,
 	WORKFLOW_ARCHIVE_DIR,
 	WORKFLOW_WORKTREE_DIR,
+	type WorkflowBranchNamingInput,
 	type WorkflowCreateInput,
 	type WorkflowCreateResult,
 	type WorkflowDirectoryState,
@@ -17,6 +18,7 @@ import { narrators, workflowMembers, workflows } from "../db/schema";
 import { localPathSemantics as paths } from "../lib/agent/execution/path-semantics";
 import { AppError, NotFoundError, ValidationError } from "../lib/errors";
 import { hotSafe } from "../lib/hot-safe";
+import { generateId } from "../lib/id";
 import { logger } from "../lib/logger";
 import { normalizeAutoModelValueForSave } from "../lib/settings";
 import { getExecutionOwner } from "./agent-runtime/ownership";
@@ -59,6 +61,7 @@ import {
 	type WorkflowCheckout,
 	type WorkflowRepository,
 	workflowCheckoutPath,
+	workflowCheckoutReceipt,
 	workflowConflict,
 } from "./workflow-git";
 import {
@@ -80,8 +83,13 @@ import {
 	workflowRequestFailed,
 	workflowUnknown,
 } from "./workflow-operations";
+import {
+	prepareWorkflowSessionInheritance,
+	type WorkflowSessionInheritance,
+} from "./workflow-session-inheritance";
 import { enqueueWorkflowSummary, wakeWorkflowSummaryQueue } from "./workflow-summary";
 import { withWorkspaceRepositoryLock } from "./workspace-context-service";
+import { generateWorktreeBranchName, requestWorktreeBranchSlug } from "./worktree-branch-naming";
 import { revalidateLifecycleTarget, withLifecycleContext } from "./worktree-lifecycle-guard";
 
 type Narrator = typeof narrators.$inferSelect;
@@ -326,6 +334,46 @@ export async function readWorkflowBranches(
 	return listWorkflowBranches(repo, signal);
 }
 
+async function loadWorkflowSource(
+	rootId: string,
+	sourceId: string,
+	actor: NarratorPrincipal,
+	signal: AbortSignal,
+) {
+	const source = await loadNarratorForAccess(sourceId, actor, "write", { signal });
+	const member = findMember(rootId, sourceId);
+	assertWorkflowMemberTx(db, rootId, sourceId, true);
+	if (!source.cwd || !paths.equals(source.cwd, member.path)) throw workflowUnknown();
+	return { source, member };
+}
+
+async function assertSourceRepository(repo: WorkflowRepository, path: string, signal: AbortSignal) {
+	const bound = await readWorkflowRepository(path, signal);
+	if (!bound || bound.key !== repo.key || !paths.equals(await realpath(path), path)) {
+		throw workflowConflict("Source worktree changed", "WORKFLOW_GIT_PATH_CHANGED");
+	}
+}
+
+export async function suggestWorkflowWorktreeBranch(
+	rootId: string,
+	input: WorkflowBranchNamingInput,
+	candidate: NarratorPrincipal,
+	signal: AbortSignal,
+	generate = requestWorktreeBranchSlug,
+): Promise<{ branch: string }> {
+	requireWorkflowBackend();
+	const binding = await loadRoot(rootId, candidate, signal);
+	const { actor, root } = binding;
+	const { member } = await loadWorkflowSource(root.id, input.sourceId, actor, signal);
+	const repo = await authorizeWorkflowRepository(binding, signal);
+	await assertSourceRepository(repo, member.path, signal);
+	return {
+		branch: await generateWorktreeBranchName(
+			(namingSignal) => generate(actor, input.sourceId, input.requirement, namingSignal),
+			signal,
+		),
+	};
+}
 async function withWorkflowRepository<T>(
 	rootId: string,
 	candidate: NarratorPrincipal,
@@ -364,12 +412,14 @@ async function createChild(input: {
 	inheritModel?: boolean;
 	inheritPrompt?: boolean;
 	duties?: WorkflowWorktreeInput["duties"];
+	inheritance?: WorkflowSessionInheritance & { childId: string };
 	signal: AbortSignal;
 	discovery?: boolean;
 }) {
 	const { root, checkout, actor, source, signal } = input;
 	return narratorService.create(
 		{
+			...input.inheritance?.settings,
 			cwd: checkout.path,
 			title: input.title ?? checkout.label,
 			contextProjectId: root.contextProjectId,
@@ -383,6 +433,7 @@ async function createChild(input: {
 		},
 		{
 			signal,
+			reservedId: input.inheritance?.childId,
 			inTransaction: (tx, row) => {
 				const principal = currentCommunicationPrincipalTx(tx, actor.userId);
 				assertCommunicationAccessTx(tx, root.id, principal, "write");
@@ -391,6 +442,7 @@ async function createChild(input: {
 					assertCommunicationAccessTx(tx, source.id, principal, "write");
 					assertWorkflowMemberTx(tx, root.id, source.id, true);
 				}
+				input.inheritance?.seed?.(tx);
 				if (source && input.inheritContext === "full") {
 					inheritWorkflowHistory(tx, source, row.id, actor.userId);
 				}
@@ -651,16 +703,13 @@ export async function addWorkflowWorktree(
 		return withNarratorMutationAdmission(
 			sourceId,
 			async () => {
-				const source = await loadNarratorForAccess(sourceId, actor, "write", { signal });
+				const { source, member } = await loadWorkflowSource(root.id, sourceId, actor, signal);
 				const model = input.inheritModel
 					? workflowSourceModelOf(source)
 					: normalizeAutoModelValueForSave(input.model);
 				if (model === FOLLOW_PARENT_MODEL) {
 					throw new ValidationError("Only subagents can follow a parent model");
 				}
-				const member = findMember(rootId, sourceId);
-				assertWorkflowMemberTx(db, rootId, sourceId, true);
-				if (!source.cwd || !paths.equals(source.cwd, member.path)) throw workflowUnknown();
 				const destination = workflowCheckoutPath(repo, input.branch, input.worktreeName);
 				await authorizeDestination(binding, destination, signal);
 				const members = membersOf(rootId);
@@ -674,7 +723,7 @@ export async function addWorkflowWorktree(
 					scopeKey: rootId,
 					proposal,
 				});
-				const attachmentRequestId = input.branchMode === "existing" ? input.requestId : undefined;
+				const attachmentRequestId = workflowCheckoutReceipt(input);
 				let potentialChange = !op.fresh;
 				let checkoutVerified = !op.fresh;
 				try {
@@ -714,7 +763,7 @@ export async function addWorkflowWorktree(
 								}
 							}
 							if (input.inheritContext && input.inheritContext !== "fresh") throw workflowUnknown();
-							if (input.duties?.length) throw workflowUnknown();
+							if (input.duties?.length || input.inheritConfig?.length) throw workflowUnknown();
 							completeWorkflowOperation(tx, input.requestId, id);
 							return id;
 						});
@@ -722,13 +771,21 @@ export async function addWorkflowWorktree(
 					if (members.length >= L.members)
 						throw workflowConflict("Workflow member limit reached", "WORKFLOW_LIMIT");
 					if (input.inheritContext === "full") requireIdle(source);
-					const bound = await readWorkflowRepository(member.path, signal);
-					if (
-						!bound ||
-						bound.key !== repo.key ||
-						!paths.equals(await realpath(member.path), member.path)
-					)
-						throw workflowConflict("Source worktree changed", "WORKFLOW_GIT_PATH_CHANGED");
+					await assertSourceRepository(repo, member.path, signal);
+					const childId = input.inheritConfig?.length ? generateId() : undefined;
+					const inheritance =
+						childId && input.inheritConfig
+							? {
+									...(await prepareWorkflowSessionInheritance(
+										source,
+										childId,
+										input.inheritConfig,
+										actor.userId,
+										signal,
+									)),
+									childId,
+								}
+							: undefined;
 					const created =
 						checkout ??
 						(await addWorkflowCheckout(repo, member.path, input, destination, signal, async () => {
@@ -750,6 +807,7 @@ export async function addWorkflowWorktree(
 						model,
 						inheritModel: input.inheritModel,
 						inheritPrompt: input.inheritPrompt,
+						inheritance,
 						duties: input.duties,
 						signal,
 					});
@@ -759,7 +817,7 @@ export async function addWorkflowWorktree(
 					failWorkflowOperation(input.requestId, potentialChange ? "unknown" : "failed");
 					if (
 						potentialChange &&
-						((attachmentRequestId && !checkoutVerified) ||
+						((attachmentRequestId && (!checkoutVerified || input.inheritConfig !== undefined)) ||
 							(error instanceof AppError && error.code === "WORKFLOW_REQUEST_FAILED"))
 					)
 						throw workflowUnknown();

@@ -100,6 +100,8 @@ let current: WorkflowGraph;
 let summary: WorkflowSummaryState | null;
 let failRename: boolean;
 let failBranches: boolean;
+let failBranchNaming: boolean;
+let interruptCreation: boolean;
 let interruptAttachment: boolean;
 let branchOptions: WorkflowBranchOptions;
 let orderRevision: number;
@@ -128,7 +130,7 @@ function patchMember(id: string, changes: Partial<WorkflowNode>) {
 }
 const locate = (page: Page, text: string, dialog = false) =>
 	page.locator(
-		`xpath///${dialog ? "*[@role='dialog']//" : ""}button[normalize-space(.)=${JSON.stringify(text)}]`,
+		`xpath///${dialog ? "*[@role='dialog' and not(@data-hidden)]//" : ""}button[normalize-space(.)=${JSON.stringify(text)}]`,
 	);
 
 beforeAll(async () => {
@@ -221,8 +223,17 @@ beforeAll(async () => {
 					return Response.json({ summary });
 				}
 				if (pathname.endsWith("/summary")) return Response.json({ summary });
+				if (pathname.endsWith("/worktrees/branch-name")) {
+					return failBranchNaming
+						? Response.json({ code: "WORKTREE_NAME_GENERATION_FAILED" }, { status: 503 })
+						: Response.json({ branch: `nf/validation-${requests.length}` });
+				}
 				if (pathname.endsWith("/worktrees") && request.method === "POST") {
 					const input = body as WorkflowWorktreeInput;
+					if (interruptCreation) {
+						interruptCreation = false;
+						return Response.json({ code: "WORKFLOW_OPERATION_UNKNOWN" }, { status: 409 });
+					}
 					if (input.branchMode === "existing" && interruptAttachment) {
 						interruptAttachment = false;
 						branchOptions = {
@@ -440,6 +451,8 @@ async function fixture<T>(run: (page: Page) => Promise<T>, initial = graph()) {
 	summary = null;
 	failRename = false;
 	failBranches = false;
+	failBranchNaming = false;
+	interruptCreation = false;
 	interruptAttachment = false;
 	branchOptions = defaultBranchOptions;
 	orderRevision = 0;
@@ -462,7 +475,10 @@ async function fixture<T>(run: (page: Page) => Promise<T>, initial = graph()) {
 		return result;
 	} catch (cause) {
 		if (errors.length) throw new AggregateError(errors, "Workflow fixture raised a browser error");
-		const visible = await page.evaluate(() => document.body.innerText.slice(0, 500));
+		const visible = await page.evaluate(() => {
+			const dialog = document.querySelector<HTMLElement>('[role="dialog"]:not([data-hidden])');
+			return (dialog ?? document.body).innerText.slice(0, 750);
+		});
 		throw new Error(`Workflow fixture visible text: ${visible}`, { cause });
 	} finally {
 		await context.close();
@@ -1195,6 +1211,74 @@ test(
 	25_000,
 );
 
+const manualBranchField = 'input[aria-label="New branch name"]';
+const autoBranchField = 'textarea[aria-label="Describe the task for this worktree"]';
+
+async function chooseCustomBranchName(page: Page) {
+	await page.locator('input[aria-label="Branch naming"]').click();
+	await page.locator('xpath///*[@role="option"][normalize-space(.)="Custom branch name"]').click();
+}
+test("新建工作树按需求命名，确认默认继承，重试未知回执不重新命名", async () => {
+	await fixture(async (page) => {
+		await visibleView(page, "graph");
+		await locate(page, "New worktree").click();
+		await page.waitForSelector(autoBranchField, { visible: true });
+		expect(await page.$(manualBranchField)).toBeNull();
+		for (const label of ["Tool list", "Permission mode"]) {
+			await page.locator(`::-p-text(${JSON.stringify(label)})`).wait();
+		}
+		const brief = "Validate the workflow form";
+		await page.locator(autoBranchField).fill(brief);
+		failBranchNaming = true;
+		const create = () => locate(page, "New worktree", true).click();
+		await create();
+		await page.locator('::-p-text("Could not generate a branch name.")').wait();
+		expect(await page.$eval(autoBranchField, (input) => input.value)).toBe(brief);
+		const creations = () => requests.filter(({ pathname }) => pathname.endsWith("/worktrees"));
+		expect(creations()).toHaveLength(0);
+		failBranchNaming = false;
+		interruptCreation = true;
+		await create();
+		await page.locator('::-p-text("The outcome is uncertain.")').wait();
+		await locate(page, "Retry creation", true).click();
+		await page.waitForSelector('[role="dialog"]', { hidden: true });
+		const naming = requests.filter(({ pathname }) => pathname.endsWith("/branch-name"));
+		expect(naming.map(({ body }) => body)).toEqual([
+			{ sourceId: root.id, requirement: brief },
+			{ sourceId: root.id, requirement: brief },
+		]);
+		const [first, second] = creations();
+		expect(first.body).toMatchObject({
+			branch: expect.stringMatching(/^nf\/validation-/u),
+			inheritConfig: ["tools", "permissionMode"],
+		});
+		expect(first.body).not.toHaveProperty("requirement");
+		expect(second.body).toEqual(first.body);
+	});
+}, 25_000);
+
+test("关闭全部继承配置后可用自定义分支名创建", async () => {
+	await fixture(async (page) => {
+		await locate(page, "New worktree").click();
+		const config = page.locator(inputField("Inherit session configuration"));
+		for (const option of ["Tool list", "Permission mode"]) {
+			await config.click();
+			await page
+				.locator(`xpath///*[@role="option"][normalize-space(.)=${JSON.stringify(option)}]`)
+				.click();
+			await page.keyboard.press("Tab");
+		}
+		await chooseCustomBranchName(page);
+		await page.locator(manualBranchField).fill("test/manual");
+		await locate(page, "New worktree", true).click();
+		await page.waitForSelector('[role="dialog"]', { hidden: true });
+		expect(requests.find(({ pathname }) => pathname.endsWith("/worktrees"))?.body).toMatchObject({
+			branch: "test/manual",
+			inheritConfig: [],
+		});
+		expect(requests.some(({ pathname }) => pathname.endsWith("/branch-name"))).toBe(false);
+	});
+}, 20_000);
 test("工具栏可选择已有分支，占用的分支只能作为新分支基准", async () => {
 	await fixture(async (page) => {
 		await visibleView(page, "graph");
@@ -1202,15 +1286,19 @@ test("工具栏可选择已有分支，占用的分支只能作为新分支基�
 			requests.filter(({ pathname }) => pathname.endsWith("/branches")).length;
 		expect(branchReads()).toBe(0);
 		await locate(page, "New worktree").click();
-		const newName = page.locator(inputField("New branch name"));
+		await chooseCustomBranchName(page);
+		const newName = page.locator(manualBranchField);
 		await newName.fill("draft/retain");
 		const base = page.locator(inputField("Base branch"));
 		await base.click();
 		const localMain = 'xpath///*[@role="option"][normalize-space(.)="main"]';
 		await page.locator(localMain).click();
-		const selectMode = (title: string) =>
-			page.locator(`xpath///label[normalize-space(.)=${JSON.stringify(title)}]`).click();
-		await selectMode("Use an existing branch");
+		await locate(page, "Advanced options", true).click();
+		const changeCheckoutMode = () =>
+			page
+				.locator('xpath///label[normalize-space(.)="Check out an existing local branch"]')
+				.click();
+		await changeCheckoutMode();
 		await page.waitForSelector('[role="dialog"] button[type="submit"]:disabled');
 		const existing = page.locator(inputField("Choose a local branch"));
 		await existing.click();
@@ -1222,20 +1310,18 @@ test("工具栏可选择已有分支，占用的分支只能作为新分支基�
 		).toBe(true);
 		await existing.fill("ready");
 		await page.locator('xpath///*[@role="option"][normalize-space(.)="feature/ready"]').click();
-		await selectMode("Create a branch");
-		expect(
-			await page.$eval(inputField("New branch name"), (input) => (input as HTMLInputElement).value),
-		).toBe("draft/retain");
+		await changeCheckoutMode();
+		expect(await page.$eval(manualBranchField, (input) => input.value)).toBe("draft/retain");
 		expect(
 			await page.$eval(inputField("Base branch"), (input) => (input as HTMLInputElement).value),
 		).toBe("main");
-		await selectMode("Use an existing branch");
+		await changeCheckoutMode();
 		interruptAttachment = true;
 		await locate(page, "New worktree", true).click();
 		await page.waitForSelector('[role="dialog"] [role="alert"]');
 		await page.waitForNetworkIdle({ idleTime: 100 });
 		expect(branchReads()).toBe(2);
-		await locate(page, "New worktree", true).click();
+		await locate(page, "Retry creation", true).click();
 		await page.waitForSelector('[role="dialog"]', { hidden: true });
 		const submissions = requests.filter(({ pathname }) => pathname.endsWith("/worktrees"));
 		expect(submissions).toHaveLength(2);
@@ -1257,14 +1343,20 @@ test("分支列表加载失败时仍可按来源提交创建新分支，并可�
 		failBranches = true;
 		await locate(page, "New worktree").click();
 		await page.locator('::-p-text("Could not load branches.")').wait();
-		await page.locator(inputField("New branch name")).fill("fallback/default");
+		await chooseCustomBranchName(page);
+		await page.locator(manualBranchField).fill("fallback/default");
 		const submit = '[role="dialog"] button[type="submit"]';
 		await page.waitForSelector(`${submit}:enabled`);
 		failBranches = false;
 		await locate(page, "Retry", true).click();
 		await page.locator(inputField("Base branch")).click();
 		await page.locator('xpath///*[@role="option"][normalize-space(.)="origin/main"]').wait();
-		await page.keyboard.press("Tab");
+		await page
+			.locator(
+				'xpath///*[@role="option"][normalize-space(.)="Current commit of the source session"]',
+			)
+			.click();
+		await page.waitForSelector('[role="listbox"]', { hidden: true });
 		await page.locator(submit).click();
 		await page.waitForSelector('[role="dialog"]', { hidden: true });
 		const submitted = requests.find(({ pathname }) => pathname.endsWith("/worktrees"))?.body;
@@ -1280,9 +1372,9 @@ test(
 		fixture(async (page) => {
 			await visibleView(page, "graph");
 			const sourceLayout = await cachedLayout(page, "root");
-			const inherit = () =>
-				page.locator('xpath///label[normalize-space(.)="Inherit model settings"]').click();
-			const modelField = inputField("Model");
+			const modelField = inputField("Preset model");
+			const inherit = (model: string) =>
+				chooseWorkflowOption(page, "Preset model", `Inherit (${model})`);
 			const model = async () => {
 				const handle = await page.waitForSelector(modelField);
 				if (!handle) throw new Error("Missing worktree model picker");
@@ -1293,8 +1385,8 @@ test(
 			};
 			await page.waitForSelector('[data-workflow-card="child"]');
 			await locate(page, "New worktree").click();
-			await inherit();
-			expect(await model()).toEqual({ value: root.model, disabled: true });
+			await inherit(root.model);
+			expect(await model()).toEqual({ value: `Inherit (${root.model})`, disabled: false });
 			await locate(page, "Cancel", true).click();
 			await page.waitForSelector('[role="dialog"]', { hidden: true });
 			await page.click(
@@ -1305,7 +1397,8 @@ test(
 					'xpath///*[@role="menuitem"][normalize-space(.)="Create worktree from this session"]',
 				)
 				.click();
-			await page.locator(inputField("New branch name")).fill("feature/derived");
+			await chooseCustomBranchName(page);
+			await page.locator(manualBranchField).fill("feature/derived");
 			const baseField = inputField("Base branch");
 			expect(await page.$eval(baseField, (input) => (input as HTMLInputElement).value)).toBe(
 				"Current commit of the source session",
@@ -1319,15 +1412,20 @@ test(
 			await page.waitForSelector('[role="dialog"] button[type="submit"]:disabled');
 			await directory.fill("derived-checkout");
 			await page.locator(inputField("Session title")).fill("Derived review session");
+			await locate(page, "Add a custom duty", true).click();
+			await fillDutyForm(page, "Worktree reviewer", "Review the changed files");
+			await locate(page, "Add", true).click();
+			await page.waitForSelector(`${activeDialog} li [title="Worktree reviewer"]`);
+			expect(requests.some(({ pathname }) => pathname.endsWith("/worktrees"))).toBe(false);
+			await page.waitForFunction(() => document.querySelectorAll('[role="dialog"]').length === 1);
+			await page.$eval(`${activeDialog} button[aria-expanded="true"][aria-controls]`, (button) =>
+				button.scrollIntoView({ block: "center" }),
+			);
 			await locate(page, "Advanced options", true).click();
 			await page.waitForSelector(inputField("Worktree directory name"), { hidden: true });
-			await page.locator(modelField).click();
-			await page
-				.locator('xpath///*[@role="option"][normalize-space(.)="Manual fixture model"]')
-				.click();
-			await inherit();
-			expect(await model()).toEqual({ value: child.model, disabled: true });
-			await inherit();
+			await inherit(child.model);
+			expect(await model()).toEqual({ value: `Inherit (${child.model})`, disabled: false });
+			await chooseWorkflowOption(page, "Preset model", "Manual fixture model");
 			expect(await model()).toEqual({ value: "Manual fixture model", disabled: false });
 			await page.locator(inputField("Conversation context")).click();
 			await page.locator('xpath///*[@role="option"][normalize-space(.)="Summary"]').click();
@@ -1346,8 +1444,9 @@ test(
 				title: "Derived review session",
 				sourceId: "child",
 				inheritContext: "compressed",
-				inheritModel: false,
+				inheritConfig: ["tools", "permissionMode"],
 				model: "openai:manual-model",
+				duties: [{ name: "Worktree reviewer", text: "Review the changed files" }],
 			});
 			summary = { status: "failed", failure: "timeout", canRetry: true, canSkip: true };
 			await page
@@ -1736,6 +1835,42 @@ function switchFirstWorkflowRule(page: Page) {
 		)
 		.click();
 }
+test("窄窗口的发送规则弹窗能选择目标并保存", async () => {
+	const initial = graph();
+	initial.nodes.push({ ...child, id: "reviewer", title: "Reviewer session", x: 580 });
+	await fixture(async (page) => {
+		await page.click(disclosure);
+		const row = '[data-workflow-child="child"]';
+		await waitForHitTarget(page, [row]);
+		await page.click(row, { button: "right" });
+		await page.locator('[data-context-menu-item="connect"]').click();
+		await page.setViewport({ width: 440, height: 330 });
+		await page.locator('::-p-text("Choose another session to edit the delivery rule")').wait();
+		const option = await workflowOption(page, "Other session", "Reviewer session");
+		expect(await option.evaluate((element) => !element.closest('[role="dialog"]'))).toBe(true);
+		await option.click();
+		await chooseWorkflowOption(page, "Send condition", "After a Git push");
+		await chooseWorkflowOption(page, "Message content", "Send a conclusion");
+		await page.locator("[data-workflow-save-rule]").click();
+		await page.waitForSelector('[role="dialog"]', { hidden: true });
+		expect(edgeSaves()[0]).toMatchObject({ firstId: "child", secondId: "reviewer" });
+	}, initial);
+}, 20_000);
+
+test("只有一个可用目标时，打开配置就显示双向规则", async () => {
+	await fixture(async (page) => {
+		await page.click(disclosure);
+		const row = '[data-workflow-child="child"]';
+		await waitForHitTarget(page, [row]);
+		await page.click(row, { button: "right" });
+		await page.locator('[data-context-menu-item="connect"]').click();
+		await page.waitForSelector('[role="dialog"] fieldset:nth-of-type(2)');
+		expect(
+			await page.$eval(inputField("Other session"), (input) => (input as HTMLInputElement).value),
+		).toBe(root.title);
+		expect(edgeSaves()).toHaveLength(0);
+	});
+}, 20_000);
 test("发送条件和内容默认选择预设，支持自定义并只迁移当前方向", async () => {
 	await fixture(async (page) => {
 		await page.waitForSelector('[data-workflow-direction="to"]');
@@ -1823,6 +1958,15 @@ test("侧栏子工作树可以用键盘排序、置顶并跨刷新保留", async
 	}, initial);
 }, 20_000);
 
+const activeDialog = '[role="dialog"]:not([data-hidden])';
+const dutyNameInput = inputField("Duty name");
+const dutyDescriptionInput = `${activeDialog} textarea`;
+
+async function fillDutyForm(page: Page, name: string, description: string) {
+	await page.locator(dutyNameInput).fill(name);
+	await page.locator(dutyDescriptionInput).fill(description);
+}
+
 test("侧栏职责设置可多选工作流和全局职责", async () => {
 	await fixture(async (page) => {
 		presets = [
@@ -1851,6 +1995,10 @@ test("侧栏职责设置可多选工作流和全局职责", async () => {
 		await page.click('[data-context-menu-item="duties"]');
 		await chooseWorkflowOption(page, "Add a preset duty", "Explicit review");
 		await chooseWorkflowOption(page, "Add a preset duty", "Testing guide");
+		for (const name of ["Explicit review", "Testing guide"]) {
+			await page.waitForSelector(`${activeDialog} li [title="${name}"]`);
+		}
+		expect(await page.$(dutyNameInput)).toBeNull();
 		await locate(page, "Save", true).click();
 		await page.waitForSelector('[role="dialog"]', { hidden: true });
 		expect(duties).toEqual({
@@ -1859,6 +2007,53 @@ test("侧栏职责设置可多选工作流和全局职责", async () => {
 				{ name: "Explicit review", text: "Only review changes" },
 				{ name: "Testing guide", text: "Run targeted tests" },
 			],
+		});
+	});
+}, 20_000);
+
+test("职责通过独立弹窗新增和编辑，条目可删除且确认前不写入会话", async () => {
+	await fixture(async (page) => {
+		const original = { name: "Obsolete duty", text: "Old instructions" };
+		duties = { revision: 0, duties: [original] };
+		await page.waitForSelector('[data-workflow-card="child"]');
+		const card = await cardPoint(page, "child");
+		await page.mouse.click(card.x, card.y, { button: "right" });
+		await page.locator('[data-context-menu-item="duties"]').click();
+		await page.waitForSelector(`${activeDialog} li [title="Obsolete duty"]`);
+		expect(await page.$(dutyNameInput)).toBeNull();
+		const add = () => locate(page, "Add a custom duty", true).click();
+		await add();
+		await fillDutyForm(page, "Discarded duty", "Not confirmed");
+		expect(await page.$$('[role="dialog"][data-hidden] li')).toHaveLength(1);
+		await page.keyboard.press("Escape");
+		await page.waitForSelector(dutyNameInput, { hidden: true });
+		await page.waitForSelector(`${activeDialog} li [title="Obsolete duty"]`);
+		expect(await page.$$(`${activeDialog} li`)).toHaveLength(1);
+
+		await add();
+		await page.waitForSelector(dutyNameInput);
+		expect(await page.$eval(dutyNameInput, (input) => (input as HTMLInputElement).value)).toBe("");
+		await fillDutyForm(page, "Review scope", "Review the change");
+		await locate(page, "Add", true).click();
+		await page.waitForSelector(`${activeDialog} li [title="Review scope"]`);
+		await page.waitForFunction(() => document.querySelectorAll('[role="dialog"]').length === 1);
+		await page.click('button[aria-label="Edit duty: Review scope"]');
+		await page.waitForSelector(dutyNameInput);
+		expect(await page.$eval(dutyNameInput, (input) => (input as HTMLInputElement).value)).toBe(
+			"Review scope",
+		);
+		expect(await page.$eval(dutyDescriptionInput, (area) => area.value)).toBe("Review the change");
+		await fillDutyForm(page, "Release reviewer", "Check release notes");
+		await locate(page, "Save", true).click();
+		await page.waitForSelector(`${activeDialog} li [title="Release reviewer"]`);
+		await page.click('button[aria-label="Delete duty: Obsolete duty"]');
+		await page.waitForSelector(`${activeDialog} li [title="Obsolete duty"]`, { hidden: true });
+		expect(duties).toEqual({ revision: 0, duties: [original] });
+		await locate(page, "Save", true).click();
+		await page.waitForSelector('[role="dialog"]', { hidden: true });
+		expect(duties).toEqual({
+			revision: 1,
+			duties: [{ name: "Release reviewer", text: "Check release notes" }],
 		});
 	});
 }, 20_000);

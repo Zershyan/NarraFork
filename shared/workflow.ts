@@ -192,6 +192,24 @@ export interface WorkflowBranchOptions {
 	truncated: boolean;
 }
 
+export const workflowSessionConfigParts = [
+	"behaviorFence",
+	"tools",
+	"tasks",
+	"index",
+	"permissionMode",
+] as const;
+export type WorkflowSessionConfigPart = (typeof workflowSessionConfigParts)[number];
+export const workflowDefaultInheritedConfig = [
+	"tools",
+	"permissionMode",
+] as const satisfies readonly WorkflowSessionConfigPart[];
+
+export interface WorkflowBranchNamingInput {
+	sourceId: string;
+	requirement: string;
+}
+
 export interface WorkflowWorktreeInput {
 	requestId: string;
 	branch: string;
@@ -204,6 +222,7 @@ export interface WorkflowWorktreeInput {
 	model?: string;
 	inheritModel?: boolean;
 	inheritPrompt?: boolean;
+	inheritConfig?: WorkflowSessionConfigPart[];
 	position?: { x: number; y: number };
 	duties?: WorkflowDuty[];
 }

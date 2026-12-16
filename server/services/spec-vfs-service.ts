@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { db } from "../db";
 import { specFileRevisions, specNamespaceFiles, specNamespaces } from "../db/schema";
 import { readQuery } from "../db/worker-read";
@@ -235,6 +235,38 @@ export async function readSpecFileContentIfExists(
 	const revision = await getRevision(current?.revisionId);
 	if (revision) return revision.content;
 	return BUILTIN_FILES[path]?.content ?? null;
+}
+
+export type SpecSessionConfigPath = "behavior_fence" | "index.md" | "tasks.json";
+
+export async function readSpecSessionConfigFiles(
+	narratorId: string,
+	paths: readonly SpecSessionConfigPath[],
+	signal: AbortSignal,
+): Promise<ReadonlyMap<string, string | null>> {
+	if (!paths.length) return new Map();
+	const rows = await readQuery(
+		db
+			.select({
+				path: specNamespaceFiles.path,
+				content: sql<
+					string | null
+				>`case when length(${specFileRevisions.content}) <= ${MAX_SPEC_FILE_CHARS} then ${specFileRevisions.content} end`,
+			})
+			.from(specNamespaces)
+			.innerJoin(specNamespaceFiles, eq(specNamespaceFiles.namespaceId, specNamespaces.id))
+			.innerJoin(specFileRevisions, eq(specFileRevisions.id, specNamespaceFiles.revisionId))
+			.where(
+				and(
+					eq(specNamespaces.narratorId, narratorId),
+					eq(specNamespaceFiles.deleted, false),
+					inArray(specNamespaceFiles.path, paths),
+				),
+			)
+			.limit(paths.length),
+		{ executionPolicy: "worker-required", maxRows: paths.length, signal },
+	);
+	return new Map(rows.map(({ path, content }) => [path, content]));
 }
 
 export async function analyzeSpecWriteCandidate(

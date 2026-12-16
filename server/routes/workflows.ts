@@ -4,6 +4,7 @@ import type { z } from "zod";
 import { ValidationError } from "../lib/errors";
 import { narratorPrincipalOf } from "../lib/narrator-access";
 import {
+	workflowBranchNamingSchema,
 	workflowCreateSchema,
 	workflowDirectorySchema,
 	workflowDutiesSchema,
@@ -26,6 +27,7 @@ import {
 	createWorkflow,
 	readWorkflowBranches,
 	refreshWorkflow,
+	suggestWorkflowWorktreeBranch,
 	workflowDirectoryState,
 } from "../services/workflow-service";
 import {
@@ -119,6 +121,17 @@ workflowRoutes.get("/:id/branches", async (c) =>
 	c.json(await readWorkflowBranches(c.req.param("id"), narratorPrincipalOf(c), c.req.raw.signal)),
 );
 
+workflowRoutes.post("/:id/worktrees/branch-name", async (c) => {
+	const input = await parseBody(c, workflowBranchNamingSchema);
+	return c.json(
+		await suggestWorkflowWorktreeBranch(
+			c.req.param("id"),
+			input,
+			narratorPrincipalOf(c),
+			c.req.raw.signal,
+		),
+	);
+});
 workflowRoutes.post("/:id/worktrees", async (c) => {
 	const input = await parseBody(c, workflowWorktreeSchema);
 	return c.json(

@@ -1,4 +1,4 @@
-import { Modal, Select, Stack, Text } from "@mantine/core";
+import { Button, Group, Modal, Select, Stack, Text } from "@mantine/core";
 import type { WorkflowGraph } from "@shared/workflow";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -24,28 +24,42 @@ export function WorkflowConnectionDialog({
 	onClose: () => void;
 }) {
 	const { t } = useTranslation("narrators");
-	const [secondId, setSecondId] = useState(selection.secondId ?? null);
+	const [pickedId, setPickedId] = useState(selection.secondId ?? null);
 	const [busy, setBusy] = useState(false);
 	const first = graph.nodes.find((node) => node.id === selection.firstId);
-	const second = graph.nodes.find((node) => node.id === secondId);
-	const labels = workflowConnectionLabels(graph.nodes);
+	const sourceAvailable = first && isWorkflowConnectionMember(first);
+	const candidates = sourceAvailable
+		? graph.nodes.filter((node) => node.id !== first.id && isWorkflowConnectionMember(node))
+		: [];
+	const secondId = pickedId ?? (candidates.length === 1 ? candidates[0].id : null);
+	const second = candidates.find((node) => node.id === secondId);
+	const labels = workflowConnectionLabels(candidates);
 	return (
-		<Modal opened onClose={() => !busy && onClose()} title={t("workflow.editRule")} size="lg">
+		<Modal
+			opened
+			onClose={() => !busy && onClose()}
+			title={t("workflow.editRule")}
+			size="lg"
+			yOffset="4dvh"
+		>
 			<Stack gap="sm">
-				{!selection.secondId && (
+				{!selection.secondId && candidates.length > 0 && (
 					<Select
 						label={t("workflow.linkTarget")}
-						data={graph.nodes
-							.filter((node) => node.id !== first?.id && isWorkflowConnectionMember(node))
-							.map((node) => ({ value: node.id, label: labels.get(node.id) ?? node.title }))}
-						value={secondId}
-						onChange={setSecondId}
+						placeholder={t("workflow.chooseLinkTarget")}
+						data={candidates.map((node) => ({
+							value: node.id,
+							label: labels.get(node.id) ?? node.title,
+						}))}
+						value={second?.id ?? null}
+						onChange={setPickedId}
 						disabled={busy}
-						comboboxProps={{ withinPortal: false }}
+						allowDeselect={false}
+						comboboxProps={{ withinPortal: true }}
 						searchable
 					/>
 				)}
-				{first && second && first.id !== second.id ? (
+				{first && second ? (
 					<WorkflowDirectionForm
 						key={`${first.id}:${second.id}`}
 						first={first}
@@ -58,7 +72,22 @@ export function WorkflowConnectionDialog({
 						onBusy={setBusy}
 					/>
 				) : (
-					selection.secondId && <Text c="dimmed">{t("workflow.unavailableNode")}</Text>
+					<>
+						<Text size="sm" c="dimmed">
+							{t(
+								!sourceAvailable || selection.secondId
+									? "workflow.unavailableNode"
+									: candidates.length > 0
+										? "workflow.linkTargetHint"
+										: "workflow.noLinkTargets",
+							)}
+						</Text>
+						<Group justify="flex-end">
+							<Button variant="default" onClick={onClose}>
+								{t("common:close")}
+							</Button>
+						</Group>
+					</>
 				)}
 			</Stack>
 		</Modal>

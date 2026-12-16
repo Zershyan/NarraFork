@@ -594,6 +594,25 @@ function updateClaimsSection(tx: Tx, writes: readonly OutlineClaimWrite[]): bool
 	return true;
 }
 
+export function applyOutlineSessionSeedInTransaction(
+	tx: Tx,
+	seed: { space: OutlineSpaceRow; plan: OutlineCommitPlan },
+): void {
+	const { space, plan } = seed;
+	if (
+		space.kind !== "session" ||
+		!space.narratorId ||
+		plan.spaceId !== space.id ||
+		plan.seq !== 1
+	) {
+		throw new Error("Invalid initial outline commit");
+	}
+	tx.insert(outlineSpaces)
+		.values({ ...space, inProcessReady: true })
+		.run();
+	if (applyCommitSection(tx, plan) !== "applied")
+		throw new Error("Unable to initialize outline session");
+}
 // ─────────────────────────────────────────────────────────────────────────────
 // The store
 // ─────────────────────────────────────────────────────────────────────────────

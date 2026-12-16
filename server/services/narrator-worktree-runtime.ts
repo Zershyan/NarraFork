@@ -1,7 +1,5 @@
 import { join } from "node:path";
-import { eq } from "drizzle-orm";
 import { activeDatabaseBackend } from "../db";
-import { readQuery } from "../db/worker-read";
 import { isAdminUser } from "../lib/agent/tools/admin-common";
 import type { ToolContext } from "../lib/agent/types";
 import { AppError } from "../lib/errors";
@@ -19,6 +17,7 @@ import { createWorktreeRetirementPorts } from "./narrator-worktree-retirement";
 import { NarratorWorktreeService } from "./narrator-worktree-service";
 import { assertOrdinaryWorktreePath } from "./workflow-membership";
 import { withWorkspaceRepositoryLock, workspaceContextService } from "./workspace-context-service";
+import { requestWorktreeBranchSlug } from "./worktree-branch-naming";
 
 /**
  * Authorized worktree target for one narrator.
@@ -109,32 +108,7 @@ export const narratorWorktreeService = new NarratorWorktreeService<NarratorPrinc
 		join(narraforkDir, "worktree-requests"),
 	),
 	resources: narratorWorktreeResourceRegistry,
-	generateBranchName: async (principal, narratorId, requirement, signal) => {
-		const [{ summaryGenerate }, { db }, { narrators }] = await Promise.all([
-			import("../lib/agent"),
-			import("../db"),
-			import("../db/schema"),
-		]);
-		const row = await readQuery(
-			db.query.narrators.findFirst({
-				where: eq(narrators.id, narratorId),
-				columns: { title: true },
-			}),
-			{ executionPolicy: "worker-required", maxRows: 1, signal },
-		);
-		const result = await summaryGenerate(
-			(requirement ?? row?.title ?? "new worktree task").slice(0, 2000),
-			"Return only one short lowercase ASCII kebab-case Git branch slug (1-48 characters, letters/digits/hyphens), describing this task. No prefix, quotes, markdown or explanation.",
-			{ narratorId, userId: principal.userId, kind: "internal" },
-			signal,
-			undefined,
-			undefined,
-			64,
-			false,
-		);
-		if (result.outputTruncated) throw new Error("Branch-name output was truncated");
-		return result.text;
-	},
+	generateBranchName: requestWorktreeBranchSlug,
 });
 
 /** Actor is supplied by the authenticated loop, never by tool input. */

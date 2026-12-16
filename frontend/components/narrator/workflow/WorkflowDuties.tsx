@@ -6,13 +6,16 @@ import {
 	Group,
 	Loader,
 	Modal,
+	type ModalProps,
+	Paper,
 	Select,
 	Stack,
+	Text,
 	Textarea,
 	TextInput,
 } from "@mantine/core";
 import { WORKFLOW_LIMITS, type WorkflowDuty, type WorkflowDutySettings } from "@shared/workflow";
-import { IconX } from "@tabler/icons-react";
+import { IconPencil, IconTrash } from "@tabler/icons-react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -24,6 +27,7 @@ import {
 	useWorkflowPresets,
 	validWorkflowName,
 	validWorkflowText,
+	type WorkflowPresetLibrary,
 	WorkflowPresetSave,
 	workflowPresetGroups,
 } from "./WorkflowPresets";
@@ -38,7 +42,15 @@ export const validWorkflowDuties = (duties: WorkflowDutyDraft[]) =>
 export const workflowDutiesInput = (duties: WorkflowDutyDraft[]) =>
 	duties.map(({ name, text }) => ({ name: name.trim(), text: text.trim() }));
 
-export function WorkflowDutyFields({
+export function WorkflowDutyListModal(props: ModalProps) {
+	return (
+		<Modal.Stack>
+			<Modal {...props} stackId="workflow-duty-list" />
+		</Modal.Stack>
+	);
+}
+
+export function WorkflowDutyList({
 	rootId,
 	scope,
 	duties,
@@ -55,96 +67,186 @@ export function WorkflowDutyFields({
 	const library = useWorkflowPresets(rootId, scope);
 	const presets = library.presets.filter((preset) => preset.kind === "duty");
 	const full = duties.length >= WORKFLOW_LIMITS.duties;
-	const update = (key: string, patch: Partial<WorkflowDuty>) =>
-		onChange(duties.map((duty) => (duty.key === key ? { ...duty, ...patch } : duty)));
+	const [editor, setEditor] = useState<{ initial?: WorkflowDutyDraft } | null>(null);
+	const closeEditor = () => setEditor(null);
+	const saveDuty = (duty: WorkflowDuty) => {
+		if (!editor || disabled) return;
+		const key = editor.initial?.key;
+		if (key) onChange(duties.map((item) => (item.key === key ? { ...duty, key } : item)));
+		else if (!full) onChange([...duties, toDraft(duty)]);
+		closeEditor();
+	};
 	return (
-		<Fieldset legend={t("workflow.duties.title")} disabled={disabled}>
-			<Stack gap="xs">
-				<Select
-					label={t("workflow.duties.selectPreset")}
-					placeholder={t("workflow.presets.choose")}
-					data={workflowPresetGroups(presets, t)}
-					value={null}
-					searchable
-					comboboxProps={{ withinPortal: false }}
-					disabled={full || library.isFetching || !presets.length}
-					onChange={(id) => {
-						const preset = presets.find((item) => `preset:${item.id}` === id);
-						if (
-							preset &&
-							!full &&
-							!duties.some(({ name, text }) => name === preset.name && text === preset.value)
-						) {
-							onChange([...duties, toDraft({ name: preset.name, text: preset.value })]);
-						}
-					}}
-				/>
-				{library.isError && (
-					<Button
-						type="button"
-						variant="subtle"
-						size="compact-xs"
-						onClick={() => void library.refetch()}
-					>
-						{t("workflow.presets.retry")}
-					</Button>
-				)}
-				{duties.map(({ key, name, text }) => (
-					<Stack key={key} gap={4}>
-						<Group gap="xs" align="end" wrap="nowrap">
-							<TextInput
-								flex={1}
-								label={t("workflow.duties.name")}
-								value={name}
-								maxLength={WORKFLOW_LIMITS.typeName}
-								onChange={(event) => update(key, { name: event.currentTarget.value })}
-							/>
-							<ActionIcon
-								type="button"
-								variant="subtle"
-								color="gray"
-								aria-label={t("workflow.duties.remove")}
-								title={t("workflow.duties.remove")}
-								onClick={() => onChange(duties.filter((duty) => duty.key !== key))}
-							>
-								<IconX size={16} />
-							</ActionIcon>
-						</Group>
-						<Textarea
-							label={t("workflow.duties.text")}
-							value={text}
-							maxLength={WORKFLOW_LIMITS.ruleTextBytes}
-							autosize
-							minRows={2}
-							maxRows={5}
-							error={
-								text.trim() && !validWorkflowText(text)
-									? t("workflow.presets.textLimit")
-									: undefined
+		<>
+			<Fieldset legend={t("workflow.duties.title")} disabled={disabled}>
+				<Stack gap="xs">
+					<Select
+						label={t("workflow.duties.selectPreset")}
+						placeholder={t("workflow.presets.choose")}
+						data={workflowPresetGroups(presets, t)}
+						value={null}
+						searchable
+						comboboxProps={{ withinPortal: false }}
+						disabled={full || library.isFetching || !presets.length}
+						onChange={(id) => {
+							const preset = presets.find((item) => `preset:${item.id}` === id);
+							if (
+								preset &&
+								!full &&
+								!duties.some(({ name, text }) => name === preset.name && text === preset.value)
+							) {
+								onChange([...duties, toDraft({ name: preset.name, text: preset.value })]);
 							}
-							onChange={(event) => update(key, { text: event.currentTarget.value })}
-						/>
-						<WorkflowPresetSave
-							library={library}
-							nameHint={name}
-							disabled={disabled}
-							draft={validWorkflowText(text) ? { kind: "duty", value: text.trim() } : undefined}
-						/>
-					</Stack>
-				))}
-				<Group>
-					<Button
-						type="button"
-						variant="light"
-						size="compact-sm"
-						disabled={full}
-						onClick={() => onChange([...duties, toDraft({ name: "", text: "" })])}
-					>
-						{t("workflow.duties.add")}
-					</Button>
-				</Group>
-			</Stack>
-		</Fieldset>
+						}}
+					/>
+					{library.isError && (
+						<Button
+							type="button"
+							variant="subtle"
+							size="compact-xs"
+							onClick={() => void library.refetch()}
+						>
+							{t("workflow.presets.retry")}
+						</Button>
+					)}
+					{duties.length > 0 && (
+						<Stack component="ul" gap="xs" m={0} p={0} style={{ listStyle: "none" }}>
+							{duties.map((duty) => (
+								<Paper component="li" key={duty.key} p="xs" withBorder>
+									<Group gap="xs" align="flex-start" wrap="nowrap">
+										<Stack gap={2} miw={0} flex={1}>
+											<Text size="sm" fw={500} title={duty.name} truncate>
+												{duty.name}
+											</Text>
+											<Text
+												size="xs"
+												c="dimmed"
+												lineClamp={2}
+												style={{ overflowWrap: "anywhere", whiteSpace: "pre-line" }}
+											>
+												{duty.text}
+											</Text>
+										</Stack>
+										<Group gap={4} wrap="nowrap">
+											<ActionIcon
+												type="button"
+												variant="subtle"
+												color="gray"
+												aria-label={t("workflow.duties.editItem", { name: duty.name })}
+												title={t("common:edit")}
+												onClick={() => setEditor({ initial: duty })}
+											>
+												<IconPencil size={16} />
+											</ActionIcon>
+											<ActionIcon
+												type="button"
+												variant="subtle"
+												color="red"
+												aria-label={t("workflow.duties.remove", { name: duty.name })}
+												title={t("common:delete")}
+												onClick={() => onChange(duties.filter(({ key }) => key !== duty.key))}
+											>
+												<IconTrash size={16} />
+											</ActionIcon>
+										</Group>
+									</Group>
+								</Paper>
+							))}
+						</Stack>
+					)}
+					<Group>
+						<Button
+							type="button"
+							variant="light"
+							size="compact-sm"
+							disabled={full}
+							onClick={() => setEditor({})}
+						>
+							{t("workflow.duties.add")}
+						</Button>
+					</Group>
+				</Stack>
+			</Fieldset>
+			<Modal
+				opened={editor !== null}
+				stackId="workflow-duty-entry"
+				title={t(editor?.initial ? "workflow.duties.edit" : "workflow.duties.add")}
+				onClose={closeEditor}
+				centered
+			>
+				{editor && (
+					<DutyEntryForm
+						initial={editor.initial}
+						library={library}
+						disabled={disabled}
+						onSave={saveDuty}
+						onClose={closeEditor}
+					/>
+				)}
+			</Modal>
+		</>
+	);
+}
+
+function DutyEntryForm({
+	initial,
+	library,
+	disabled,
+	onSave,
+	onClose,
+}: {
+	initial?: WorkflowDuty;
+	library: WorkflowPresetLibrary;
+	disabled: boolean;
+	onSave: (duty: WorkflowDuty) => void;
+	onClose: () => void;
+}) {
+	const { t } = useTranslation("narrators");
+	const [name, setName] = useState(initial?.name ?? "");
+	const [text, setText] = useState(initial?.text ?? "");
+	const validText = validWorkflowText(text);
+	return (
+		<Stack gap="sm">
+			<TextInput
+				label={t("workflow.duties.name")}
+				value={name}
+				maxLength={WORKFLOW_LIMITS.typeName}
+				onChange={(event) => setName(event.currentTarget.value)}
+				disabled={disabled}
+				data-autofocus
+				required
+			/>
+			<Textarea
+				label={t("workflow.duties.text")}
+				value={text}
+				maxLength={WORKFLOW_LIMITS.ruleTextBytes}
+				autosize
+				minRows={3}
+				maxRows={8}
+				error={text.trim() && !validText ? t("workflow.presets.textLimit") : undefined}
+				onChange={(event) => setText(event.currentTarget.value)}
+				disabled={disabled}
+				required
+			/>
+			<WorkflowPresetSave
+				library={library}
+				nameHint={name}
+				disabled={disabled}
+				draft={validText ? { kind: "duty", value: text.trim() } : undefined}
+			/>
+			<Group justify="flex-end">
+				<Button type="button" variant="default" onClick={onClose}>
+					{t("common:cancel")}
+				</Button>
+				<Button
+					type="button"
+					disabled={disabled || !validWorkflowName(name) || !validText}
+					onClick={() => onSave({ name: name.trim(), text: text.trim() })}
+				>
+					{initial ? t("common:save") : t("workflow.duties.confirmAdd")}
+				</Button>
+			</Group>
+		</Stack>
 	);
 }
 
@@ -182,7 +284,8 @@ export function WorkflowDutyDialog({
 		onSuccess: onClose,
 	});
 	return (
-		<Modal
+		<WorkflowDutyListModal
+			key={query.isError ? "error" : query.data?.revision}
 			opened
 			title={t("workflow.duties.settings")}
 			onClose={() => !save.isPending && onClose()}
@@ -197,7 +300,6 @@ export function WorkflowDutyDialog({
 					</Alert>
 				) : query.data ? (
 					<DutyEditor
-						key={query.data.revision}
 						initial={query.data}
 						rootId={rootId}
 						scope={scope}
@@ -224,7 +326,7 @@ export function WorkflowDutyDialog({
 					</Alert>
 				)}
 			</Stack>
-		</Modal>
+		</WorkflowDutyListModal>
 	);
 }
 
@@ -247,7 +349,7 @@ function DutyEditor({
 	const [duties, setDuties] = useState(() => initial.duties.map(toDraft));
 	return (
 		<>
-			<WorkflowDutyFields
+			<WorkflowDutyList
 				rootId={rootId}
 				scope={scope}
 				duties={duties}

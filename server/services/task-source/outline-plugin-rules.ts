@@ -87,6 +87,10 @@ export function pluginRulesSid(pluginId: string): string {
 	return `pr${tag}`;
 }
 
+export function isPluginRulesSid(sid: string): boolean {
+	return /^pr[a-f0-9]{12}$/u.test(sid);
+}
+
 export interface OutlinePluginRulesWritten {
 	/** The plugin's block after the write; null when cleared, or there was none to clear. */
 	blockId: string | null;

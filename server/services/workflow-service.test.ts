@@ -7,24 +7,40 @@ import {
 	type WorkflowGraph,
 	type WorkflowWorktreeInput,
 } from "@shared/workflow";
-import { eq } from "drizzle-orm";
+import { count, eq, sql } from "drizzle-orm";
 import { db } from "../db";
 import {
 	narratorMessageRefs,
 	narrators,
+	specNamespaces,
 	users,
 	workflowContextSummaries,
 	workflowMembers,
 } from "../db/schema";
 import * as agent from "../lib/agent";
 import { generateId } from "../lib/id";
+import {
+	DISABLED_TOOLS_TRAIT_PREFIX,
+	getDisabledToolSet,
+	upsertEncodedTrait,
+} from "../lib/narrator-custom-traits";
+import { settings } from "../lib/settings";
 import { safeSpawn } from "../lib/spawn";
 import { drainCommunicationWork } from "./agent-runtime/async-work";
+import { TEAM_SOP_CLOSE, TEAM_SOP_OPEN } from "./behavior-fence-sop";
 import { transitionNarratorArchiveGroup } from "./narrator-archive";
 import { listCommunicationTargets } from "./narrator-communication/reader";
 import { communicationReachableTx } from "./narrator-communication/store";
 import { narratorService } from "./narrator-service";
 import { persistTitle } from "./narrator-title";
+import { OUTLINE_BEHAVIOR_ALIAS, OUTLINE_TASKS_PAGE_ALIAS } from "./outline/model";
+import { outlineStore } from "./outline/store";
+import { writeOutline } from "./outline/write";
+import { specIndexSid } from "./plugin-spec-compat";
+import { parseSpecTasksDocument, serializeSpecTasksDocument } from "./spec-task-service";
+import { readSpecFile, readSpecFileContentIfExists, writeSpecFile } from "./spec-vfs-service";
+import { findBehaviorPage } from "./task-source/outline-behavior";
+import { pluginRulesSid } from "./task-source/outline-plugin-rules";
 import {
 	inspectWorkflowDirectory,
 	listWorkflowCheckouts,
@@ -48,6 +64,7 @@ import {
 	createWorkflow,
 	readWorkflowBranches,
 	refreshWorkflow,
+	suggestWorkflowWorktreeBranch,
 } from "./workflow-service";
 import {
 	changeWorkflowDuties,
@@ -61,6 +78,7 @@ import {
 	startWorkflowSummaryQueue,
 	stopWorkflowSummaryQueue,
 } from "./workflow-summary";
+import { generateWorktreeBranchName } from "./worktree-branch-naming";
 
 const signal = () => AbortSignal.timeout(20_000);
 const workspaceDir = join(process.cwd(), ".narrafork");
@@ -245,6 +263,7 @@ describe("工作流 Git 生命周期", () => {
 			...child,
 			title: renamed,
 			canRename: false,
+			canEdit: false,
 		});
 	}, 25_000);
 
@@ -890,6 +909,324 @@ describe("工作流 Git 生命周期", () => {
 	}, 45_000);
 });
 
+describe("工作树命名与配置继承", () => {
+	test("自动命名只对授权来源生成建议，非法输出和超时不动 Git", async () => {
+		const root = await createWorkflow({ cwd: repoPath, requestId: generateId() }, actor, signal());
+		const external = await narratorService.create({ cwd: repoPath, ownerUserId: actor.userId });
+		const input = { sourceId: root.id, requirement: "验证工作树表单" };
+		let modelCalls = 0;
+		const generate = async (_principal: typeof actor, sourceId: string, requirement?: string) => {
+			modelCalls++;
+			expect(sourceId).toBe(root.id);
+			expect(requirement).toBe(input.requirement);
+			return "verify-worktree";
+		};
+		await expect(
+			suggestWorkflowWorktreeBranch(
+				root.id,
+				{ ...input, sourceId: external.id },
+				actor,
+				signal(),
+				generate,
+			),
+		).rejects.toMatchObject({ statusCode: 404 });
+		expect(modelCalls).toBe(0);
+		await expect(
+			addWorkflowWorktree(
+				root.id,
+				{
+					branch: "unauthorized-source",
+					sourceId: external.id,
+					requestId: generateId(),
+					inheritConfig: ["behaviorFence"],
+				},
+				actor,
+				signal(),
+			),
+		).rejects.toMatchObject({ statusCode: 404 });
+		await expect(
+			suggestWorkflowWorktreeBranch(root.id, input, actor, signal(), async () => "not a slug"),
+		).rejects.toMatchObject({ code: "WORKTREE_NAME_GENERATION_FAILED" });
+		await expect(
+			generateWorktreeBranchName(() => new Promise<string>(() => {}), signal(), 10),
+		).rejects.toMatchObject({ code: "WORKTREE_NAME_GENERATION_FAILED" });
+		const result = await suggestWorkflowWorktreeBranch(root.id, input, actor, signal(), generate);
+		expect(result.branch).toMatch(/^nf\/verify-worktree-[a-f\d]{10}$/u);
+		expect(
+			(await readWorkflowBranches(root.id, actor, signal())).branches.map(({ ref }) => ref),
+		).toEqual(["refs/heads/main"]);
+		expect(modelCalls).toBe(1);
+		const child = await addWorkflowWorktree(
+			root.id,
+			{ branch: "archive-source", requestId: generateId() },
+			actor,
+			signal(),
+		);
+		await changeWorkflowWorktree(
+			root.id,
+			child.createdId,
+			"archive",
+			generateId(),
+			actor,
+			signal(),
+		);
+		await expect(
+			suggestWorkflowWorktreeBranch(
+				root.id,
+				{ ...input, sourceId: child.createdId },
+				actor,
+				signal(),
+				generate,
+			),
+		).rejects.toMatchObject({ code: "WORKFLOW_MEMBER_INACTIVE" });
+		await expect(
+			addWorkflowWorktree(
+				root.id,
+				{
+					branch: "archived-source",
+					sourceId: child.createdId,
+					requestId: generateId(),
+					inheritConfig: ["behaviorFence"],
+				},
+				actor,
+				signal(),
+			),
+		).rejects.toMatchObject({ code: "WORKFLOW_MEMBER_INACTIVE" });
+		expect(modelCalls).toBe(1);
+	}, 20_000);
+
+	test("按项继承 Spec 和工具权限，重试不覆盖新会话", async () => {
+		const root = await createWorkflow({ cwd: repoPath, requestId: generateId() }, actor, signal());
+		db.update(narrators)
+			.set({
+				taskBackend: "spec",
+				permissionMode: "readOnly",
+				enabledTools: ["Browser"],
+				traits: upsertEncodedTrait(["standalone"], DISABLED_TOOLS_TRAIT_PREFIX, {
+					version: 1,
+					tools: ["Send"],
+				}),
+			})
+			.where(eq(narrators.id, root.id))
+			.run();
+		const sourceTasks = {
+			tasks: [
+				{ text: "核对接口", status: "doing", protected: true },
+				{ text: "旧任务", status: "done" },
+			],
+		} as const;
+		await writeSpecFile(
+			root.id,
+			"spec://tasks.json",
+			serializeSpecTasksDocument({ tasks: [...sourceTasks.tasks] }),
+			{ actor: "user" },
+		);
+		await writeSpecFile(
+			root.id,
+			"spec://behavior_fence",
+			`只按明确范围修改。\n${TEAM_SOP_OPEN}\n不复制的插件规程\n${TEAM_SOP_CLOSE}`,
+			{ actor: "user" },
+		);
+		await writeSpecFile(root.id, "spec://index.md", "# 来源索引", { actor: "user" });
+		await writeSpecFile(root.id, "spec://notes.md", "不选中的文档", { actor: "user" });
+		await changeWorkflowDuties(root.id, root.id, actor, {
+			expectedRevision: 0,
+			duties: [{ name: "来源职责", text: "只用于来源会话" }],
+		});
+		const input: WorkflowWorktreeInput = {
+			branch: "inherit-spec",
+			requestId: generateId(),
+			inheritConfig: ["behaviorFence", "tools", "tasks", "index", "permissionMode"],
+		};
+		const created = await addWorkflowWorktree(root.id, input, actor, signal());
+		const id = created.createdId;
+		const copy = await narratorService.getById(id);
+		expect(copy.permissionMode).toBe("readOnly");
+		expect(copy.enabledTools).toEqual(["Browser"]);
+		expect([...getDisabledToolSet(copy.traits)]).toEqual(["Send"]);
+		expect((await readSpecFile(id, "spec://behavior_fence")).content).toBe("只按明确范围修改。");
+		expect((await readSpecFile(id, "spec://index.md")).content).toBe("# 来源索引");
+		expect(parseSpecTasksDocument((await readSpecFile(id, "spec://tasks.json")).content)).toEqual({
+			tasks: [{ text: "核对接口", status: "todo" }],
+		});
+		expect(
+			parseSpecTasksDocument((await readSpecFile(root.id, "spec://tasks.json")).content),
+		).toEqual({ tasks: [...sourceTasks.tasks] });
+		expect(readWorkflowDuties(root.id, id, actor).duties).toEqual([]);
+		expect(await readSpecFileContentIfExists(id, "spec://notes.md")).toBeNull();
+		await writeSpecFile(id, "spec://index.md", "# 子会话索引", { actor: "user" });
+		expect((await addWorkflowWorktree(root.id, input, actor, signal())).createdId).toBe(id);
+		expect((await readSpecFile(id, "spec://index.md")).content).toBe("# 子会话索引");
+		const fresh = await addWorkflowWorktree(
+			root.id,
+			{ branch: "no-config", requestId: generateId(), inheritConfig: [] },
+			actor,
+			signal(),
+		);
+		expect((await readSpecFile(fresh.createdId, "spec://behavior_fence")).content).toBe("");
+		expect((await narratorService.getById(fresh.createdId)).enabledTools ?? []).toEqual([]);
+	}, 30_000);
+
+	test("在新 Outline 空间继承选定页面和开放任务，不复制插件规程或锁", async () => {
+		const wasEnabled = settings.outline.enabled;
+		settings.outline.enabled = true;
+		try {
+			const root = await createWorkflow(
+				{ cwd: repoPath, requestId: generateId() },
+				actor,
+				signal(),
+			);
+			const space = await outlineStore.ensureSpace(
+				{ kind: "session", narratorId: root.id },
+				new Date().toISOString(),
+			);
+			const pluginSid = pluginRulesSid("fixture-plugin");
+			await writeOutline({
+				spaceId: space.id,
+				actor: { kind: "human", id: actor.userId },
+				responsibleUserId: actor.userId,
+				ops: [
+					{
+						op: "insert",
+						tempId: "behavior",
+						parent: null,
+						alias: OUTLINE_BEHAVIOR_ALIAS,
+						content: "Behavior",
+					},
+					{ op: "insert", parent: { tempId: "behavior" }, content: "Keep this rule" },
+					{
+						op: "insert",
+						parent: { tempId: "behavior" },
+						sid: pluginSid,
+						content: "Do not copy the plugin SOP",
+					},
+					{ op: "insert", tempId: "index", parent: null, sid: specIndexSid(), content: "Index" },
+					{ op: "insert", parent: { tempId: "index" }, content: "Index notes" },
+					{ op: "insert", parent: null, content: "Other notes" },
+					{
+						op: "insert",
+						tempId: "tasks",
+						parent: null,
+						alias: OUTLINE_TASKS_PAGE_ALIAS,
+						content: "Tasks",
+					},
+					{
+						op: "insert",
+						parent: { tempId: "tasks" },
+						content: "Open task",
+						task: {
+							status: "todo",
+							humanCreated: true,
+							lock: { by: { kind: "human", id: actor.userId } },
+						},
+					},
+					{
+						op: "insert",
+						parent: { tempId: "tasks" },
+						content: "Closed task",
+						task: { status: "done" },
+					},
+				],
+			});
+			const created = await addWorkflowWorktree(
+				root.id,
+				{
+					branch: "inherit-outline",
+					requestId: generateId(),
+					inheritConfig: ["behaviorFence", "index", "tasks"],
+				},
+				actor,
+				signal(),
+			);
+			const target = await outlineStore.findSpace({
+				kind: "session",
+				narratorId: created.createdId,
+			});
+			if (!target) throw new Error("缺少新会话的大纲空间");
+			const behavior = await findBehaviorPage(target.id);
+			if (!behavior) throw new Error("未复制行为页");
+			expect(
+				(await outlineStore.listChildren(target.id, behavior.id, 5)).map(({ content }) => content),
+			).toEqual(["Keep this rule"]);
+			const index = await outlineStore.getBlockBySid(target.id, specIndexSid());
+			expect(index?.content).toBe("Index");
+			expect(
+				(await outlineStore.listChildren(target.id, index?.id ?? null, 5)).map(
+					({ content }) => content,
+				),
+			).toEqual(["Index notes"]);
+			const [task] = await outlineStore.listOpenTasks(target.id, 5);
+			expect(task?.taskJson?.status).toBe("todo");
+			expect(task?.taskJson?.humanCreated).toBeUndefined();
+			expect(task?.taskJson?.lock).toBeUndefined();
+			expect((await outlineStore.getBlock(task.id))?.content).toBe("Open task");
+			expect(await outlineStore.getTaskClaims([task.id])).toEqual([]);
+			expect(await outlineStore.listFinishedTasks(target.id, { limit: 5 })).toEqual([]);
+			expect(
+				(await outlineStore.listChildren(target.id, null, 5)).map(({ content }) => content),
+			).not.toContain("Other notes");
+		} finally {
+			settings.outline.enabled = wasEnabled;
+		}
+	}, 25_000);
+
+	test("继承配置超过字节预算时不创建分支或工作树", async () => {
+		const root = await createWorkflow({ cwd: repoPath, requestId: generateId() }, actor, signal());
+		db.update(narrators).set({ taskBackend: "spec" }).where(eq(narrators.id, root.id)).run();
+		await writeSpecFile(root.id, "spec://index.md", "索".repeat(180_000), { actor: "user" });
+		const error: unknown = await addWorkflowWorktree(
+			root.id,
+			{ branch: "config-too-large", requestId: generateId(), inheritConfig: ["index"] },
+			actor,
+			signal(),
+		).catch((error: unknown) => error);
+		expect(error).toMatchObject({ code: "WORKFLOW_INHERIT_LIMIT" });
+		expect(
+			(await readWorkflowBranches(root.id, actor, signal())).branches.map(({ ref }) => ref),
+		).toEqual(["refs/heads/main"]);
+		expect((await refreshWorkflow(root.id, actor, signal(), true)).nodes).toHaveLength(1);
+	}, 25_000);
+	test("继承配置的工作树中断后仅由原回执恢复，不被普通发现提前发布", async () => {
+		const root = await createWorkflow({ cwd: repoPath, requestId: generateId() }, actor, signal());
+		db.update(narrators).set({ taskBackend: "spec" }).where(eq(narrators.id, root.id)).run();
+		await writeSpecFile(root.id, "spec://index.md", "# 恢复索引", { actor: "user" });
+		const input = {
+			branch: "resume-config",
+			requestId: generateId(),
+			inheritConfig: ["index"],
+		} satisfies WorkflowWorktreeInput;
+		const initialNamespaces = db.select({ total: count() }).from(specNamespaces).get();
+		db.run(sql`CREATE TEMP TRIGGER reject_workflow_child BEFORE INSERT ON workflow_members
+			WHEN NEW.branch = 'resume-config'
+			BEGIN SELECT RAISE(ABORT, 'injected workflow child failure'); END`);
+		try {
+			const error: unknown = await addWorkflowWorktree(root.id, input, actor, signal()).catch(
+				(error: unknown) => error,
+			);
+			expect(error).toMatchObject({ code: "WORKFLOW_OPERATION_UNKNOWN" });
+		} finally {
+			db.run(sql`DROP TRIGGER reject_workflow_child`);
+		}
+		expect((await refreshWorkflow(root.id, actor, signal(), true)).nodes).toHaveLength(1);
+		expect(db.select({ total: count() }).from(specNamespaces).get()).toEqual(initialNamespaces);
+		const repo = await readWorkflowRepository(repoPath, signal());
+		if (!repo) throw new Error("缺少测试仓库");
+		const [checkout] = await listWorkflowCheckouts(repo, signal());
+		expect(checkout).toMatchObject({ branch: input.branch, attachmentRequestId: input.requestId });
+		expect(
+			db.select({ id: narrators.id }).from(narrators).where(eq(narrators.cwd, checkout.path)).get(),
+		).toBeUndefined();
+		const created = await addWorkflowWorktree(root.id, input, actor, signal());
+		expect((await readSpecFile(created.createdId, "spec://index.md")).content).toBe("# 恢复索引");
+		expect(created.nodes.map(({ branch }) => branch)).toContain(input.branch);
+		expect((await addWorkflowWorktree(root.id, input, actor, signal())).createdId).toBe(
+			created.createdId,
+		);
+		const observed = await listWorkflowCheckouts(repo, signal());
+		expect(observed).toHaveLength(1);
+		expect(observed[0]).toMatchObject({ locked: false, branch: input.branch });
+	}, 25_000);
+});
 test("个人子工作树排序置顶、预设范围和职责版本相互独立", async () => {
 	const root = await createWorkflow({ cwd: repoPath, requestId: generateId() }, actor, signal());
 	const duties = [

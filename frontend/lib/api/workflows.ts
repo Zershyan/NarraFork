@@ -1,4 +1,5 @@
 import type {
+	WorkflowBranchNamingInput,
 	WorkflowBranchOptions,
 	WorkflowCreateInput,
 	WorkflowCreateResult,
@@ -54,6 +55,13 @@ export const workflowsApi = {
 		request<WorkflowBranchOptions>(`${rootPath(rootId)}/branches`, {
 			signal,
 			maxResponseBytes: 1024 * 1024,
+		}),
+	suggestBranch: (rootId: string, input: WorkflowBranchNamingInput, signal: AbortSignal) =>
+		request<{ branch: string }>(`${rootPath(rootId)}/worktrees/branch-name`, {
+			method: "POST",
+			body: JSON.stringify(input),
+			signal,
+			maxResponseBytes: 4096,
 		}),
 	summary: (rootId: string, childId: string, signal: AbortSignal) =>
 		request<{ summary: WorkflowSummaryState | null }>(summaryPath(rootId, childId), {

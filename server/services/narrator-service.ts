@@ -80,6 +80,7 @@ import {
 	BLOCKED_SKILLS_TRAIT_PREFIX,
 	type BlockedSkillsTrait,
 	buildCustomTraitsResponse,
+	DISABLED_TOOLS_TRAIT_PREFIX,
 	getBlockedSkills,
 	isBlockedSkillsEmpty,
 	isSkillBlocked,
@@ -529,6 +530,9 @@ export interface CreateNarratorInput {
 	creatorIsAdmin?: boolean;
 	/** Locale for generating the default kind-specific system prompt. */
 	locale?: Locale;
+	/** 会话创建时复制的工具设置；不接受公共创建接口直接传入。 */
+	initialEnabledTools?: readonly string[];
+	initialDisabledTools?: readonly string[];
 	/** Extra permanent trait tags to attach (merged with derived traits, deduped). */
 	extraTraits?: NarratorTrait[];
 	/** Explicit project context for the narrator; independent of its cwd. */
@@ -1687,7 +1691,7 @@ export async function prepareNarratorCreation(
 	// Knowledge Steward: a specialized standalone narrator for knowledge-base management.
 	// Mark it with a trait, preinstall the knowledge tools (KnowledgeAdmin only for admins),
 	// and default its system prompt to the steward instructions when none was supplied.
-	const enabledToolsSet = new Set<string>();
+	const enabledToolsSet = new Set(input.initialEnabledTools);
 	let resolvedSystemPrompt = input.systemPrompt;
 	if (input.kind === "knowledge") {
 		traits.push(KNOWLEDGE_KIND_TRAIT);
@@ -1737,6 +1741,12 @@ export async function prepareNarratorCreation(
 		}
 	}
 
+	const initialTraits = input.initialDisabledTools?.length
+		? upsertEncodedTrait(traits, DISABLED_TOOLS_TRAIT_PREFIX, {
+				version: 1,
+				tools: input.initialDisabledTools,
+			})
+		: traits;
 	const prepared: PreparedNarratorCreation = {
 		handle: displayHandle,
 		handleFold: foldedHandle,
@@ -1745,7 +1755,7 @@ export async function prepareNarratorCreation(
 			scheduledTaskId: input.scheduledTaskId ?? null,
 			type,
 			variant: "primary",
-			traits,
+			traits: initialTraits,
 			handle: displayHandle,
 			handleFold: foldedHandle,
 			enabledTools: enabledToolsSet.size > 0 ? [...enabledToolsSet] : undefined,

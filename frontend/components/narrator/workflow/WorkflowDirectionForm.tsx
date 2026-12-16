@@ -263,7 +263,8 @@ function RuleChoice<K extends "condition" | "content">({
 				label={label}
 				placeholder={t("workflow.presets.choose")}
 				searchable
-				comboboxProps={{ withinPortal: false }}
+				disabled={disabled}
+				comboboxProps={{ withinPortal: true }}
 				value={current}
 				data={[
 					{

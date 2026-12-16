@@ -96,7 +96,8 @@ export function WorkflowPresetSave({
 			opened={!!scope}
 			onChange={(opened) => !opened && !library.save.isPending && setScope(undefined)}
 			position="bottom"
-			withinPortal={false}
+			withinPortal
+			trapFocus
 		>
 			<Popover.Target>
 				<Group gap="xs">
