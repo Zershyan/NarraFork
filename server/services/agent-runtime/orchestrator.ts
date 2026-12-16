@@ -1270,6 +1270,26 @@ export async function runAgentLoopUnlocked(
 				const outlinePlan = outlinePlanView
 					? { root: outlinePlanView.root, relaxed: relaxedPlan }
 					: undefined;
+				const toolSearchAvailable =
+					(runtimePolicy.tools.builtin === "all" ||
+						runtimePolicy.tools.builtin.includes("ToolSearch")) &&
+					!active._disabledTools.has("ToolSearch") &&
+					(!currentOAuth || currentOAuth.allowedTools.has("ToolSearch"));
+				const toolCatalogHint = toolSearchAvailable
+					? await (await import("../tool-loading-service"))
+							.buildToolCatalogHint({
+								narratorId,
+								userId: actingUserId,
+								locale,
+							})
+							.catch((error: unknown) => {
+								logger.warn("Tool catalogue hint unavailable", {
+									narratorId,
+									error: error instanceof Error ? error.message : String(error),
+								});
+								return "";
+							})
+					: "";
 				const built = await buildSystemPrompt(
 					{
 						systemPrompt: currentOAuth
@@ -1336,6 +1356,7 @@ export async function runAgentLoopUnlocked(
 								? "Use the provider-native web_search capability for web searches."
 								: `Function WebSearch channel available: ${hasUsableFunctionSearchChannelFor(model.provider)}.`,
 							pendingQuestionHint,
+							toolCatalogHint,
 						]
 							.filter(Boolean)
 							.join("\n\n"),
