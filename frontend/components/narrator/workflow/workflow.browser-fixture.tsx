@@ -1,6 +1,8 @@
 import "@mantine/core/styles.css";
+import "@mantine/notifications/styles.css";
 import "../../../styles/wco.css";
 import { Button, MantineProvider, TextInput } from "@mantine/core";
+import { Notifications } from "@mantine/notifications";
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import {
 	createRootRoute,
@@ -186,6 +188,7 @@ createRoot(mount).render(
 	<QueryClientProvider client={query}>
 		<I18nextProvider i18n={i18n}>
 			<MantineProvider defaultColorScheme="auto">
+				<Notifications />
 				<RouterProvider router={router} />
 			</MantineProvider>
 		</I18nextProvider>

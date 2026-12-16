@@ -40,6 +40,7 @@ import {
 	WorkflowSessionDialog,
 	workflowSessionMenuItems,
 } from "./WorkflowSessionActions";
+import { WorkflowWorktreeTasksButton } from "./WorkflowWorktreeTasks";
 import { workflowCardRect, workflowLinkPorts } from "./workflow-geometry";
 
 type CanvasProps = {
@@ -273,6 +274,11 @@ function WorkflowCanvasBody({
 							{t("workflow.createWorktree")}
 						</Button>
 					)}
+					<WorkflowWorktreeTasksButton
+						rootId={graph.rootId}
+						scope={scope}
+						onOpenSession={onOpenSession}
+					/>
 					<ActionIcon
 						size="sm"
 						variant="subtle"

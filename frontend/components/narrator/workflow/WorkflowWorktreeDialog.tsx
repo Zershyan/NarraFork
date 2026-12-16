@@ -13,6 +13,7 @@ import {
 	Textarea,
 	TextInput,
 } from "@mantine/core";
+import { notifications } from "@mantine/notifications";
 import { GIT_BRANCH_NAME_MAX, isValidGitBranchName } from "@shared/git-branches";
 import { WORKTREE_REQUIREMENT_MAX } from "@shared/narrator-worktrees";
 import {
@@ -23,18 +24,22 @@ import {
 	type WorkflowBranchRef,
 	type WorkflowNode,
 	type WorkflowWorktreeInput,
+	type WorkflowWorktreeTaskInput,
 	workflowDefaultInheritedConfig,
 	workflowSessionConfigParts,
 } from "@shared/workflow";
 import { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useAllModels } from "../../../hooks/useModels";
-import { useWorkflowAction, useWorkflowBranches } from "../../../hooks/useWorkflow";
+import {
+	useWorkflowAction,
+	useWorkflowBranches,
+	useWorkflowWorktreeTaskAction,
+} from "../../../hooks/useWorkflow";
 import { ApiError } from "../../../lib/api/client";
-import { workflowsApi } from "../../../lib/api/workflows";
 import { describeApiError } from "../../../lib/api-error";
 import { FOLLOW_DEFAULT_MODEL } from "../../../lib/constants";
-import { type RecentTabsScope, requireRecentTabsScope } from "../../../lib/recent-tabs-owner";
+import type { RecentTabsScope } from "../../../lib/recent-tabs-owner";
 import { newWorkflowRequestId, type WorkflowPosition } from "../../../lib/workflow-ui";
 import {
 	validWorkflowDuties,
@@ -45,6 +50,9 @@ import {
 } from "./WorkflowDuties";
 import "./workflow-worktree-dialog.css";
 
+type WorktreeSubmission =
+	| { kind: "worktree"; input: WorkflowWorktreeInput }
+	| { kind: "enqueue"; input: WorkflowWorktreeTaskInput };
 type Context = NonNullable<WorkflowWorktreeInput["inheritContext"]>;
 const contextValues = ["fresh", "compressed", "full"] as const;
 const localRefPrefix = "refs/heads/";
@@ -110,9 +118,11 @@ export function WorkflowWorktreeDialog({
 	const { groupedModels, modelOptionsFilter, allModels } = useAllModels();
 	const action = useWorkflowAction(rootId, scope);
 	const branches = useWorkflowBranches(rootId, scope);
-	const attempt = useRef<{ signature: string; input: WorkflowWorktreeInput } | null>(null);
+	const enqueue = useWorkflowWorktreeTaskAction(rootId, scope);
+	const attempt = useRef<(WorktreeSubmission & { signature: string }) | null>(null);
 	const pending = useRef<AbortController | null>(null);
-	const [phase, setPhase] = useState<"naming" | "creating" | null>(null);
+	const [busy, setBusy] = useState(false);
+	const [creationPosition] = useState(position);
 	const [failure, setFailure] = useState<unknown>();
 	const [naming, setNaming] = useState<"requirement" | "manual">("requirement");
 	const [requirement, setRequirement] = useState("");
@@ -149,14 +159,10 @@ export function WorkflowWorktreeDialog({
 			? t("workflow.invalidWorktreeName", { max: WORKFLOW_LIMITS.worktreeNameBytes })
 			: undefined;
 	const fields = {
-		...(attaching
-			? { branchMode: "existing" as const }
-			: baseRef !== sourceCommit
-				? { baseRef }
-				: {}),
+		...(!attaching && baseRef !== sourceCommit ? { baseRef } : {}),
 		...(worktreeName && { worktreeName }),
 		...(cleanTitle && { title: cleanTitle }),
-		position,
+		position: creationPosition,
 		sourceId: source.id,
 		inheritContext,
 		inheritPrompt,
@@ -164,8 +170,12 @@ export function WorkflowWorktreeDialog({
 		...(model === inheritSourceModel ? { inheritModel: true } : { model }),
 		...(duties.length ? { duties: workflowDutiesInput(duties) } : {}),
 	} satisfies Omit<WorkflowWorktreeInput, "branch" | "requestId">;
-	const signature = JSON.stringify([fields, autoName ? { description } : { directBranch }]);
-	const previous = attempt.current?.signature === signature ? attempt.current.input : undefined;
+	const signature = JSON.stringify([
+		fields,
+		attaching,
+		autoName ? { description } : { directBranch },
+	]);
+	const previous = attempt.current?.signature === signature ? attempt.current : undefined;
 	const listingReady = !branches.isFetching && !branches.isError;
 	const selectionValid = attaching
 		? listingReady && existing.some((item) => item.value === existingRef && !item.disabled)
@@ -178,7 +188,6 @@ export function WorkflowWorktreeDialog({
 		(selectionValid || !!previous) &&
 		validWorkflowDuties(duties) &&
 		!nameError;
-	const busy = phase !== null;
 	const failureCode = failure instanceof ApiError ? failure.data?.code : undefined;
 	const uncertain =
 		!!previous &&
@@ -199,28 +208,33 @@ export function WorkflowWorktreeDialog({
 		const controller = new AbortController();
 		pending.current = controller;
 		setFailure(undefined);
+		setBusy(true);
+		const submission: WorktreeSubmission =
+			previous ??
+			(autoName
+				? {
+						kind: "enqueue",
+						input: { ...fields, requirement: description, requestId: newWorkflowRequestId() },
+					}
+				: {
+						kind: "worktree",
+						input: {
+							...fields,
+							...(attaching ? { branchMode: "existing" } : {}),
+							branch: directBranch,
+							requestId: newWorkflowRequestId(),
+						},
+					});
+		attempt.current = { ...submission, signature };
 		try {
-			let input = previous;
-			if (!input) {
-				let resolvedBranch = directBranch;
-				if (autoName) {
-					setPhase("naming");
-					requireRecentTabsScope(scope);
-					const result = await workflowsApi.suggestBranch(
-						rootId,
-						{ sourceId: source.id, requirement: description },
-						controller.signal,
-					);
-					controller.signal.throwIfAborted();
-					requireRecentTabsScope(scope);
-					if (!validBranch(result.branch)) throw new ApiError(t("workflow.invalidBranch"), 502);
-					resolvedBranch = result.branch;
-				}
-				input = { ...fields, branch: resolvedBranch, requestId: newWorkflowRequestId() };
-				attempt.current = { signature, input };
+			if (submission.kind === "enqueue") {
+				await enqueue.mutateAsync(submission);
+				if (controller.signal.aborted) return;
+				notifications.show({ message: t("workflow.worktreeTasks.accepted") });
+				onClose();
+				return;
 			}
-			setPhase("creating");
-			const result = await action.mutateAsync({ kind: "worktree", input });
+			const result = await action.mutateAsync(submission);
 			if (controller.signal.aborted) return;
 			onClose();
 			if (
@@ -231,36 +245,38 @@ export function WorkflowWorktreeDialog({
 				const id = result.createdId;
 				onCreated(
 					id,
-					result.nodes.find((node) => node.id === id)?.title ?? (cleanTitle || input.branch),
+					result.nodes.find((node) => node.id === id)?.title ??
+						(cleanTitle || submission.input.branch),
 				);
 			}
 		} catch (error) {
 			if (controller.signal.aborted) return;
 			setFailure(error);
-			if (error instanceof ApiError && typeof error.data?.code === "string") {
-				const code = error.data.code;
-				if (branchSelectionErrors.includes(code) || code === "WORKFLOW_OPERATION_UNKNOWN")
-					void branches.refetch();
-				if (
-					branchSelectionErrors.includes(code) ||
-					[
-						"WORKFLOW_REQUEST_FAILED",
-						"WORKFLOW_WORKTREE_EXISTS",
-						"WORKFLOW_INHERIT_LIMIT",
-						"WORKFLOW_SOURCE_CONFIG_CHANGED",
-					].includes(code)
-				) {
-					attempt.current = null;
-				}
-			}
+			if (!(error instanceof ApiError) || typeof error.data?.code !== "string") return;
+			const code = error.data.code;
+			if (
+				branchSelectionErrors.includes(code) ||
+				(submission.kind === "worktree" && code === "WORKFLOW_OPERATION_UNKNOWN")
+			)
+				void branches.refetch();
+			if (
+				branchSelectionErrors.includes(code) ||
+				[
+					"WORKFLOW_REQUEST_CONFLICT",
+					"WORKFLOW_REQUEST_FAILED",
+					"WORKFLOW_WORKTREE_EXISTS",
+					"WORKFLOW_INHERIT_LIMIT",
+					"WORKFLOW_SOURCE_CONFIG_CHANGED",
+				].includes(code)
+			)
+				attempt.current = null;
 		} finally {
 			pending.current = null;
-			if (!controller.signal.aborted) setPhase(null);
+			if (!controller.signal.aborted) setBusy(false);
 		}
 	};
 	const close = () => {
-		if (phase === "creating") return;
-		pending.current?.abort();
+		if (pending.current) return;
 		onClose();
 	};
 
@@ -469,7 +485,7 @@ export function WorkflowWorktreeDialog({
 						<TextInput
 							label={t("workflow.sessionTitle")}
 							description={t("workflow.sessionTitleHint")}
-							placeholder={(autoName ? previous?.branch : directBranch) || undefined}
+							placeholder={autoName ? undefined : directBranch || undefined}
 							value={title}
 							onChange={(event) => setTitle(event.currentTarget.value)}
 							maxLength={WORKFLOW_LIMITS.title}
@@ -493,18 +509,22 @@ export function WorkflowWorktreeDialog({
 				{failure != null && (
 					<Alert color="red" role="alert" title={t("workflow.actionFailed")}>
 						{uncertain
-							? t("workflow.worktreeCreationUncertain")
+							? t(
+									autoName
+										? "workflow.worktreeTasks.submissionUncertain"
+										: "workflow.worktreeCreationUncertain",
+								)
 							: describeApiError(failure, t).message}
 					</Alert>
 				)}
 				<Group justify="flex-end">
-					<Button type="button" variant="default" onClick={close} disabled={phase === "creating"}>
+					<Button type="button" variant="default" onClick={close} disabled={busy}>
 						{t("common:cancel")}
 					</Button>
 					<Button type="submit" disabled={!valid} loading={busy}>
 						{t(
-							phase === "naming"
-								? "workflow.generatingBranchName"
+							busy && autoName
+								? "workflow.worktreeTasks.submitting"
 								: uncertain
 									? "workflow.retryWorktreeCreation"
 									: "workflow.createWorktree",

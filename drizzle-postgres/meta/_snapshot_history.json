@@ -752,6 +752,14 @@
 			"prevId": "2add658f-49d5-417c-8a42-9cb26b5412a5",
 			"version": "7",
 			"snapshotDigest": "80633df06d181c619c85d3dde1d5e736d1aebedb2ebc1bf0812583bb43f281de"
+		},
+		{
+			"idx": 94,
+			"tag": "0094_workflow_worktree_tasks",
+			"id": "734d43f9-6767-40a7-8c7c-3814f34aa869",
+			"prevId": "a74d401b-cc2e-44f4-a8d3-c931b9fbfc46",
+			"version": "7",
+			"snapshotDigest": "cbd8c5626f9f65eb03fbedaabd3dad07148107701af4e200b3d1be03be8cde95"
 		}
 	]
 }

@@ -88,31 +88,42 @@ export const workflowCreateSchema = workflowDirectorySchema.extend({
 export const workflowBranchNamingSchema = z.strictObject({
 	sourceId: id,
 	requirement: z.string().trim().min(1).max(WORKTREE_REQUIREMENT_MAX),
+	model: workflowCreateSchema.shape.model,
+	inheritModel: z.boolean().optional(),
 });
-export const workflowWorktreeSchema = z
-	.strictObject({
-		requestId,
-		branch: z.string().trim().max(GIT_BRANCH_NAME_MAX).refine(isValidGitBranchName),
-		branchMode: z.enum(["new", "existing"]).optional(),
-		baseRef: z
-			.custom<WorkflowBranchRef>((value) => typeof value === "string" && isWorkflowBranchRef(value))
-			.optional(),
-		worktreeName: z.string().refine(isValidWorkflowWorktreeName).optional(),
-		title: workflowCreateSchema.shape.title,
-		sourceId: id.optional(),
-		inheritContext: z.enum(["fresh", "compressed", "full"]).optional(),
-		model: workflowCreateSchema.shape.model,
-		inheritModel: z.boolean().optional(),
-		inheritPrompt: z.boolean().optional(),
-		inheritConfig: z
-			.array(z.enum(workflowSessionConfigParts))
-			.max(workflowSessionConfigParts.length)
-			.transform((parts) => workflowSessionConfigParts.filter((part) => parts.includes(part)))
-			.optional(),
-		position: position.optional(),
-		duties: duties.optional(),
-	})
-	.refine(({ branchMode, baseRef }) => branchMode !== "existing" || baseRef === undefined);
+const branchName = z.string().trim().max(GIT_BRANCH_NAME_MAX).refine(isValidGitBranchName);
+const workflowWorktreeFields = z.strictObject({
+	requestId,
+	branch: branchName,
+	branchMode: z.enum(["new", "existing"]).optional(),
+	baseRef: z
+		.custom<WorkflowBranchRef>((value) => typeof value === "string" && isWorkflowBranchRef(value))
+		.optional(),
+	worktreeName: z.string().refine(isValidWorkflowWorktreeName).optional(),
+	title: workflowCreateSchema.shape.title,
+	sourceId: id.optional(),
+	inheritContext: z.enum(["fresh", "compressed", "full"]).optional(),
+	model: workflowCreateSchema.shape.model,
+	inheritModel: z.boolean().optional(),
+	inheritPrompt: z.boolean().optional(),
+	inheritConfig: z
+		.array(z.enum(workflowSessionConfigParts))
+		.max(workflowSessionConfigParts.length)
+		.transform((parts) => workflowSessionConfigParts.filter((part) => parts.includes(part)))
+		.optional(),
+	position: position.optional(),
+	duties: duties.optional(),
+});
+
+export const workflowWorktreeSchema = workflowWorktreeFields.refine(
+	({ branchMode, baseRef }) => branchMode !== "existing" || baseRef === undefined,
+);
+
+export const workflowWorktreeTaskSchema = workflowWorktreeFields
+	.omit({ branch: true, branchMode: true })
+	.extend(workflowBranchNamingSchema.shape);
+
+export const workflowWorktreeTaskRetrySchema = z.strictObject({ branch: branchName.optional() });
 
 export const workflowOperationSchema = z.strictObject({ requestId });
 

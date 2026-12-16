@@ -43,6 +43,9 @@ import type {
 	WorkflowDuty,
 	WorkflowPresetInput,
 	WorkflowSendRule,
+	WorkflowWorktreeTaskFailure,
+	WorkflowWorktreeTaskOptions,
+	WorkflowWorktreeTaskStatus,
 } from "@shared/workflow";
 import { sql } from "drizzle-orm";
 import {
@@ -2133,6 +2136,43 @@ export const workflowOperations = sqliteTable(
 	(table) => [index("idx_workflow_operation_scope").on(table.scopeKey, table.state)],
 );
 
+export const workflowWorktreeTasks = sqliteTable(
+	"workflow_worktree_tasks",
+	{
+		id: text("id").primaryKey(),
+		rootId: text("root_id")
+			.notNull()
+			.references(() => workflows.rootId, { onDelete: "cascade" }),
+		actorId: text("actor_id")
+			.notNull()
+			.references(() => users.id, { onDelete: "cascade" }),
+		sourceId: text("source_id").notNull(),
+		operationId: text("operation_id").notNull().unique(),
+		proposal: text("proposal").notNull(),
+		options: text("options", { mode: "json" }).$type<WorkflowWorktreeTaskOptions>(),
+		requirement: text("requirement"),
+		title: text("title"),
+		branch: text("branch"),
+		createdId: text("created_id").references(() => narrators.id, { onDelete: "set null" }),
+		status: text("status").$type<WorkflowWorktreeTaskStatus>().notNull().default("queued"),
+		failure: text("failure").$type<WorkflowWorktreeTaskFailure>(),
+		attempt: integer("attempt").notNull().default(0),
+		queueEpoch: text("queue_epoch").notNull(),
+		queuedAt: text("queued_at").notNull(),
+		updatedAt: text("updated_at").notNull(),
+	},
+	(table) => [
+		index("idx_workflow_worktree_task_scope").on(
+			table.rootId,
+			table.actorId,
+			table.updatedAt,
+			table.id,
+		),
+		index("idx_workflow_worktree_task_queue").on(table.status, table.queuedAt, table.id),
+		index("idx_workflow_worktree_task_actor").on(table.actorId),
+		index("idx_workflow_worktree_task_result").on(table.createdId),
+	],
+);
 export const workflowChecks = sqliteTable(
 	"workflow_checks",
 	{

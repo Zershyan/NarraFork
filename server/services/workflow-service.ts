@@ -354,23 +354,53 @@ async function assertSourceRepository(repo: WorkflowRepository, path: string, si
 	}
 }
 
+function selectedWorktreeModel(
+	source: Narrator,
+	input: Pick<WorkflowWorktreeInput, "inheritModel" | "model">,
+) {
+	const model = input.inheritModel
+		? workflowSourceModelOf(source)
+		: normalizeAutoModelValueForSave(input.model);
+	if (model === FOLLOW_PARENT_MODEL)
+		throw new ValidationError("Only subagents can follow a parent model");
+	return model;
+}
 export async function suggestWorkflowWorktreeBranch(
 	rootId: string,
 	input: WorkflowBranchNamingInput,
 	candidate: NarratorPrincipal,
 	signal: AbortSignal,
-	generate = requestWorktreeBranchSlug,
+	generate = (
+		actor: NarratorPrincipal,
+		sourceId: string,
+		requirement: string,
+		signal: AbortSignal,
+		fallbackModel?: string,
+	) =>
+		requestWorktreeBranchSlug(actor, sourceId, requirement, signal, {
+			workflow: true,
+			fallbackModel,
+		}),
+	options: { background?: boolean } = {},
 ): Promise<{ branch: string }> {
 	requireWorkflowBackend();
 	const binding = await loadRoot(rootId, candidate, signal);
 	const { actor, root } = binding;
-	const { member } = await loadWorkflowSource(root.id, input.sourceId, actor, signal);
+	const { member, source } = await loadWorkflowSource(root.id, input.sourceId, actor, signal);
 	const repo = await authorizeWorkflowRepository(binding, signal);
 	await assertSourceRepository(repo, member.path, signal);
 	return {
 		branch: await generateWorktreeBranchName(
-			(namingSignal) => generate(actor, input.sourceId, input.requirement, namingSignal),
+			(namingSignal) =>
+				generate(
+					actor,
+					input.sourceId,
+					input.requirement,
+					namingSignal,
+					selectedWorktreeModel(source, input) ?? workflowSourceModelOf(source),
+				),
 			signal,
+			options,
 		),
 	};
 }
@@ -704,12 +734,7 @@ export async function addWorkflowWorktree(
 			sourceId,
 			async () => {
 				const { source, member } = await loadWorkflowSource(root.id, sourceId, actor, signal);
-				const model = input.inheritModel
-					? workflowSourceModelOf(source)
-					: normalizeAutoModelValueForSave(input.model);
-				if (model === FOLLOW_PARENT_MODEL) {
-					throw new ValidationError("Only subagents can follow a parent model");
-				}
+				const model = selectedWorktreeModel(source, input);
 				const destination = workflowCheckoutPath(repo, input.branch, input.worktreeName);
 				await authorizeDestination(binding, destination, signal);
 				const members = membersOf(rootId);

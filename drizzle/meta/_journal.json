@@ -1940,6 +1940,13 @@
       "when": 1797324845844,
       "tag": "0276_workflow_rules_and_navigation",
       "breakpoints": true
+    },
+    {
+      "idx": 277,
+      "version": "6",
+      "when": 1797386417977,
+      "tag": "0277_workflow_worktree_tasks",
+      "breakpoints": true
     }
   ]
 }

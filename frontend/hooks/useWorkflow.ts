@@ -1,8 +1,11 @@
 import { useDebouncedValue } from "@mantine/hooks";
-import type {
-	WorkflowGraph,
-	WorkflowNavigationMutation,
-	WorkflowNavigationRoot,
+import {
+	isWorkflowWorktreeTaskRunning,
+	type WorkflowGraph,
+	type WorkflowNavigationMutation,
+	type WorkflowNavigationRoot,
+	type WorkflowWorktreeTask,
+	type WorkflowWorktreeTaskInput,
 } from "@shared/workflow";
 import {
 	type QueryClient,
@@ -323,6 +326,69 @@ export function useWorkflowBranches(rootId: string, scope: RecentTabsScope) {
 	});
 }
 
+const worktreeTasksKey = (scope: RecentTabsScope, rootId: string) =>
+	["workflow-worktree-tasks", scope, rootId] as const;
+
+export function useWorkflowWorktreeTasks(rootId: string, scope: RecentTabsScope) {
+	const qc = useQueryClient();
+	const query = useQuery({
+		queryKey: worktreeTasksKey(scope, rootId),
+		enabled: isRecentTabsScopeCurrent(scope),
+		queryFn: async ({ signal }) => {
+			requireRecentTabsScope(scope);
+			const { tasks } = await workflowsApi.worktreeTasks(rootId, signal);
+			requireRecentTabsScope(scope);
+			return tasks;
+		},
+		staleTime: 2_000,
+		retry: false,
+		refetchInterval: ({ state }) => {
+			if (state.error instanceof ApiError && [401, 403, 404].includes(state.error.status))
+				return false;
+			return state.data?.some(({ status }) => isWorkflowWorktreeTaskRunning(status))
+				? 1_500
+				: false;
+		},
+	});
+	const completed = query.data?.find(
+		({ status, createdId }) => status === "succeeded" && createdId,
+	)?.id;
+	const stamp = completed ? JSON.stringify([scope, rootId, completed]) : undefined;
+	const seen = useRef<string | undefined>(undefined);
+	useEffect(() => {
+		if (!stamp || seen.current === stamp || !isRecentTabsScopeCurrent(scope)) return;
+		seen.current = stamp;
+		void refreshWorkflowTitles(qc, rootId, scope);
+	}, [stamp, qc, rootId, scope]);
+	return query;
+}
+
+export function useWorkflowWorktreeTaskAction(rootId: string, scope: RecentTabsScope) {
+	const qc = useQueryClient();
+	return useMutation({
+		meta: { suppressErrorToast: true },
+		mutationFn: async (
+			action:
+				| { kind: "enqueue"; input: WorkflowWorktreeTaskInput }
+				| { kind: "retry"; taskId: string; branch?: string },
+		) => {
+			requireRecentTabsScope(scope);
+			const { task } =
+				action.kind === "enqueue"
+					? await workflowsApi.enqueueWorktree(rootId, action.input)
+					: await workflowsApi.retryWorktreeTask(rootId, action.taskId, action.branch);
+			const queryKey = worktreeTasksKey(scope, rootId);
+			await qc.cancelQueries({ queryKey, exact: true });
+			requireRecentTabsScope(scope);
+			qc.setQueryData<WorkflowWorktreeTask[]>(queryKey, (rows) => [
+				task,
+				...(rows ?? []).filter(({ id }) => id !== task.id),
+			]);
+			void qc.invalidateQueries({ queryKey, exact: true });
+			return task;
+		},
+	});
+}
 export function useWorkflowSummary(
 	rootId: string,
 	childId: string,

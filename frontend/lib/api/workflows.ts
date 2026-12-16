@@ -1,5 +1,4 @@
 import type {
-	WorkflowBranchNamingInput,
 	WorkflowBranchOptions,
 	WorkflowCreateInput,
 	WorkflowCreateResult,
@@ -15,13 +14,17 @@ import type {
 	WorkflowSummaryState,
 	WorkflowWorktreeInput,
 	WorkflowWorktreeResult,
+	WorkflowWorktreeTask,
+	WorkflowWorktreeTaskInput,
 } from "@shared/workflow";
 import { request } from "./client";
 
 const rootPath = (rootId: string) => `/workflows/${encodeURIComponent(rootId)}`;
 const summaryPath = (rootId: string, childId: string) =>
 	`${rootPath(rootId)}/worktrees/${encodeURIComponent(childId)}/summary`;
+const taskPath = (rootId: string) => `${rootPath(rootId)}/worktree-tasks`;
 const graphMaxBytes = 4 * 1024 * 1024;
+const worktreeTaskAckTimeoutMs = 10_000;
 
 export type WorkflowAction =
 	| { kind: "refresh" }
@@ -56,13 +59,28 @@ export const workflowsApi = {
 			signal,
 			maxResponseBytes: 1024 * 1024,
 		}),
-	suggestBranch: (rootId: string, input: WorkflowBranchNamingInput, signal: AbortSignal) =>
-		request<{ branch: string }>(`${rootPath(rootId)}/worktrees/branch-name`, {
+	enqueueWorktree: (rootId: string, input: WorkflowWorktreeTaskInput) =>
+		request<{ task: WorkflowWorktreeTask }>(taskPath(rootId), {
 			method: "POST",
 			body: JSON.stringify(input),
-			signal,
+			signal: AbortSignal.timeout(worktreeTaskAckTimeoutMs),
 			maxResponseBytes: 4096,
 		}),
+	worktreeTasks: (rootId: string, signal: AbortSignal) =>
+		request<{ tasks: WorkflowWorktreeTask[] }>(taskPath(rootId), {
+			signal,
+			maxResponseBytes: 64 * 1024,
+		}),
+	retryWorktreeTask: (rootId: string, taskId: string, branch?: string) =>
+		request<{ task: WorkflowWorktreeTask }>(
+			`${taskPath(rootId)}/${encodeURIComponent(taskId)}/retry`,
+			{
+				method: "POST",
+				body: JSON.stringify({ branch }),
+				signal: AbortSignal.timeout(worktreeTaskAckTimeoutMs),
+				maxResponseBytes: 4096,
+			},
+		),
 	summary: (rootId: string, childId: string, signal: AbortSignal) =>
 		request<{ summary: WorkflowSummaryState | null }>(summaryPath(rootId, childId), {
 			signal,

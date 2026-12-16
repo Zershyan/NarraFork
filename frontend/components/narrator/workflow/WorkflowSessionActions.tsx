@@ -4,6 +4,7 @@ import {
 	IconChecklist,
 	IconGitBranch,
 	IconLink,
+	IconListDetails,
 	IconPencil,
 } from "@tabler/icons-react";
 import type { TFunction } from "i18next";
@@ -22,9 +23,11 @@ import { WorkflowDutyDialog } from "./WorkflowDuties";
 import { WorkflowLifecycleDialog } from "./WorkflowLifecycleDialog";
 import { WorkflowRenameDialog } from "./WorkflowRenameDialog";
 import { WorkflowWorktreeDialog } from "./WorkflowWorktreeDialog";
+import { WorkflowWorktreeTasksDialog } from "./WorkflowWorktreeTasks";
 
 export type WorkflowSessionAction =
 	| { kind: "worktree"; sourceId?: string; position?: WorkflowPosition }
+	| { kind: "worktreeTasks" }
 	| { kind: "connection"; selection: WorkflowConnectionSelection }
 	| { kind: "rename" | "duties" | "archive" | "remove"; id: string };
 
@@ -46,7 +49,14 @@ export function workflowSessionMenuItems(
 	onAction: (action: WorkflowSessionAction) => void,
 ): ContextMenuItem[] {
 	const member = graph?.nodes.find((node) => node.id === id);
-	if (!graph?.canWrite || !member || !isWorkflowConnectionMember(member)) return [];
+	if (!graph || !member) return [];
+	const tasks: ContextMenuItem = {
+		key: "worktreeTasks",
+		label: t("workflow.worktreeTasks.title"),
+		icon: <IconListDetails size={14} />,
+		onSelect: () => onAction({ kind: "worktreeTasks" }),
+	};
+	if (!graph.canWrite || !isWorkflowConnectionMember(member)) return [tasks];
 	const items: ContextMenuItem[] = [];
 	if (canCreateWorkflowWorktree(graph))
 		items.push({
@@ -55,6 +65,7 @@ export function workflowSessionMenuItems(
 			icon: <IconGitBranch size={14} />,
 			onSelect: () => onAction({ kind: "worktree", sourceId: id }),
 		});
+	items.push(tasks);
 	if (graph.nodes.some((node) => node.id !== id && isWorkflowConnectionMember(node)))
 		items.push({
 			key: "connect",
@@ -98,6 +109,16 @@ export function WorkflowSessionDialog({
 	onClose: () => void;
 	onCreated: (id: string, title: string) => void;
 }) {
+	if (action.kind === "worktreeTasks") {
+		return (
+			<WorkflowWorktreeTasksDialog
+				rootId={graph.rootId}
+				scope={scope}
+				onClose={onClose}
+				onOpenSession={onCreated}
+			/>
+		);
+	}
 	if (!graph.canWrite) return null;
 	const getNode = (id: string): WorkflowNode | undefined =>
 		graph.nodes.find((node) => node.id === id);

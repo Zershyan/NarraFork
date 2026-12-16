@@ -1250,6 +1250,46 @@ export const workflowOperations = pgTable(
 	(table) => [index("idx_workflow_operation_scope").on(table.scopeKey, table.state)],
 );
 
+export const workflowWorktreeTasks = pgTable(
+	"workflow_worktree_tasks",
+	{
+		id: text("id").primaryKey().notNull(),
+		rootId: text("root_id")
+			.notNull()
+			.references((): PgColumn => workflows.rootId, { onDelete: "cascade" }),
+		actorId: text("actor_id")
+			.notNull()
+			.references((): PgColumn => users.id, { onDelete: "cascade" }),
+		sourceId: text("source_id").notNull(),
+		operationId: text("operation_id").notNull().unique(),
+		proposal: text("proposal").notNull(),
+		options: jsonText("options"),
+		requirement: text("requirement"),
+		title: text("title"),
+		branch: text("branch"),
+		createdId: text("created_id").references((): PgColumn => narrators.id, {
+			onDelete: "set null",
+		}),
+		status: text("status").notNull().default("queued"),
+		failure: text("failure"),
+		attempt: integer("attempt").notNull().default(0),
+		queueEpoch: text("queue_epoch").notNull(),
+		queuedAt: text("queued_at").notNull(),
+		updatedAt: text("updated_at").notNull(),
+	},
+	(table) => [
+		index("idx_workflow_worktree_task_scope").on(
+			table.rootId,
+			table.actorId,
+			table.updatedAt,
+			table.id,
+		),
+		index("idx_workflow_worktree_task_queue").on(table.status, table.queuedAt, table.id),
+		index("idx_workflow_worktree_task_actor").on(table.actorId),
+		index("idx_workflow_worktree_task_result").on(table.createdId),
+	],
+);
+
 export const workflowChecks = pgTable(
 	"workflow_checks",
 	{
@@ -4988,8 +5028,8 @@ export const teamWorkEvents = pgTable(
 );
 // biome-ignore format: coverage is parsed as strict JSON by parity tooling.
 export const POSTGRES_SCHEMA_COVERAGE = {
-  "tableCount": 163,
-  "columnCount": 2079,
+  "tableCount": 164,
+  "columnCount": 2096,
   "tables": [
     {
       "exportName": "permissionRuleRequests",
@@ -11929,6 +11969,231 @@ export const POSTGRES_SCHEMA_COVERAGE = {
           "columns": [
             "scopeKey",
             "state"
+          ],
+          "unique": false
+        }
+      ],
+      "checks": [],
+      "checkDefinitions": [],
+      "foreignKeys": [],
+      "uniqueConstraints": [],
+      "primaryKeys": []
+    },
+    {
+      "exportName": "workflowWorktreeTasks",
+      "name": "workflow_worktree_tasks",
+      "columns": [
+        {
+          "property": "id",
+          "name": "id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": true,
+          "unique": false
+        },
+        {
+          "property": "rootId",
+          "name": "root_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false,
+          "references": {
+            "table": "workflows",
+            "column": "rootId",
+            "onDelete": "cascade",
+            "constraintName": "workflow_worktree_tasks_root_id_workflows_root_id_fk"
+          },
+          "emitAsTableConstraint": false
+        },
+        {
+          "property": "actorId",
+          "name": "actor_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false,
+          "references": {
+            "table": "users",
+            "column": "id",
+            "onDelete": "cascade",
+            "constraintName": "workflow_worktree_tasks_actor_id_users_id_fk"
+          },
+          "emitAsTableConstraint": false
+        },
+        {
+          "property": "sourceId",
+          "name": "source_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "operationId",
+          "name": "operation_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": true
+        },
+        {
+          "property": "proposal",
+          "name": "proposal",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "options",
+          "name": "options",
+          "kind": "text",
+          "mode": "json",
+          "pgType": "text",
+          "notNull": false,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "requirement",
+          "name": "requirement",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": false,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "title",
+          "name": "title",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": false,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "branch",
+          "name": "branch",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": false,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "createdId",
+          "name": "created_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": false,
+          "primary": false,
+          "unique": false,
+          "references": {
+            "table": "narrators",
+            "column": "id",
+            "onDelete": "set null",
+            "constraintName": "workflow_worktree_tasks_created_id_narrators_id_fk"
+          },
+          "emitAsTableConstraint": false
+        },
+        {
+          "property": "status",
+          "name": "status",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false,
+          "defaultValue": "\"queued\"",
+          "defaultExpression": "\"queued\""
+        },
+        {
+          "property": "failure",
+          "name": "failure",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": false,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "attempt",
+          "name": "attempt",
+          "kind": "integer",
+          "pgType": "integer",
+          "notNull": true,
+          "primary": false,
+          "unique": false,
+          "defaultValue": "0",
+          "defaultExpression": "0"
+        },
+        {
+          "property": "queueEpoch",
+          "name": "queue_epoch",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "queuedAt",
+          "name": "queued_at",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "updatedAt",
+          "name": "updated_at",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_workflow_worktree_task_scope",
+          "columns": [
+            "rootId",
+            "actorId",
+            "updatedAt",
+            "id"
+          ],
+          "unique": false
+        },
+        {
+          "name": "idx_workflow_worktree_task_queue",
+          "columns": [
+            "status",
+            "queuedAt",
+            "id"
+          ],
+          "unique": false
+        },
+        {
+          "name": "idx_workflow_worktree_task_actor",
+          "columns": [
+            "actorId"
+          ],
+          "unique": false
+        },
+        {
+          "name": "idx_workflow_worktree_task_result",
+          "columns": [
+            "createdId"
           ],
           "unique": false
         }

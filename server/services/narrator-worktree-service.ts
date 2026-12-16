@@ -1911,8 +1911,7 @@ export class NarratorWorktreeService<Principal> {
 				? (namingSignal) => generate(principal, narratorId, requirement, namingSignal)
 				: undefined,
 			signal,
-			this.ports.nameTimeoutMs,
-			seed,
+			{ timeoutMs: this.ports.nameTimeoutMs, seed },
 		);
 	}
 	async prepare(

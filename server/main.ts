@@ -220,6 +220,10 @@ import {
 import { startWorkflowDispatch, stopWorkflowDispatch } from "./services/workflow-dispatch";
 import { startWorkflowSummaryQueue, stopWorkflowSummaryQueue } from "./services/workflow-summary";
 import {
+	startWorkflowWorktreeQueue,
+	stopWorkflowWorktreeQueue,
+} from "./services/workflow-worktree-task-queue";
+import {
 	drainNarratorWsReadTasks,
 	hasPendingNarratorWsReadTasks,
 	quiesceNarratorWsReadTasks,
@@ -1399,6 +1403,7 @@ async function initializeDatabaseStartup(): Promise<void> {
 				const resume = automaticResumeEnabled();
 				startWorkflowDispatch(resume);
 				startWorkflowSummaryQueue(resume);
+				startWorkflowWorktreeQueue(resume);
 			}
 			const completions = recoveryHandles.flatMap((handle) => (handle ? [handle.completion] : []));
 			if (completions.length) startupReadiness.markRecovering();
@@ -2041,6 +2046,7 @@ async function performGracefulShutdown(
 			stopRuntimePublications,
 			stopWorkflowDispatch,
 			stopWorkflowSummaryQueue,
+			stopWorkflowWorktreeQueue,
 			stopInboxWakes,
 			stopBufferedFilePreparations,
 			stopOutlineLiveReplay,

@@ -14,6 +14,8 @@ import type {
 	WorkflowPresetInput,
 	WorkflowSummaryState,
 	WorkflowWorktreeInput,
+	WorkflowWorktreeTask,
+	WorkflowWorktreeTaskInput,
 } from "@shared/workflow";
 import puppeteer, { type Browser, type Page } from "puppeteer-core";
 
@@ -100,8 +102,8 @@ let current: WorkflowGraph;
 let summary: WorkflowSummaryState | null;
 let failRename: boolean;
 let failBranches: boolean;
-let failBranchNaming: boolean;
-let interruptCreation: boolean;
+let worktreeTasks: Map<string, WorkflowWorktreeTask>;
+let interruptEnqueue: boolean;
 let interruptAttachment: boolean;
 let branchOptions: WorkflowBranchOptions;
 let orderRevision: number;
@@ -223,17 +225,47 @@ beforeAll(async () => {
 					return Response.json({ summary });
 				}
 				if (pathname.endsWith("/summary")) return Response.json({ summary });
-				if (pathname.endsWith("/worktrees/branch-name")) {
-					return failBranchNaming
-						? Response.json({ code: "WORKTREE_NAME_GENERATION_FAILED" }, { status: 503 })
-						: Response.json({ branch: `nf/validation-${requests.length}` });
+				if (pathname.endsWith("/worktree-tasks")) {
+					if (request.method === "GET")
+						return Response.json({ tasks: [...worktreeTasks.values()] });
+					const input = body as WorkflowWorktreeTaskInput;
+					const task: WorkflowWorktreeTask = worktreeTasks.get(input.requestId) ?? {
+						id: input.requestId,
+						sourceId: input.sourceId,
+						status: "queued",
+						title: input.title ?? null,
+						branch: null,
+						createdId: null,
+						failure: null,
+						updatedAt: "2025-01-01T10:00:00.000Z",
+						canRetry: false,
+						canSetBranch: false,
+					};
+					worktreeTasks.set(task.id, task);
+					if (interruptEnqueue) {
+						interruptEnqueue = false;
+						return Response.json({ error: "Response lost" }, { status: 503 });
+					}
+					return Response.json({ task }, { status: 202 });
+				}
+				const taskRetry = /\/worktree-tasks\/([\w-]+)\/retry$/u.exec(pathname);
+				if (taskRetry) {
+					const original = worktreeTasks.get(taskRetry[1]);
+					if (!original) return Response.json({}, { status: 404 });
+					const { branch } = body as { branch?: string };
+					const task = {
+						...original,
+						branch: branch ?? original.branch,
+						status: "queued" as const,
+						failure: null,
+						canRetry: false,
+						canSetBranch: false,
+					};
+					worktreeTasks.set(task.id, task);
+					return Response.json({ task }, { status: 202 });
 				}
 				if (pathname.endsWith("/worktrees") && request.method === "POST") {
 					const input = body as WorkflowWorktreeInput;
-					if (interruptCreation) {
-						interruptCreation = false;
-						return Response.json({ code: "WORKFLOW_OPERATION_UNKNOWN" }, { status: 409 });
-					}
 					if (input.branchMode === "existing" && interruptAttachment) {
 						interruptAttachment = false;
 						branchOptions = {
@@ -451,8 +483,8 @@ async function fixture<T>(run: (page: Page) => Promise<T>, initial = graph()) {
 	summary = null;
 	failRename = false;
 	failBranches = false;
-	failBranchNaming = false;
-	interruptCreation = false;
+	worktreeTasks = new Map();
+	interruptEnqueue = false;
 	interruptAttachment = false;
 	branchOptions = defaultBranchOptions;
 	orderRevision = 0;
@@ -1218,42 +1250,100 @@ async function chooseCustomBranchName(page: Page) {
 	await page.locator('input[aria-label="Branch naming"]').click();
 	await page.locator('xpath///*[@role="option"][normalize-space(.)="Custom branch name"]').click();
 }
-test("新建工作树按需求命名，确认默认继承，重试未知回执不重新命名", async () => {
+const taskButton = 'button[aria-label="Worktree tasks"]';
+const visibleDialog = '[role="dialog"]:not([data-hidden])';
+const autoSubmissions = () =>
+	requests.filter(({ pathname, body }) => pathname.endsWith("/worktree-tasks") && body);
+
+function submittedTask() {
+	const [task] = worktreeTasks.values();
+	if (!task) throw new Error("缺少工作树任务");
+	return task;
+}
+
+test("自动命名立即转入后台，受理丢包复用原请求，刷新后可打开会话", async () => {
 	await fixture(async (page) => {
 		await visibleView(page, "graph");
 		await locate(page, "New worktree").click();
 		await page.waitForSelector(autoBranchField, { visible: true });
 		expect(await page.$(manualBranchField)).toBeNull();
-		for (const label of ["Tool list", "Permission mode"]) {
+		for (const label of ["Tool list", "Permission mode"])
 			await page.locator(`::-p-text(${JSON.stringify(label)})`).wait();
-		}
 		const brief = "Validate the workflow form";
 		await page.locator(autoBranchField).fill(brief);
-		failBranchNaming = true;
-		const create = () => locate(page, "New worktree", true).click();
-		await create();
-		await page.locator('::-p-text("Could not generate a branch name.")').wait();
-		expect(await page.$eval(autoBranchField, (input) => input.value)).toBe(brief);
-		const creations = () => requests.filter(({ pathname }) => pathname.endsWith("/worktrees"));
-		expect(creations()).toHaveLength(0);
-		failBranchNaming = false;
-		interruptCreation = true;
-		await create();
-		await page.locator('::-p-text("The outcome is uncertain.")').wait();
+		interruptEnqueue = true;
+		await locate(page, "New worktree", true).click();
+		await page.locator('::-p-text("The submission could not be confirmed.")').wait();
 		await locate(page, "Retry creation", true).click();
-		await page.waitForSelector('[role="dialog"]', { hidden: true });
-		const naming = requests.filter(({ pathname }) => pathname.endsWith("/branch-name"));
-		expect(naming.map(({ body }) => body)).toEqual([
-			{ sourceId: root.id, requirement: brief },
-			{ sourceId: root.id, requirement: brief },
-		]);
-		const [first, second] = creations();
+		await page.waitForSelector(visibleDialog, { hidden: true });
+		const task = submittedTask();
+		expect(task.status).toBe("queued");
+		expect(worktreeTasks.size).toBe(1);
+		const [first, second] = autoSubmissions();
 		expect(first.body).toMatchObject({
-			branch: expect.stringMatching(/^nf\/validation-/u),
+			sourceId: root.id,
+			requirement: brief,
 			inheritConfig: ["tools", "permissionMode"],
 		});
-		expect(first.body).not.toHaveProperty("requirement");
 		expect(second.body).toEqual(first.body);
+		expect(
+			requests.some(
+				({ pathname }) => pathname.endsWith("/branch-name") || pathname.endsWith("/worktrees"),
+			),
+		).toBe(false);
+		worktreeTasks.set(task.id, { ...task, status: "naming" });
+		await page.locator(taskButton).click();
+		await page.locator('::-p-text("Generating branch name")').wait();
+		await page.reload();
+		await visibleView(page, "graph");
+		await page.click(rootRow, { button: "right" });
+		await locate(page, "Worktree tasks").click();
+		await page.locator('::-p-text("Generating branch name")').wait();
+		const branch = "nf/validation-1234567890";
+		current = {
+			...current,
+			revision: current.revision + 1,
+			nodes: [...current.nodes, { ...child, id: "derived", branch, title: branch, x: 600 }],
+		};
+		worktreeTasks.set(task.id, { ...task, status: "succeeded", branch, createdId: "derived" });
+		await page.locator('::-p-text("Completed")').wait();
+		await locate(page, "Open session", true).click();
+		await page.waitForFunction(() => location.pathname.endsWith("/derived"));
+	});
+}, 25_000);
+
+test("工作树任务可重试命名，仍失败时可沿用表单手填分支名", async () => {
+	await fixture(async (page) => {
+		await visibleView(page, "graph");
+		await locate(page, "New worktree").click();
+		await page.locator(autoBranchField).fill("Try naming again");
+		await locate(page, "New worktree", true).click();
+		await page.waitForSelector(visibleDialog, { hidden: true });
+		const task = submittedTask();
+		const fail = () =>
+			worktreeTasks.set(task.id, {
+				...task,
+				status: "failed",
+				failure: "naming_truncated",
+				canRetry: true,
+				canSetBranch: true,
+			});
+		fail();
+		await page.locator(taskButton).click();
+		await page.locator('::-p-text("The model\'s response was truncated")').wait();
+		await locate(page, "Retry naming", true).click();
+		await page.locator('::-p-text("Queued")').wait();
+		fail();
+		await locate(page, "Use a custom branch name", true).click();
+		await page.locator(inputField("New branch name")).fill("fix/manual-recovery");
+		await locate(page, "Create with this branch", true).click();
+		await page.locator('::-p-text("fix/manual-recovery")').wait();
+		expect(
+			requests
+				.filter(({ pathname }) => pathname.endsWith(`/worktree-tasks/${task.id}/retry`))
+				.map(({ body }) => body),
+		).toEqual([{}, { branch: "fix/manual-recovery" }]);
+		expect(autoSubmissions()).toHaveLength(1);
 	});
 }, 25_000);
 

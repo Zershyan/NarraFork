@@ -29,6 +29,8 @@
 	"WORKFLOW_UNSUPPORTED": "Workflows are not supported on this execution device or backend.",
 	"WORKFLOW_WORKTREE_DIRTY": "The archived worktree contains local files or changes and cannot be deleted.",
 	"WORKFLOW_WORKTREE_EXISTS": "This local branch already exists, or a directory or worktree uses the requested path.",
+	"WORKFLOW_WORKTREE_QUEUE_FULL": "The worktree queue is full. Check existing tasks and try again later.",
+	"WORKFLOW_WORKTREE_TASK_NOT_RETRYABLE": "This worktree task cannot be retried with these settings. Refresh the task and check its status.",
 	"WORKFLOW_WORKTREE_TITLE_NOT_APPLIED": "The worktree already has a session with a different title. You can rename it in the workflow.",
 	"tokendanceRechargeTitle": "Top up TokenDance",
 	"tokendanceRechargeBackendNotReady": "This backend is not ready for safe payment orders. Ask the administrator to update it; no order has been created.",

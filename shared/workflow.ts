@@ -208,6 +208,8 @@ export const workflowDefaultInheritedConfig = [
 export interface WorkflowBranchNamingInput {
 	sourceId: string;
 	requirement: string;
+	model?: string;
+	inheritModel?: boolean;
 }
 
 export interface WorkflowWorktreeInput {
@@ -228,6 +230,55 @@ export interface WorkflowWorktreeInput {
 }
 
 export type WorkflowWorktreeResult = WorkflowGraph & { createdId: string };
+
+export type WorkflowWorktreeTaskOptions = Omit<
+	WorkflowWorktreeInput,
+	"requestId" | "branch" | "branchMode" | "sourceId"
+>;
+
+export type WorkflowWorktreeTaskInput = WorkflowWorktreeTaskOptions &
+	WorkflowBranchNamingInput & { requestId: string };
+
+export const workflowWorktreeTaskRunningStatuses = ["queued", "naming", "creating"] as const;
+export type WorkflowWorktreeTaskStatus =
+	| (typeof workflowWorktreeTaskRunningStatuses)[number]
+	| "succeeded"
+	| "failed"
+	| "unknown";
+
+export type WorkflowWorktreeTaskFailure =
+	| "naming_timeout"
+	| "naming_truncated"
+	| "naming_unavailable"
+	| "naming_invalid"
+	| "naming_generation_failed"
+	| "interrupted"
+	| "source_unavailable"
+	| "creation_timeout"
+	| "creation_failed"
+	| "WORKFLOW_WORKTREE_EXISTS"
+	| "WORKFLOW_BUSY"
+	| "WORKFLOW_LIMIT"
+	| "WORKFLOW_INVALID_BASE_BRANCH"
+	| "WORKFLOW_INHERIT_LIMIT"
+	| "WORKFLOW_SOURCE_CONFIG_CHANGED";
+
+export interface WorkflowWorktreeTask {
+	id: string;
+	status: WorkflowWorktreeTaskStatus;
+	sourceId: string;
+	title: string | null;
+	branch: string | null;
+	createdId: string | null;
+	failure: WorkflowWorktreeTaskFailure | null;
+	updatedAt: string;
+	canRetry: boolean;
+	canSetBranch: boolean;
+}
+
+export function isWorkflowWorktreeTaskRunning(status: WorkflowWorktreeTaskStatus): boolean {
+	return status === "queued" || status === "naming" || status === "creating";
+}
 
 export interface WorkflowSummaryState {
 	status: "pending" | "running" | "succeeded" | "failed" | "skipped";

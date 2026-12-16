@@ -6,8 +6,12 @@ import {
 	type WorkflowBranchRef,
 	type WorkflowGraph,
 	type WorkflowWorktreeInput,
+	type WorkflowWorktreeTask,
+	type WorkflowWorktreeTaskInput,
 } from "@shared/workflow";
 import { count, eq, sql } from "drizzle-orm";
+import { Hono } from "hono";
+import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { db } from "../db";
 import {
 	narratorMessageRefs,
@@ -16,8 +20,10 @@ import {
 	users,
 	workflowContextSummaries,
 	workflowMembers,
+	workflowWorktreeTasks,
 } from "../db/schema";
 import * as agent from "../lib/agent";
+import { AppError } from "../lib/errors";
 import { generateId } from "../lib/id";
 import {
 	DISABLED_TOOLS_TRAIT_PREFIX,
@@ -26,6 +32,7 @@ import {
 } from "../lib/narrator-custom-traits";
 import { settings } from "../lib/settings";
 import { safeSpawn } from "../lib/spawn";
+import { workflowRoutes } from "../routes/workflows";
 import { drainCommunicationWork } from "./agent-runtime/async-work";
 import { TEAM_SOP_CLOSE, TEAM_SOP_OPEN } from "./behavior-fence-sop";
 import { transitionNarratorArchiveGroup } from "./narrator-archive";
@@ -78,7 +85,19 @@ import {
 	startWorkflowSummaryQueue,
 	stopWorkflowSummaryQueue,
 } from "./workflow-summary";
-import { generateWorktreeBranchName } from "./worktree-branch-naming";
+import {
+	startWorkflowWorktreeQueue,
+	stopWorkflowWorktreeQueue,
+	wakeWorkflowWorktreeQueue,
+	workflowWorktreeQueueEpoch,
+} from "./workflow-worktree-task-queue";
+import {
+	enqueueWorkflowWorktreeTask,
+	listWorkflowWorktreeTasks,
+	readWorkflowWorktreeTask,
+	retryWorkflowWorktreeTask,
+} from "./workflow-worktree-tasks";
+import { generateWorktreeBranchName, WorktreeBranchNameError } from "./worktree-branch-naming";
 
 const signal = () => AbortSignal.timeout(20_000);
 const workspaceDir = join(process.cwd(), ".narrafork");
@@ -128,6 +147,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
 	stopWorkflowSummaryQueue();
+	stopWorkflowWorktreeQueue();
 	await drainCommunicationWork();
 	if (parent) await rm(parent, { recursive: true, force: true });
 });
@@ -948,7 +968,7 @@ describe("工作树命名与配置继承", () => {
 			suggestWorkflowWorktreeBranch(root.id, input, actor, signal(), async () => "not a slug"),
 		).rejects.toMatchObject({ code: "WORKTREE_NAME_GENERATION_FAILED" });
 		await expect(
-			generateWorktreeBranchName(() => new Promise<string>(() => {}), signal(), 10),
+			generateWorktreeBranchName(() => new Promise<string>(() => {}), signal(), { timeoutMs: 10 }),
 		).rejects.toMatchObject({ code: "WORKTREE_NAME_GENERATION_FAILED" });
 		const result = await suggestWorkflowWorktreeBranch(root.id, input, actor, signal(), generate);
 		expect(result.branch).toMatch(/^nf\/verify-worktree-[a-f\d]{10}$/u);
@@ -995,6 +1015,42 @@ describe("工作树命名与配置继承", () => {
 		expect(modelCalls).toBe(1);
 	}, 20_000);
 
+	test("全局摘要模型优先，留空时回退到工作树预设或继承的来源模型", async () => {
+		const root = await createWorkflow(
+			{ cwd: repoPath, model: "openai:source-preset", requestId: generateId() },
+			actor,
+			signal(),
+		);
+		const input = {
+			sourceId: root.id,
+			requirement: "验证模型回退",
+			model: "openai:worktree-preset",
+		};
+		const previous = settings.agent.summaryModel;
+		const model = spyOn(agent, "summaryGenerate").mockResolvedValue({
+			text: "verify-model-precedence",
+		});
+		try {
+			settings.agent.summaryModel = "openai:global-summary";
+			await suggestWorkflowWorktreeBranch(root.id, input, actor, signal());
+			settings.agent.summaryModel = "  ";
+			await suggestWorkflowWorktreeBranch(root.id, input, actor, signal());
+			await suggestWorkflowWorktreeBranch(
+				root.id,
+				{ ...input, inheritModel: true },
+				actor,
+				signal(),
+			);
+			expect(model.mock.calls.map((args) => args[5])).toEqual([
+				"openai:global-summary",
+				"openai:worktree-preset",
+				"openai:source-preset",
+			]);
+		} finally {
+			settings.agent.summaryModel = previous;
+			model.mockRestore();
+		}
+	}, 25_000);
 	test("按项继承 Spec 和工具权限，重试不覆盖新会话", async () => {
 		const root = await createWorkflow({ cwd: repoPath, requestId: generateId() }, actor, signal());
 		db.update(narrators)
@@ -1225,6 +1281,255 @@ describe("工作树命名与配置继承", () => {
 		const observed = await listWorkflowCheckouts(repo, signal());
 		expect(observed).toHaveLength(1);
 		expect(observed[0]).toMatchObject({ locked: false, branch: input.branch });
+	}, 25_000);
+});
+describe("后台工作树创建", () => {
+	const proposal = (sourceId: string, extra: Partial<WorkflowWorktreeTaskInput> = {}) => ({
+		sourceId,
+		requirement: "验证后台创建",
+		requestId: generateId(),
+		...extra,
+	});
+	const enqueue = (root: string, input: WorkflowWorktreeTaskInput) =>
+		enqueueWorkflowWorktreeTask(root, input, actor, workflowWorktreeQueueEpoch());
+	const retry = (root: string, task: string, branch?: string) =>
+		retryWorkflowWorktreeTask(root, task, actor, workflowWorktreeQueueEpoch(), branch);
+	const waitForTask = async (root: string, id: string, status: WorkflowWorktreeTask["status"]) => {
+		const end = Date.now() + 10_000;
+		let task = readWorkflowWorktreeTask(root, id, actor);
+		while (task.status !== status && Date.now() < end) {
+			await Bun.sleep(25);
+			task = readWorkflowWorktreeTask(root, id, actor);
+		}
+		expect(task).toMatchObject({ status });
+		return task;
+	};
+	const checkouts = async () => {
+		const repo = await readWorkflowRepository(repoPath, signal());
+		if (!repo) throw new Error("缺少测试仓库");
+		return listWorkflowCheckouts(repo, signal());
+	};
+
+	test("HTTP 先返回 202，断开后仍完成，同一提交只命名和创建一次", async () => {
+		const root = await createWorkflow({ cwd: repoPath, requestId: generateId() }, actor, signal());
+		const app = new Hono();
+		app.use("*", async (c, next) => {
+			c.set("user", { sub: actor.userId, role: "user", iat: 0, exp: 0 });
+			await next();
+		});
+		app.onError((error, c) => {
+			if (!(error instanceof AppError)) throw error;
+			return c.json({ code: error.code }, error.statusCode as ContentfulStatusCode);
+		});
+		app.route("/", workflowRoutes);
+		const model = Promise.withResolvers<{ branch: string }>();
+		let modelCalls = 0;
+		startWorkflowWorktreeQueue(true, {
+			suggest: (_root, _input, signalActor) => {
+				modelCalls++;
+				expect(signalActor.userId).toBe(actor.userId);
+				return model.promise;
+			},
+		});
+		const client = new AbortController();
+		const input = proposal(root.id, { title: "后台会话", inheritConfig: [] });
+		const path = `/${root.id}/worktree-tasks`;
+		const submit = (value: WorkflowWorktreeTaskInput, signal?: AbortSignal) =>
+			app.request(path, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify(value),
+				signal,
+			});
+		try {
+			const response = await submit(input, client.signal);
+			expect(response.status).toBe(202);
+			expect(await response.json()).toMatchObject({
+				task: { id: input.requestId, status: "queued" },
+			});
+			client.abort();
+			await waitForTask(root.id, input.requestId, "naming");
+			expect(await checkouts()).toHaveLength(0);
+			const replay = await submit(input);
+			expect(replay.status).toBe(202);
+			expect(await replay.json()).toMatchObject({ task: { id: input.requestId } });
+			const conflict = await submit({ ...input, requirement: "另一份需求" });
+			expect(conflict.status).toBe(409);
+			model.resolve({ branch: "nf/queued-worktree-1234567890" });
+			const result = await waitForTask(root.id, input.requestId, "succeeded");
+			expect(result.createdId).toBeTruthy();
+			expect(modelCalls).toBe(1);
+			expect(await checkouts()).toHaveLength(1);
+			const detail = await app.request(`${path}/${input.requestId}`);
+			expect(await detail.json()).toEqual({ task: result });
+			expect(
+				db
+					.select({
+						requirement: workflowWorktreeTasks.requirement,
+						options: workflowWorktreeTasks.options,
+					})
+					.from(workflowWorktreeTasks)
+					.where(eq(workflowWorktreeTasks.id, input.requestId))
+					.get(),
+			).toEqual({ requirement: null, options: null });
+		} finally {
+			model.resolve({ branch: "nf/queued-worktree-1234567890" });
+		}
+	}, 25_000);
+
+	test("隔离他人任务和非成员，归档的来源不会进入命名", async () => {
+		const root = await createWorkflow({ cwd: repoPath, requestId: generateId() }, actor, signal());
+		const otherId = generateId();
+		db.insert(users)
+			.values({
+				id: otherId,
+				username: otherId,
+				role: "admin",
+				passwordHash: "unused",
+				createdAt: new Date().toISOString(),
+			})
+			.run();
+		const external = await narratorService.create({ cwd: repoPath, ownerUserId: actor.userId });
+		expect(() => enqueue(root.id, proposal(external.id))).toThrow();
+		const child = await addWorkflowWorktree(
+			root.id,
+			{ branch: "archive-source", requestId: generateId() },
+			actor,
+			signal(),
+		);
+		const beforeArchive = enqueue(root.id, proposal(child.createdId));
+		await changeWorkflowWorktree(
+			root.id,
+			child.createdId,
+			"archive",
+			generateId(),
+			actor,
+			signal(),
+		);
+		expect(() => enqueue(root.id, proposal(child.createdId))).toThrow();
+		const task = enqueue(root.id, proposal(root.id));
+		const other = { userId: otherId, isAdmin: true };
+		expect(listWorkflowWorktreeTasks(root.id, other)).toEqual([]);
+		expect(() => readWorkflowWorktreeTask(root.id, task.id, other)).toThrow();
+		expect(() =>
+			retryWorkflowWorktreeTask(root.id, task.id, other, workflowWorktreeQueueEpoch()),
+		).toThrow();
+		const called: string[] = [];
+		startWorkflowWorktreeQueue(true, {
+			suggest: (rootId, input, actor, signal) =>
+				suggestWorkflowWorktreeBranch(rootId, input, actor, signal, async (_actor, id) => {
+					called.push(id);
+					throw new WorktreeBranchNameError("unavailable");
+				}),
+		});
+		expect(await waitForTask(root.id, beforeArchive.id, "failed")).toMatchObject({
+			failure: "source_unavailable",
+		});
+		await waitForTask(root.id, task.id, "failed");
+		expect(called).toEqual([root.id]);
+	}, 25_000);
+
+	test("创建写入失败后并发重试只恢复冻结的分支和 Git 回执", async () => {
+		const root = await createWorkflow({ cwd: repoPath, requestId: generateId() }, actor, signal());
+		const task = enqueue(root.id, proposal(root.id, { inheritConfig: [] }));
+		const additions: WorkflowWorktreeInput[] = [];
+		const branch = "nf/recover-worktree-1234567890";
+		let modelCalls = 0;
+		db.run(sql`CREATE TEMP TRIGGER reject_queued_workflow_child BEFORE INSERT ON workflow_members
+			WHEN NEW.branch = 'nf/recover-worktree-1234567890'
+			BEGIN SELECT RAISE(ABORT, 'injected queued workflow child failure'); END`);
+		try {
+			startWorkflowWorktreeQueue(true, {
+				suggest: async () => {
+					modelCalls++;
+					return { branch };
+				},
+				create: (...args) => {
+					additions.push(args[1]);
+					return addWorkflowWorktree(...args);
+				},
+			});
+			const unknown = await waitForTask(root.id, task.id, "unknown");
+			expect(unknown).toMatchObject({ branch, canRetry: true, canSetBranch: false });
+			expect(() => retry(root.id, task.id, "replacement")).toThrow();
+			expect((await checkouts()).map(({ locked, branch }) => ({ locked, branch }))).toEqual([
+				{ locked: true, branch },
+			]);
+		} finally {
+			db.run(sql`DROP TRIGGER reject_queued_workflow_child`);
+		}
+		expect(retry(root.id, task.id).status).toBe("queued");
+		expect(retry(root.id, task.id).status).toBe("queued");
+		wakeWorkflowWorktreeQueue();
+		const completed = await waitForTask(root.id, task.id, "succeeded");
+		expect(retry(root.id, task.id).createdId).toBe(completed.createdId);
+		expect(modelCalls).toBe(1);
+		expect(additions).toHaveLength(2);
+		expect(additions[1]).toEqual(additions[0]);
+		expect((await checkouts()).map(({ locked, branch }) => ({ locked, branch }))).toEqual([
+			{ locked: false, branch },
+		]);
+	}, 25_000);
+
+	test("Git 回执已完成但任务未更新时，只恢复结果；禁止自动恢复时不启动遗留请求", async () => {
+		const root = await createWorkflow({ cwd: repoPath, requestId: generateId() }, actor, signal());
+		const task = enqueue(root.id, proposal(root.id));
+		const committed = Promise.withResolvers<string>();
+		startWorkflowWorktreeQueue(true, {
+			suggest: async () => ({ branch: "nf/recover-result-1234567890" }),
+			create: async (...args) => {
+				const result = await addWorkflowWorktree(...args);
+				stopWorkflowWorktreeQueue();
+				committed.resolve(result.createdId);
+				return result;
+			},
+		});
+		const childId = await committed.promise;
+		await drainCommunicationWork();
+		expect(readWorkflowWorktreeTask(root.id, task.id, actor).status).toBe("creating");
+		const legacy = enqueueWorkflowWorktreeTask(
+			root.id,
+			proposal(root.id),
+			actor,
+			"previous-process",
+		);
+		let restartedCalls = 0;
+		startWorkflowWorktreeQueue(false, {
+			suggest: async () => {
+				restartedCalls++;
+				return { branch: "unexpected" };
+			},
+		});
+		expect((await waitForTask(root.id, task.id, "succeeded")).createdId).toBe(childId);
+		expect(await waitForTask(root.id, legacy.id, "failed")).toMatchObject({
+			failure: "interrupted",
+			canRetry: true,
+		});
+		expect(restartedCalls).toBe(0);
+		expect(await checkouts()).toHaveLength(1);
+	}, 25_000);
+
+	test("截断使任务失败而不改 Git，手填分支仍沿用原来的设置", async () => {
+		const root = await createWorkflow({ cwd: repoPath, requestId: generateId() }, actor, signal());
+		const task = enqueue(root.id, proposal(root.id, { title: "保留原标题", inheritConfig: [] }));
+		startWorkflowWorktreeQueue(true, {
+			suggest: async () => {
+				throw new WorktreeBranchNameError("truncated");
+			},
+		});
+		expect(await waitForTask(root.id, task.id, "failed")).toMatchObject({
+			failure: "naming_truncated",
+			canRetry: true,
+			canSetBranch: true,
+		});
+		expect(await checkouts()).toHaveLength(0);
+		const branch = "custom/recover-name";
+		expect(retry(root.id, task.id, branch)).toMatchObject({ status: "queued", branch });
+		wakeWorkflowWorktreeQueue();
+		const done = await waitForTask(root.id, task.id, "succeeded");
+		expect(
+			readWorkflowGraph(root.id, actor).nodes.find(({ id }) => id === done.createdId),
+		).toMatchObject({ branch, title: "保留原标题" });
 	}, 25_000);
 });
 test("个人子工作树排序置顶、预设范围和职责版本相互独立", async () => {

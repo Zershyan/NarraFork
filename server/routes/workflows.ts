@@ -14,6 +14,8 @@ import {
 	workflowOperationSchema,
 	workflowPresetSchema,
 	workflowWorktreeSchema,
+	workflowWorktreeTaskRetrySchema,
+	workflowWorktreeTaskSchema,
 } from "../lib/validators/workflows";
 import {
 	changeWorkflowNavigation,
@@ -37,6 +39,16 @@ import {
 	saveWorkflowPreset,
 } from "../services/workflow-settings";
 import { changeWorkflowSummary, readWorkflowSummary } from "../services/workflow-summary";
+import {
+	wakeWorkflowWorktreeQueue,
+	workflowWorktreeQueueEpoch,
+} from "../services/workflow-worktree-task-queue";
+import {
+	enqueueWorkflowWorktreeTask,
+	listWorkflowWorktreeTasks,
+	readWorkflowWorktreeTask,
+	retryWorkflowWorktreeTask,
+} from "../services/workflow-worktree-tasks";
 
 export const workflowRoutes = new Hono();
 workflowRoutes.use("*", bodyLimit({ maxSize: 24 * 1024 }));
@@ -139,6 +151,46 @@ workflowRoutes.post("/:id/worktrees", async (c) => {
 	);
 });
 
+workflowRoutes.post("/:id/worktree-tasks", async (c) => {
+	const input = await parseBody(c, workflowWorktreeTaskSchema);
+	const task = enqueueWorkflowWorktreeTask(
+		c.req.param("id"),
+		input,
+		narratorPrincipalOf(c),
+		workflowWorktreeQueueEpoch(),
+	);
+	wakeWorkflowWorktreeQueue();
+	return c.json({ task }, 202);
+});
+
+workflowRoutes.get("/:id/worktree-tasks", (c) =>
+	c.json({
+		tasks: listWorkflowWorktreeTasks(c.req.param("id"), narratorPrincipalOf(c)),
+	}),
+);
+
+workflowRoutes.get("/:id/worktree-tasks/:taskId", (c) =>
+	c.json({
+		task: readWorkflowWorktreeTask(
+			c.req.param("id"),
+			c.req.param("taskId"),
+			narratorPrincipalOf(c),
+		),
+	}),
+);
+
+workflowRoutes.post("/:id/worktree-tasks/:taskId/retry", async (c) => {
+	const { branch } = await parseBody(c, workflowWorktreeTaskRetrySchema);
+	const task = retryWorkflowWorktreeTask(
+		c.req.param("id"),
+		c.req.param("taskId"),
+		narratorPrincipalOf(c),
+		workflowWorktreeQueueEpoch(),
+		branch,
+	);
+	wakeWorkflowWorktreeQueue();
+	return c.json({ task }, 202);
+});
 workflowRoutes.get("/:id/worktrees/:childId/summary", (c) =>
 	c.json({
 		summary: readWorkflowSummary(c.req.param("id"), c.req.param("childId"), narratorPrincipalOf(c)),

@@ -29,6 +29,8 @@
 	"WORKFLOW_UNSUPPORTED": "当前执行器或后端不支持工作流。",
 	"WORKFLOW_WORKTREE_DIRTY": "已归档的工作树还有本地文件或改动，不能删除。",
 	"WORKFLOW_WORKTREE_EXISTS": "该本地分支已存在，或指定路径已被目录或工作树占用。",
+	"WORKFLOW_WORKTREE_QUEUE_FULL": "工作树队列已满，请查看现有任务并稍后重试。",
+	"WORKFLOW_WORKTREE_TASK_NOT_RETRYABLE": "该任务不能按此设置重试，请刷新后查看当前状态。",
 	"WORKFLOW_WORKTREE_TITLE_NOT_APPLIED": "此工作树已有关联会话，标题与请求不同。可以在流图中重命名。",
 	"tokendanceRechargeTitle": "TokenDance 充值",
 	"tokendanceRechargeBackendNotReady": "当前后端尚不支持安全支付订单，请联系管理员更新；未创建任何订单。",
