@@ -53,6 +53,7 @@ import {
 	TextareaOptimizeControls,
 	textareaOptimizeControlsWidth,
 } from "../../components/narrator/composer/TextareaOptimizeControls";
+import { WorkflowGlobalPresets } from "../../components/narrator/workflow/WorkflowGlobalPresets";
 import { ProjectSkillsManager } from "../../components/project/ProjectSkillsManager";
 import { SkillLinkModal } from "../../components/project/SkillLinkModal";
 import { useCurrentUser } from "../../hooks/useAuth";
@@ -216,6 +217,7 @@ function RoutinesPage() {
 					<Tabs.Tab value="global-prompt">{t("tabGlobalPrompt")}</Tabs.Tab>
 					<Tabs.Tab value="default-system-prompt">{t("tabDefaultSystemPrompt")}</Tabs.Tab>
 					<Tabs.Tab value="prompt-library">{t("tabPromptLibrary")}</Tabs.Tab>
+					<Tabs.Tab value="workflow-presets">{t("tabWorkflowPresets")}</Tabs.Tab>
 					<Tabs.Tab value="mcp-tools">{t("tabMcpTools")}</Tabs.Tab>
 					<Tabs.Tab value="hooks">{t("tabHooks")}</Tabs.Tab>
 				</Tabs.List>
@@ -240,6 +242,9 @@ function RoutinesPage() {
 				</Tabs.Panel>
 				<Tabs.Panel value="prompt-library">
 					<PromptLibraryTab />
+				</Tabs.Panel>
+				<Tabs.Panel value="workflow-presets">
+					<WorkflowGlobalPresets />
 				</Tabs.Panel>
 				<Tabs.Panel value="global-prompt">
 					<GlobalPromptTab />

@@ -20,6 +20,7 @@ import {
 	users,
 	workflowContextSummaries,
 	workflowMembers,
+	workflowPresets,
 	workflowWorktreeTasks,
 } from "../db/schema";
 import * as agent from "../lib/agent";
@@ -151,6 +152,35 @@ afterEach(async () => {
 	await drainCommunicationWork();
 	if (parent) await rm(parent, { recursive: true, force: true });
 });
+
+function workflowApiAs(principal = actor) {
+	const app = new Hono();
+	app.use("*", async (c, next) => {
+		c.set("user", {
+			sub: principal.userId,
+			role: principal.isAdmin ? "admin" : "user",
+			iat: 0,
+			exp: 0,
+		});
+		await next();
+	});
+	app.onError((error, c) => {
+		if (!(error instanceof AppError)) throw error;
+		return c.json({ code: error.code }, error.statusCode as ContentfulStatusCode);
+	});
+	app.route("/", workflowRoutes);
+	return app;
+}
+
+function patchPresetAs(principal: typeof actor, path = "/presets/global") {
+	const app = workflowApiAs(principal);
+	return (id: string, body: unknown) =>
+		app.request(`${path}/${id}`, {
+			method: "PATCH",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify(body),
+		});
+}
 
 const summaryState = (rootId: string, childId: string) =>
 	readWorkflowSummary(rootId, childId, actor);
@@ -1396,16 +1426,7 @@ describe("后台工作树创建", () => {
 	test("HTTP 先返回 202，断开后仍按项目规范完成，同一提交只命名和创建一次", async () => {
 		await git(repoPath, "branch", "feat/queued-worktree");
 		const root = await createWorkflow({ cwd: repoPath, requestId: generateId() }, actor, signal());
-		const app = new Hono();
-		app.use("*", async (c, next) => {
-			c.set("user", { sub: actor.userId, role: "user", iat: 0, exp: 0 });
-			await next();
-		});
-		app.onError((error, c) => {
-			if (!(error instanceof AppError)) throw error;
-			return c.json({ code: error.code }, error.statusCode as ContentfulStatusCode);
-		});
-		app.route("/", workflowRoutes);
+		const app = workflowApiAs();
 		const model = Promise.withResolvers<string>();
 		let modelCalls = 0;
 		startWorkflowWorktreeQueue(true, {
@@ -1733,31 +1754,11 @@ test("HTTP 只原地编辑自己的全局职责预设，拒绝重名、过期和
 		duties: [old],
 	});
 
-	const patchAs = (principal: typeof actor) => {
-		const app = new Hono();
-		app.use("*", async (c, forward) => {
-			c.set("user", {
-				sub: principal.userId,
-				role: principal.isAdmin ? "admin" : "user",
-				iat: 0,
-				exp: 0,
-			});
-			await forward();
-		});
-		app.onError((error, c) => {
-			if (!(error instanceof AppError)) throw error;
-			return c.json({ code: error.code }, error.statusCode as ContentfulStatusCode);
-		});
-		app.route("/", workflowRoutes);
-		return (id: string, body: unknown) =>
-			app.request(`/${root.id}/presets/${id}`, {
-				method: "PATCH",
-				headers: { "Content-Type": "application/json" },
-				body: JSON.stringify(body),
-			});
-	};
+	const patchAs = (principal: typeof actor) => patchPresetAs(principal, `/${root.id}/presets`);
 	const patch = patchAs(actor);
 	const input = { ...next, expected: old };
+	const withoutRootAccess = patchPresetAs(actor, `/${generateId()}/presets`);
+	expect((await withoutRootAccess(preset.id, input)).status).toBe(404);
 	for (const [asUser, id] of [
 		[patchAs(admin), preset.id],
 		[patch, others.id],
@@ -1785,4 +1786,108 @@ test("HTTP 只原地编辑自己的全局职责预设，拒绝重名、过期和
 	);
 	expect(readWorkflowPresets(root.id, actor)).toHaveLength(4);
 	expect(readWorkflowDuties(root.id, root.id, actor)).toEqual(duties);
+}, 20_000);
+
+test("套路无需工作流就能读取和原地修改三类全局预设，重试幂等且拒绝覆盖新值", async () => {
+	const app = workflowApiAs();
+	const list = async () => {
+		const response = await app.request("/presets/global");
+		expect(response.status).toBe(200);
+		return response.json();
+	};
+	expect(await list()).toEqual({ presets: [] });
+	const patch = patchPresetAs(actor);
+	const cases = [
+		{
+			kind: "condition",
+			value: { kind: "sessionEnded" },
+			next: { kind: "custom", text: "测试通过时" },
+		},
+		{
+			kind: "content",
+			value: { kind: "custom", text: "简要摘要" },
+			next: { kind: "conclusionToTrigger" },
+		},
+		{ kind: "duty", value: "复核", next: "核对测试覆盖" },
+	] as const;
+	const updated = [];
+	for (const { kind, value, next } of cases) {
+		const id = generateId();
+		const expected = { name: "原预设", value };
+		db.insert(workflowPresets)
+			.values({ id, userId: actor.userId, kind, ...expected, nameKey: expected.name })
+			.run();
+		const change = { kind, name: "新版", value: next, expected };
+		const result = { id, kind, name: change.name, scope: "global", value: next };
+		for (let i = 0; i < 2; i++) {
+			const response = await patch(id, change);
+			expect(response.status).toBe(200);
+			expect(await response.json()).toEqual(result);
+		}
+		const stale = await patch(id, {
+			...change,
+			name: "过期更新",
+			expected: { name: change.name, value },
+		});
+		expect(stale.status).toBe(409);
+		expect(await stale.json()).toEqual({ code: "WORKFLOW_PRESET_CHANGED" });
+		updated.push(result);
+	}
+	expect(await list()).toEqual({
+		presets: updated.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)),
+	});
+});
+
+test("套路只管理自己的全局预设，不改类别、当前工作流预设或他人内容", async () => {
+	const root = await createWorkflow({ cwd: repoPath, requestId: generateId() }, actor, signal());
+	const admin = { userId: generateId(), isAdmin: true };
+	db.insert(users)
+		.values({
+			id: admin.userId,
+			username: admin.userId,
+			role: "admin",
+			passwordHash: "fixture",
+			createdAt: new Date().toISOString(),
+		})
+		.run();
+	const base = { kind: "condition", name: "转交", value: { kind: "userRequested" } } as const;
+	const own = saveWorkflowPreset(root.id, actor, { ...base, scope: "global" });
+	const other = saveWorkflowPreset(root.id, admin, { ...base, scope: "global" });
+	const local = saveWorkflowPreset(root.id, actor, { ...base, scope: "workflow" });
+	const duplicate = saveWorkflowPreset(root.id, actor, { ...base, name: "QA", scope: "global" });
+	const patch = patchPresetAs(actor);
+	const input = {
+		...base,
+		value: { kind: "sessionEnded" },
+		expected: { name: base.name, value: base.value },
+	};
+	expect((await patchPresetAs(admin)(own.id, input)).status).toBe(404);
+	for (const id of [local.id, other.id]) expect((await patch(id, input)).status).toBe(404);
+	const wrongKind = await patch(own.id, {
+		kind: "duty",
+		name: "职责",
+		value: "检查",
+		expected: { name: base.name, value: "旧" },
+	});
+	expect(wrongKind.status).toBe(404);
+	for (const invalid of [
+		{ ...input, scope: "global" },
+		{ ...input, name: " " },
+		{ ...input, name: "换\n行" },
+		{ ...input, userId: admin.userId },
+		{ ...input, value: { kind: "conclusionToTrigger" } },
+		{ ...input, expected: { name: base.name, value: { kind: "conclusion" } } },
+		{ ...input, value: { kind: "custom", text: "测".repeat(700) } },
+	])
+		expect((await patch(own.id, invalid)).status).toBe(400);
+	const collision = await patch(own.id, { ...input, name: "ｑａ" });
+	expect(collision.status).toBe(409);
+	expect(await collision.json()).toEqual({ code: "WORKFLOW_PRESET_EXISTS" });
+	expect(await (await workflowApiAs().request("/presets/global")).json()).toEqual({
+		presets: [duplicate, own],
+	});
+	expect((await patch(own.id, input)).status).toBe(200);
+	expect(readWorkflowPresets(root.id, actor)).toEqual(
+		expect.arrayContaining([local, { ...own, value: input.value }]),
+	);
 }, 20_000);

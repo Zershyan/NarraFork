@@ -51,6 +51,17 @@ export const workflowPresetSchema = z.discriminatedUnion("kind", [
 	z.strictObject({ kind: z.literal("duty"), scope, name: presetName, value: ruleText }),
 ]);
 
+function presetUpdate<K extends string, V extends z.ZodType>(kind: K, value: V) {
+	const fields = z.strictObject({ name: presetName, value });
+	return fields.extend({ kind: z.literal(kind), expected: fields });
+}
+
+export const workflowGlobalPresetUpdateSchema = z.discriminatedUnion("kind", [
+	presetUpdate("condition", condition),
+	presetUpdate("content", content),
+	presetUpdate("duty", ruleText),
+]);
+
 const ordering = { expectedRevision: revision, childId: id };
 export const workflowNavigationMutationSchema = z.discriminatedUnion("kind", [
 	z.strictObject({ kind: z.literal("pin"), ...ordering, pinned: z.boolean() }),

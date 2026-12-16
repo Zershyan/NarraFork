@@ -9,6 +9,7 @@ import {
 	workflowDirectorySchema,
 	workflowDutiesSchema,
 	workflowDutyPresetUpdateSchema,
+	workflowGlobalPresetUpdateSchema,
 	workflowGraphMutationSchema,
 	workflowNavigationMutationSchema,
 	workflowNavigationSchema,
@@ -39,6 +40,7 @@ import {
 	readWorkflowPresets,
 	saveWorkflowPreset,
 	updateGlobalDutyPreset,
+	updateGlobalWorkflowPreset,
 } from "../services/workflow-settings";
 import { changeWorkflowSummary, readWorkflowSummary } from "../services/workflow-summary";
 import {
@@ -86,6 +88,17 @@ workflowRoutes.post("/navigation", async (c) => {
 workflowRoutes.post("/", async (c) => {
 	const input = await parseBody(c, workflowCreateSchema);
 	return c.json(await createWorkflow(input, narratorPrincipalOf(c), c.req.raw.signal), 201);
+});
+
+workflowRoutes.get("/presets/global", (c) =>
+	c.json({ presets: readWorkflowPresets(null, narratorPrincipalOf(c)) }),
+);
+
+workflowRoutes.patch("/presets/global/:presetId", async (c) => {
+	const input = await parseBody(c, workflowGlobalPresetUpdateSchema);
+	return c.json(
+		updateGlobalWorkflowPreset(null, c.req.param("presetId"), narratorPrincipalOf(c), input),
+	);
 });
 
 workflowRoutes.get("/:id", async (c) => {

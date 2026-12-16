@@ -343,6 +343,7 @@
 	"hookFieldAttentionDetail": "Extra context (e.g. the user's decision \"allow\" / \"deny\" for a resolved permission)",
 	"hookFieldBackgroundWorkActive": "Present (true) only for done while background work that wakes the narrator on completion is still running (background bash tasks / subagents; never transfers or services); IM/sound/browser notifications suppress themselves, hooks decide",
 	"tabPromptLibrary": "Prompt library",
+	"tabWorkflowPresets": "Workflow presets",
 	"promptLibraryDesc": "Reusable prompts. Insert or replace from here while editing a project prompt; the text is copied, so deleting an entry never changes existing files.",
 	"createPrompt": "New prompt",
 	"editPrompt": "Edit prompt",

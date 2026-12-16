@@ -4,8 +4,8 @@ import type {
 	WorkflowCreateResult,
 	WorkflowDirectoryState,
 	WorkflowDuty,
-	WorkflowDutyPresetUpdate,
 	WorkflowDutySettings,
+	WorkflowGlobalPresetUpdate,
 	WorkflowGraph,
 	WorkflowGraphMutation,
 	WorkflowNavigationMutation,
@@ -21,6 +21,8 @@ import type {
 import { request } from "./client";
 
 const rootPath = (rootId: string) => `/workflows/${encodeURIComponent(rootId)}`;
+const globalPresetsPath = "/workflows/presets/global";
+const presetTimeoutMs = 15_000;
 const summaryPath = (rootId: string, childId: string) =>
 	`${rootPath(rootId)}/worktrees/${encodeURIComponent(childId)}/summary`;
 const taskPath = (rootId: string) => `${rootPath(rootId)}/worktree-tasks`;
@@ -97,20 +99,24 @@ export const workflowsApi = {
 			method: "PATCH",
 			body: JSON.stringify(input),
 		}),
-	presets: (rootId: string, signal: AbortSignal) =>
-		request<{ presets: WorkflowPreset[] }>(`${rootPath(rootId)}/presets`, {
-			signal,
-			maxResponseBytes: 2 * 1024 * 1024,
-		}),
+	presets: (rootId: string | null, signal: AbortSignal) =>
+		request<{ presets: WorkflowPreset[] }>(
+			rootId === null ? globalPresetsPath : `${rootPath(rootId)}/presets`,
+			{
+				signal: AbortSignal.any([signal, AbortSignal.timeout(presetTimeoutMs)]),
+				maxResponseBytes: 2 * 1024 * 1024,
+			},
+		),
 	savePreset: (rootId: string, input: WorkflowPresetInput) =>
 		request<WorkflowPreset>(`${rootPath(rootId)}/presets`, {
 			method: "POST",
 			body: JSON.stringify(input),
 		}),
-	updateGlobalDutyPreset: (rootId: string, presetId: string, input: WorkflowDutyPresetUpdate) =>
-		request<WorkflowPreset>(`${rootPath(rootId)}/presets/${encodeURIComponent(presetId)}`, {
+	updateGlobalPreset: (presetId: string, input: WorkflowGlobalPresetUpdate) =>
+		request<WorkflowPreset>(`${globalPresetsPath}/${encodeURIComponent(presetId)}`, {
 			method: "PATCH",
 			body: JSON.stringify(input),
+			signal: AbortSignal.timeout(presetTimeoutMs),
 			maxResponseBytes: 16 * 1024,
 		}),
 	duties: (rootId: string, memberId: string, signal: AbortSignal) =>

@@ -343,6 +343,7 @@
 	"hookFieldAttentionDetail": "附加上下文（如权限解除时用户的决定 \"allow\" / \"deny\"）",
 	"hookFieldBackgroundWorkActive": "仅在 done 且仍有会在完成时唤醒叙述者的后台任务（后台 bash 任务/子代理，不含传输与服务）运行时为 true；IM/通知音/浏览器通知会自行抑制，由 hook 接收方决定如何处理",
 	"tabPromptLibrary": "提示词库",
+	"tabWorkflowPresets": "工作流预设",
 	"promptLibraryDesc": "存放可复用的提示词。编辑项目提示词时可从这里插入或整段替换；写入的是文本副本，删除条目不会改动已有文件。",
 	"createPrompt": "新建提示词",
 	"editPrompt": "编辑提示词",

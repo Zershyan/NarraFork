@@ -1,9 +1,10 @@
 import { Button, Group, Popover, Stack, Text, TextInput } from "@mantine/core";
 import {
 	WORKFLOW_LIMITS,
-	type WorkflowDutyPresetUpdate,
+	type WorkflowGlobalPresetUpdate,
 	type WorkflowPreset,
 	type WorkflowPresetInput,
+	type WorkflowPresetValue,
 } from "@shared/workflow";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { TFunction } from "i18next";
@@ -38,7 +39,7 @@ function useWorkflowPresetMutation<T>(
 	});
 }
 
-export function useWorkflowPresets(rootId: string, scope: RecentTabsScope) {
+export function useWorkflowPresetList(rootId: string | null, scope: RecentTabsScope) {
 	const query = useQuery({
 		queryKey: [...workflowPresetsKey(scope), rootId],
 		queryFn: async ({ signal }) => {
@@ -50,26 +51,26 @@ export function useWorkflowPresets(rootId: string, scope: RecentTabsScope) {
 		retry: false,
 		staleTime: 10_000,
 	});
+	return { ...query, presets: query.data?.presets ?? [] };
+}
+
+export function useWorkflowPresets(rootId: string, scope: RecentTabsScope) {
+	const list = useWorkflowPresetList(rootId, scope);
 	const save = useWorkflowPresetMutation(scope, (input: WorkflowPresetInput) =>
 		workflowsApi.savePreset(rootId, input),
 	);
-	return { ...query, presets: query.data?.presets ?? [], save };
+	return { ...list, save };
 }
 
-export function useUpdateGlobalDutyPreset(rootId: string, scope: RecentTabsScope) {
+export function useUpdateGlobalPreset(scope: RecentTabsScope) {
 	return useWorkflowPresetMutation(
 		scope,
-		({ presetId, input }: { presetId: string; input: WorkflowDutyPresetUpdate }) =>
-			workflowsApi.updateGlobalDutyPreset(rootId, presetId, input),
+		({ presetId, input }: { presetId: string; input: WorkflowGlobalPresetUpdate }) =>
+			workflowsApi.updateGlobalPreset(presetId, input),
 	);
 }
 
 export type WorkflowPresetLibrary = ReturnType<typeof useWorkflowPresets>;
-
-type PresetDraft =
-	| { kind: "condition"; value: Extract<WorkflowPreset, { kind: "condition" }>["value"] }
-	| { kind: "content"; value: Extract<WorkflowPreset, { kind: "content" }>["value"] }
-	| { kind: "duty"; value: string };
 
 export function workflowPresetGroups(items: WorkflowPreset[], t: TFunction<"narrators">) {
 	return (["workflow", "global"] as const).flatMap((scope) => {
@@ -87,7 +88,7 @@ export function WorkflowPresetSave({
 	disabled,
 }: {
 	library: WorkflowPresetLibrary;
-	draft?: PresetDraft;
+	draft?: WorkflowPresetValue;
 	nameHint?: string;
 	disabled: boolean;
 }) {

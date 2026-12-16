@@ -11,30 +11,22 @@ import {
 	Select,
 	Stack,
 	Text,
-	Textarea,
-	TextInput,
 } from "@mantine/core";
-import {
-	WORKFLOW_LIMITS,
-	type WorkflowDuty,
-	type WorkflowDutySettings,
-	type WorkflowPreset,
-} from "@shared/workflow";
+import { WORKFLOW_LIMITS, type WorkflowDuty, type WorkflowDutySettings } from "@shared/workflow";
 import { IconPencil, IconTrash } from "@tabler/icons-react";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { type ReactNode, useState } from "react";
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { workflowsApi } from "../../../lib/api/workflows";
 import { describeApiError } from "../../../lib/api-error";
 import { type RecentTabsScope, requireRecentTabsScope } from "../../../lib/recent-tabs-owner";
 import { newWorkflowRequestId } from "../../../lib/workflow-ui";
+import { WorkflowGlobalPresetButton } from "./WorkflowGlobalPresets";
+import { WorkflowPresetForm } from "./WorkflowPresetForm";
 import {
-	useUpdateGlobalDutyPreset,
 	useWorkflowPresets,
 	validWorkflowName,
 	validWorkflowText,
-	type WorkflowPresetLibrary,
-	WorkflowPresetSave,
 	workflowPresetGroups,
 } from "./WorkflowPresets";
 
@@ -76,7 +68,6 @@ export function WorkflowDutyList({
 	const presets = library.presets.filter((preset) => preset.kind === "duty");
 	const full = duties.length >= WORKFLOW_LIMITS.duties;
 	const [editor, setEditor] = useState<{ initial?: WorkflowDutyDraft } | null>(null);
-	const [editingGlobalPresets, setEditingGlobalPresets] = useState(false);
 	const closeEditor = () => setEditor(null);
 	const saveDuty = (duty: WorkflowDuty) => {
 		if (!editor || disabled) return;
@@ -111,14 +102,12 @@ export function WorkflowDutyList({
 							}}
 						/>
 						{showGlobalPresetsEditor && (
-							<Button
-								type="button"
-								variant="default"
+							<WorkflowGlobalPresetButton
+								group="duty"
+								scope={scope}
+								library={library}
 								disabled={disabled}
-								onClick={() => setEditingGlobalPresets(true)}
-							>
-								{t("workflow.duties.editGlobalPresets")}
-							</Button>
+							/>
 						)}
 					</Group>
 					{library.isError && (
@@ -197,7 +186,7 @@ export function WorkflowDutyList({
 				centered
 			>
 				{editor && (
-					<DutyEntryForm
+					<WorkflowPresetForm
 						initial={editor.initial}
 						library={library}
 						disabled={disabled}
@@ -206,207 +195,7 @@ export function WorkflowDutyList({
 					/>
 				)}
 			</Modal>
-			{showGlobalPresetsEditor && (
-				<GlobalDutyPresetDialog
-					opened={editingGlobalPresets}
-					rootId={rootId}
-					scope={scope}
-					library={library}
-					onClose={() => setEditingGlobalPresets(false)}
-				/>
-			)}
 		</>
-	);
-}
-
-function DutyEntryForm({
-	initial,
-	library,
-	disabled,
-	feedback,
-	onSave,
-	onClose,
-}: {
-	initial?: WorkflowDuty;
-	library?: WorkflowPresetLibrary;
-	disabled: boolean;
-	feedback?: ReactNode;
-	onSave: (duty: WorkflowDuty) => void;
-	onClose: () => void;
-}) {
-	const { t } = useTranslation("narrators");
-	const [name, setName] = useState(initial?.name ?? "");
-	const [text, setText] = useState(initial?.text ?? "");
-	const validText = validWorkflowText(text);
-	return (
-		<Stack gap="sm">
-			<TextInput
-				label={t("workflow.duties.name")}
-				value={name}
-				maxLength={WORKFLOW_LIMITS.typeName}
-				onChange={(event) => setName(event.currentTarget.value)}
-				disabled={disabled}
-				data-autofocus
-				required
-			/>
-			<Textarea
-				label={t("workflow.duties.text")}
-				value={text}
-				maxLength={WORKFLOW_LIMITS.ruleTextBytes}
-				autosize
-				minRows={3}
-				maxRows={8}
-				error={text.trim() && !validText ? t("workflow.presets.textLimit") : undefined}
-				onChange={(event) => setText(event.currentTarget.value)}
-				disabled={disabled}
-				required
-			/>
-			{library && (
-				<WorkflowPresetSave
-					library={library}
-					nameHint={name}
-					disabled={disabled}
-					draft={validText ? { kind: "duty", value: text.trim() } : undefined}
-				/>
-			)}
-			{feedback}
-			<Group justify="flex-end">
-				<Button type="button" variant="default" onClick={onClose} disabled={disabled}>
-					{t("common:cancel")}
-				</Button>
-				<Button
-					type="button"
-					disabled={disabled || !validWorkflowName(name) || !validText}
-					onClick={() => onSave({ name: name.trim(), text: text.trim() })}
-				>
-					{initial ? t("common:save") : t("workflow.duties.confirmAdd")}
-				</Button>
-			</Group>
-		</Stack>
-	);
-}
-
-type GlobalDutyOption = { id: string; original: WorkflowDuty };
-
-const globalDutyOptions = (presets: readonly WorkflowPreset[]): GlobalDutyOption[] =>
-	presets.flatMap((preset) =>
-		preset.scope === "global" && preset.kind === "duty"
-			? [{ id: preset.id, original: { name: preset.name, text: preset.value } }]
-			: [],
-	);
-
-function GlobalDutyPresetDialog({
-	opened,
-	rootId,
-	scope,
-	library,
-	onClose,
-}: {
-	opened: boolean;
-	rootId: string;
-	scope: RecentTabsScope;
-	library: WorkflowPresetLibrary;
-	onClose: () => void;
-}) {
-	const { t } = useTranslation("narrators");
-	const update = useUpdateGlobalDutyPreset(rootId, scope);
-	const [editing, setEditing] = useState<(GlobalDutyOption & { version: number }) | null>(null);
-	const options = globalDutyOptions(library.presets);
-	const error = update.isError ? describeApiError(update.error, t) : null;
-	const disabled = update.isPending || library.isFetching;
-	const select = (option: GlobalDutyOption | undefined) => {
-		update.reset();
-		setEditing((current) => (option ? { ...option, version: (current?.version ?? 0) + 1 } : null));
-	};
-	const close = () => {
-		select(undefined);
-		onClose();
-	};
-	const reload = async () => {
-		update.reset();
-		const result = await library.refetch();
-		if (!result.isSuccess || !editing) return;
-		const option = globalDutyOptions(result.data.presets).find(({ id }) => id === editing.id);
-		setEditing((current) => {
-			if (current !== editing) return current;
-			return option ? { ...option, version: editing.version + 1 } : null;
-		});
-	};
-
-	return (
-		<Modal
-			opened={opened}
-			stackId="workflow-global-duty-presets"
-			title={t("workflow.duties.editGlobalPresets")}
-			onClose={() => !update.isPending && close()}
-			centered
-		>
-			<Stack gap="sm">
-				<Text size="sm" c="dimmed">
-					{t("workflow.duties.globalPresetHint")}
-				</Text>
-				{library.isPending && <Loader size="sm" />}
-				{library.isError && (
-					<Alert color="red" role="alert">
-						{describeApiError(library.error, t).message}
-						<Button
-							variant="subtle"
-							size="compact-xs"
-							loading={library.isFetching}
-							onClick={() => void reload()}
-						>
-							{t("workflow.presets.retry")}
-						</Button>
-					</Alert>
-				)}
-				{options.length > 0 ? (
-					<Select
-						label={t("workflow.duties.globalPreset")}
-						placeholder={t("workflow.presets.choose")}
-						data={options.map(({ id, original }) => ({ value: id, label: original.name }))}
-						value={editing?.id ?? null}
-						onChange={(id) => select(options.find((option) => option.id === id))}
-						disabled={disabled}
-						searchable
-						comboboxProps={{ withinPortal: false }}
-						data-autofocus
-					/>
-				) : (
-					library.isSuccess && <Text size="sm">{t("workflow.duties.globalPresetsEmpty")}</Text>
-				)}
-				{editing && (
-					<DutyEntryForm
-						key={editing.version}
-						initial={editing.original}
-						disabled={disabled}
-						onClose={close}
-						onSave={(duty) =>
-							update.mutate(
-								{ presetId: editing.id, input: { ...duty, expected: editing.original } },
-								{ onSuccess: close },
-							)
-						}
-						feedback={
-							error && (
-								<Alert color="red" role="alert">
-									{error.message}
-									{error.code === "WORKFLOW_PRESET_CHANGED" && (
-										<Button
-											variant="subtle"
-											size="compact-xs"
-											loading={library.isFetching}
-											onClick={() => void reload()}
-										>
-											{t("workflow.duties.reloadPreset")}
-										</Button>
-									)}
-								</Alert>
-							)
-						}
-					/>
-				)}
-			</Stack>
-		</Modal>
 	);
 }
 

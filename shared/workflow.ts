@@ -140,7 +140,7 @@ export type WorkflowDuty = { name: string; text: string };
 export type WorkflowDutySettings = { revision: number; duties: WorkflowDuty[] };
 export type WorkflowDutyPresetUpdate = WorkflowDuty & { expected: WorkflowDuty };
 export type WorkflowPresetScope = "workflow" | "global";
-type WorkflowPresetValue =
+export type WorkflowPresetValue =
 	| { kind: "condition"; value: WorkflowSendCondition }
 	| { kind: "content"; value: WorkflowSendContent }
 	| { kind: "duty"; value: string };
@@ -149,6 +149,18 @@ export type WorkflowPresetInput = WorkflowPresetValue & {
 	scope: WorkflowPresetScope;
 };
 export type WorkflowPreset = WorkflowPresetInput & { id: string };
+export type WorkflowGlobalPresetUpdate = {
+	[K in WorkflowPreset["kind"]]: Extract<WorkflowPresetValue, { kind: K }> & {
+		name: string;
+		expected: Pick<Extract<WorkflowPreset, { kind: K }>, "name" | "value">;
+	};
+}[WorkflowPreset["kind"]];
+
+export function sameWorkflowPresetValue(a: WorkflowPreset["value"], b: WorkflowPreset["value"]) {
+	if (typeof a === "string" || typeof b === "string") return a === b;
+	return a.kind === b.kind && (a.kind !== "custom" || (b.kind === "custom" && a.text === b.text));
+}
+
 export type WorkflowDispatchEvent = "reply" | "beforeContinuation" | "sessionEnded" | "gitPushed";
 
 export type WorkflowDirectoryState =

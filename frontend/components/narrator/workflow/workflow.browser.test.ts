@@ -3,11 +3,12 @@ import { existsSync } from "node:fs";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+	sameWorkflowPresetValue,
 	WORKFLOW_LIMITS,
 	type WorkflowBranchOptions,
 	type WorkflowCreateInput,
-	type WorkflowDutyPresetUpdate,
 	type WorkflowDutySettings,
+	type WorkflowGlobalPresetUpdate,
 	type WorkflowGraph,
 	type WorkflowGraphMutation,
 	type WorkflowNavigationMutation,
@@ -104,6 +105,7 @@ let current: WorkflowGraph;
 let summary: WorkflowSummaryState | null;
 let failRename: boolean;
 let failBranches: boolean;
+let failGlobalPresets: boolean;
 let worktreeTasks: Map<string, WorkflowWorktreeTask>;
 let interruptEnqueue: boolean;
 let interruptAttachment: boolean;
@@ -164,7 +166,7 @@ beforeAll(async () => {
 					? undefined
 					: new Response(null, { status: 400 });
 			}
-			if (pathname.startsWith("/narrators/"))
+			if (pathname.startsWith("/narrators/") || pathname === "/routines")
 				return new Response(
 					`<!doctype html><html><head><base href="/">${css.map((path) => `<link rel="stylesheet" href="${path}">`).join("")}<style>.fixture-shell{display:grid;grid-template-columns:185px minmax(0,1fr)}.fixture-main{padding:var(--mantine-spacing-md)}html{--app-shell-content-size:100vh}[data-workflow-view]{height:100vh !important}</style></head><body><div id="root"></div><script type="module" src="${script}"></script></body></html>`,
 					{ headers: { "content-type": "text/html" } },
@@ -300,15 +302,23 @@ beforeAll(async () => {
 					summary = { status: "running", failure: null, canRetry: false, canSkip: true };
 					return Response.json({ ...current, createdId: "derived" });
 				}
-				const presetId = pathname.match(/\/presets\/([^/]+)$/u)?.[1];
+				if (pathname === "/api/workflows/presets/global" && request.method === "GET") {
+					return failGlobalPresets
+						? Response.json({ error: "Presets unavailable" }, { status: 503 })
+						: Response.json({ presets: presets.filter(({ scope }) => scope === "global") });
+				}
+				const presetId = pathname.match(/^\/api\/workflows\/presets\/global\/([^/]+)$/u)?.[1];
 				if (request.method === "PATCH" && presetId) {
 					const preset = presets.find(({ id }) => id === decodeURIComponent(presetId));
-					if (!preset || preset.scope !== "global" || preset.kind !== "duty")
+					const { expected, ...change } = body as WorkflowGlobalPresetUpdate;
+					if (!preset || preset.scope !== "global" || preset.kind !== change.kind)
 						return Response.json({ code: "NOT_FOUND" }, { status: 404 });
-					const { name, text, expected } = body as WorkflowDutyPresetUpdate;
-					if (preset.name !== expected.name || preset.value !== expected.text)
+					if (
+						preset.name !== expected.name ||
+						!sameWorkflowPresetValue(preset.value, expected.value)
+					)
 						return Response.json({ code: "WORKFLOW_PRESET_CHANGED" }, { status: 409 });
-					const updated = { ...preset, name, value: text };
+					const updated = { ...change, id: preset.id, scope: "global" } as const;
 					presets = presets.map((item) => (item.id === preset.id ? updated : item));
 					return Response.json(updated);
 				}
@@ -491,12 +501,17 @@ afterAll(async () => {
 	server?.stop(true);
 });
 
-async function fixture<T>(run: (page: Page) => Promise<T>, initial = graph()) {
+async function fixture<T>(
+	run: (page: Page) => Promise<T>,
+	initial = graph(),
+	path = "narrators/root",
+) {
 	if (!browser || !server) throw new Error("Missing workflow fixture");
 	current = initial;
 	summary = null;
 	failRename = false;
 	failBranches = false;
+	failGlobalPresets = false;
 	worktreeTasks = new Map();
 	interruptEnqueue = false;
 	interruptAttachment = false;
@@ -515,7 +530,7 @@ async function fixture<T>(run: (page: Page) => Promise<T>, initial = graph()) {
 	await page.setViewport({ width: 1100, height: 740 });
 	await page.emulateMediaFeatures([{ name: "prefers-color-scheme", value: "light" }]);
 	try {
-		await page.goto(`${server.url}narrators/root`);
+		await page.goto(`${server.url}${path}`);
 		const result = await run(page);
 		expect(errors).toEqual([]);
 		return result;
@@ -1975,10 +1990,11 @@ function edgeSaves() {
 }
 
 async function workflowOption(page: Page, field: string, label: string, query = label) {
-	const locator = page.locator(inputField(field));
+	const selector = `${inputField(field)}[not(ancestor::*[@role='dialog' and @data-hidden])]`;
+	const locator = page.locator(selector);
 	await locator.click();
 	await locator.fill(query);
-	const list = await page.$eval(inputField(field), (input) => input.getAttribute("aria-controls"));
+	const list = await page.$eval(selector, (input) => input.getAttribute("aria-controls"));
 	if (!list) throw new Error(`下拉列表未打开：${field}`);
 	const option = await page.waitForSelector(
 		`xpath///div[@id=${JSON.stringify(list)}]//*[@role="option"][normalize-space(.)=${JSON.stringify(label)}]`,
@@ -2157,6 +2173,245 @@ async function fillDutyForm(page: Page, name: string, description: string) {
 	await page.locator(dutyNameInput).fill(name);
 	await page.locator(dutyDescriptionInput).fill(description);
 }
+
+const editPreset = (page: Page, name: string) =>
+	page.locator(`button[aria-label="Edit global preset: ${name}"]`).click();
+
+function routinesFixture(run: (page: Page) => Promise<void>) {
+	return fixture(run, graph(), "routines");
+}
+
+test("套路按需读取全局预设，失败可重试，没有个人预设时显示两类空状态", async () => {
+	await routinesFixture(async (page) => {
+		presets = [
+			{
+				id: "shared",
+				kind: "duty",
+				scope: "workflow",
+				name: "Team duty",
+				value: "Private to workflow",
+			},
+		];
+		failGlobalPresets = true;
+		await locate(page, "Workflow presets").wait();
+		expect(requests).toHaveLength(0);
+		await locate(page, "Workflow presets").click();
+		await locate(page, "Retry loading presets").wait();
+		failGlobalPresets = false;
+		await locate(page, "Retry loading presets").click();
+		await page.locator('::-p-text("No global delivery presets yet.")').wait();
+		await page.locator('::-p-text("No global duty presets yet.")').wait();
+		expect(await page.$('[title="Team duty"]')).toBeNull();
+		expect(requests.map(({ pathname }) => pathname)).toEqual(
+			Array(2).fill("/api/workflows/presets/global"),
+		);
+	});
+}, 20_000);
+
+test("套路可取消和原地编辑三类工作流预设，限制字节数，刷新后回显", async () => {
+	await routinesFixture(async (page) => {
+		presets = [
+			{
+				id: "when",
+				kind: "condition",
+				scope: "global",
+				name: "On request",
+				value: { kind: "userRequested" },
+			},
+			{
+				id: "what",
+				kind: "content",
+				scope: "global",
+				name: "Report",
+				value: { kind: "custom", text: "A brief report" },
+			},
+			{ id: "task", kind: "duty", scope: "global", name: "Review", value: "Check code" },
+		];
+		const save = async () => {
+			await locate(page, "Save", true).click();
+			await page.waitForSelector(activeDialog, { hidden: true });
+		};
+		await locate(page, "Workflow presets").click();
+		await editPreset(page, "On request");
+		await page.locator(inputField("Preset name")).fill("Discarded");
+		await chooseWorkflowOption(page, "Send condition", "After a Git push");
+		await locate(page, "Cancel", true).click();
+		await page.waitForSelector(activeDialog, { hidden: true });
+		expect(requests.filter(({ body }) => body)).toHaveLength(0);
+		await editPreset(page, "On request");
+		await page.waitForSelector(inputField("Send condition"));
+		expect(
+			await page.$eval(inputField("Send condition"), (input) => (input as HTMLInputElement).value),
+		).toBe("When the user requests it");
+		await chooseWorkflowOption(page, "Send condition", "Custom");
+		await page.locator(`${activeDialog} textarea`).fill("测".repeat(700));
+		await page.locator('::-p-text("The text exceeds the length limit.")').wait();
+		expect(
+			await locate(page, "Save", true)
+				.map((button) => button.hasAttribute("disabled"))
+				.wait(),
+		).toBe(true);
+		await page.locator(`${activeDialog} textarea`).fill("When tests pass");
+		await page.locator(inputField("Preset name")).fill("Tests passed");
+		await save();
+		await editPreset(page, "Report");
+		await page.waitForSelector(`${activeDialog} textarea`);
+		expect(await page.$eval(`${activeDialog} textarea`, (area) => area.value)).toBe(
+			"A brief report",
+		);
+		await chooseWorkflowOption(
+			page,
+			"Message content",
+			"Send a conclusion to the triggering session",
+		);
+		await save();
+		await editPreset(page, "Review");
+		await fillDutyForm(page, "QA", "Run tests");
+		await save();
+		expect(presets).toEqual([
+			{
+				id: "when",
+				kind: "condition",
+				scope: "global",
+				name: "Tests passed",
+				value: { kind: "custom", text: "When tests pass" },
+			},
+			{
+				id: "what",
+				kind: "content",
+				scope: "global",
+				name: "Report",
+				value: { kind: "conclusionToTrigger" },
+			},
+			{ id: "task", kind: "duty", scope: "global", name: "QA", value: "Run tests" },
+		]);
+		expect(requests.filter(({ body }) => body).map(({ pathname }) => pathname)).toEqual(
+			["when", "what", "task"].map((id) => `/api/workflows/presets/global/${id}`),
+		);
+		await page.reload();
+		await locate(page, "Workflow presets").click();
+		await page.locator('::-p-text("Send a conclusion to the triggering session")').wait();
+		await page.locator('::-p-text("Run tests")').wait();
+		await editPreset(page, "Tests passed");
+		await page.waitForSelector(`${activeDialog} textarea`);
+		expect(await page.$eval(`${activeDialog} textarea`, (area) => area.value)).toBe(
+			"When tests pass",
+		);
+	});
+}, 20_000);
+
+test("连线中修改全局发送预设，冲突保留输入，现有配置及草稿直到重新选择才改变", async () => {
+	await fixture(async (page) => {
+		const original = {
+			id: "when",
+			kind: "condition",
+			scope: "global",
+			name: "Trigger",
+			value: { kind: "gitPushed" },
+		} as const;
+		presets = [
+			original,
+			{
+				id: "what",
+				kind: "content",
+				scope: "global",
+				name: "Report",
+				value: { kind: "conclusion" },
+			},
+			{
+				id: "local",
+				kind: "condition",
+				scope: "workflow",
+				name: "Local rule",
+				value: { kind: "sessionEnded" },
+			},
+			{ id: "task", kind: "duty", scope: "global", name: "Review", value: "Check code" },
+		];
+		const before = structuredClone(current.edges);
+		await page.locator('[data-workflow-direction="to"]').click();
+		await switchFirstWorkflowRule(page);
+		await chooseWorkflowOption(page, "Send condition", "Trigger");
+		await chooseWorkflowOption(page, "Message content", "Custom");
+		await page.locator(`${activeDialog} textarea`).fill("Unpublished draft");
+		await locate(page, "Edit global presets", true).click();
+		const option = await workflowOption(page, "Global delivery preset", "Trigger", "");
+		expect(
+			await page.$$eval(`${activeDialog} [role="option"]`, (items) =>
+				items.map((item) => item.textContent?.trim()),
+			),
+		).toEqual(["Trigger", "Report"]);
+		await option.click();
+		await page.locator(inputField("Preset name")).fill("Rename");
+		await chooseWorkflowOption(page, "Send condition", "Custom");
+		await page.locator(`${activeDialog} textarea`).fill("Changed condition");
+		presets[0] = { ...original, value: { kind: "custom", text: "Newer condition" } };
+		await locate(page, "Save", true).click();
+		await page.locator('::-p-text("This preset changed in another window.")').wait();
+		expect(await page.$eval(`${activeDialog} textarea`, (area) => area.value)).toBe(
+			"Changed condition",
+		);
+		await locate(page, "Load latest preset", true).click();
+		await page.waitForFunction(
+			(dialog) =>
+				document.querySelector<HTMLTextAreaElement>(`${dialog} textarea`)?.value ===
+				"Newer condition",
+			{},
+			activeDialog,
+		);
+		await page.locator(inputField("Preset name")).fill("New trigger");
+		await page.locator(`${activeDialog} textarea`).fill("Changed condition");
+		await locate(page, "Save", true).click();
+		await page.waitForSelector(`${activeDialog} [data-workflow-save-rule]`);
+		expect(current.edges).toEqual(before);
+		expect(edgeSaves()).toHaveLength(0);
+		expect(
+			await page.$eval(inputField("Send condition"), (input) => (input as HTMLInputElement).value),
+		).toBe("After a Git push");
+		expect(await page.$eval(`${activeDialog} textarea`, (area) => area.value)).toBe(
+			"Unpublished draft",
+		);
+		await chooseWorkflowOption(page, "Send condition", "New trigger");
+		await page.locator("[data-workflow-save-rule]").click();
+		await page.waitForSelector('[role="dialog"]', { hidden: true });
+		expect(current.edges.find(({ id }) => id === "to")?.rule).toEqual({
+			condition: { kind: "custom", text: "Changed condition" },
+			content: { kind: "custom", text: "Unpublished draft" },
+		});
+	});
+}, 20_000);
+
+test("全局发送内容改名改值后仍可编辑旧的自定义草稿，取消连线不撤销预设", async () => {
+	await fixture(async (page) => {
+		const original = {
+			id: "message",
+			kind: "content",
+			scope: "global",
+			name: "Report",
+			value: { kind: "custom", text: "Previous" },
+		} as const;
+		presets = [original];
+		await page.locator('[data-workflow-direction="to"]').click();
+		await switchFirstWorkflowRule(page);
+		await chooseWorkflowOption(page, "Message content", "Report");
+		await locate(page, "Edit global presets", true).click();
+		await chooseWorkflowOption(page, "Global delivery preset", "Report");
+		await page.locator(inputField("Preset name")).fill("New report");
+		await page.locator(`${activeDialog} textarea`).fill("Updated");
+		await locate(page, "Save", true).click();
+		await page.waitForSelector(`${activeDialog} [data-workflow-save-rule]`);
+		const draft = `${activeDialog} [data-workflow-rule-field="content"] textarea`;
+		await page.waitForSelector(draft);
+		expect(await page.$eval(draft, (area) => area.value)).toBe("Previous");
+		await page.locator(draft).fill("Updated");
+		await page.locator(draft).fill("Updated manually");
+		await locate(page, "Cancel", true).click();
+		await page.waitForSelector('[role="dialog"]', { hidden: true });
+		expect(edgeSaves()).toHaveLength(0);
+		expect(presets).toEqual([
+			{ ...original, name: "New report", value: { kind: "custom", text: "Updated" } },
+		]);
+	});
+}, 20_000);
 
 test("侧栏职责设置可多选工作流和全局职责", async () => {
 	await fixture(async (page) => {

@@ -29,7 +29,9 @@ import errors from "../../../locales/en/errors.json";
 import narrator from "../../../locales/en/narrator.json";
 import narrators from "../../../locales/en/narrators.json";
 import nav from "../../../locales/en/nav.json";
+import routines from "../../../locales/en/routines.json";
 import settings from "../../../locales/en/settings.json";
+import { Route as RoutinesRoute } from "../../../routes/routines/index";
 import { RecentTabList } from "../../nav/RecentTabs";
 import { CreateNarratorModal } from "../CreateNarratorModal";
 import { NarratorHeaderLayout } from "../header/NarratorHeaderLayout";
@@ -46,7 +48,7 @@ const i18n = i18next.createInstance();
 await i18n.init({
 	lng: "en",
 	fallbackLng: "en",
-	resources: { en: { common, errors, nav, narrator, narrators, settings } },
+	resources: { en: { common, errors, nav, narrator, narrators, routines, settings } },
 });
 const query = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 confirmAuthUser(setToken("workflow-browser-fixture"), "fixture-user");
@@ -178,8 +180,13 @@ const route = createRoute({
 	path: "/narrators/$narratorId",
 	component: FixturePage,
 });
+const routinesRoute = createRoute({
+	getParentRoute: () => root,
+	path: "/routines",
+	component: RoutinesRoute.options.component,
+});
 const router = createRouter({
-	routeTree: root.addChildren([route]),
+	routeTree: root.addChildren([route, routinesRoute]),
 	defaultErrorComponent: ({ error }) => <pre>{error.stack ?? error.message}</pre>,
 });
 const mount = document.getElementById("root");

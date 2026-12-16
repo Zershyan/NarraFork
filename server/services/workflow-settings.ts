@@ -1,8 +1,10 @@
 import {
+	sameWorkflowPresetValue,
 	WORKFLOW_LIMITS,
 	type WorkflowDuty,
 	type WorkflowDutyPresetUpdate,
 	type WorkflowDutySettings,
+	type WorkflowGlobalPresetUpdate,
 	type WorkflowPreset,
 	type WorkflowPresetInput,
 } from "@shared/workflow";
@@ -86,15 +88,23 @@ function presetOf(row: typeof workflowPresets.$inferSelect): WorkflowPreset {
 	} as WorkflowPreset;
 }
 
-export function readWorkflowPresets(rootId: string, candidate: NarratorPrincipal) {
+function presetOwner(tx: ReadTx, rootId: string | null, userId: string) {
+	const actor =
+		rootId === null
+			? currentCommunicationPrincipalTx(tx, userId)
+			: requireRoot(tx, rootId, userId, "read");
+	return and(eq(workflowPresets.userId, actor.userId), isNull(workflowPresets.rootId));
+}
+
+export function readWorkflowPresets(rootId: string | null, candidate: NarratorPrincipal) {
 	requireWorkflowBackend();
-	const actor = requireRoot(db, rootId, candidate.userId, "read");
+	const personal = presetOwner(db, rootId, candidate.userId);
 	return db
 		.select()
 		.from(workflowPresets)
-		.where(or(eq(workflowPresets.rootId, rootId), eq(workflowPresets.userId, actor.userId)))
+		.where(rootId === null ? personal : or(eq(workflowPresets.rootId, rootId), personal))
 		.orderBy(asc(workflowPresets.nameKey), asc(workflowPresets.id))
-		.limit(6 * WORKFLOW_LIMITS.presetsPerKind)
+		.limit((rootId === null ? 3 : 6) * WORKFLOW_LIMITS.presetsPerKind)
 		.all()
 		.map(presetOf);
 }
@@ -127,7 +137,7 @@ export function saveWorkflowPreset(
 			.all();
 		const sameName = existing.find((item) => item.nameKey === nameKey);
 		if (sameName) {
-			if (JSON.stringify(sameName.value) === JSON.stringify(input.value)) return presetOf(sameName);
+			if (sameWorkflowPresetValue(sameName.value, input.value)) return presetOf(sameName);
 			throw workflowPresetNameConflict();
 		}
 		if (existing.length >= WORKFLOW_LIMITS.presetsPerKind)
@@ -155,20 +165,36 @@ export function updateGlobalDutyPreset(
 	candidate: NarratorPrincipal,
 	input: WorkflowDutyPresetUpdate,
 ) {
+	return updateGlobalWorkflowPreset(rootId, presetId, candidate, {
+		kind: "duty",
+		name: input.name,
+		value: input.text,
+		expected: { name: input.expected.name, value: input.expected.text },
+	});
+}
+
+export function updateGlobalWorkflowPreset(
+	rootId: string | null,
+	presetId: string,
+	candidate: NarratorPrincipal,
+	input: WorkflowGlobalPresetUpdate,
+) {
 	requireWorkflowBackend();
 	return db.transaction((tx) => {
-		const actor = requireRoot(tx, rootId, candidate.userId, "read");
 		const owner = and(
-			eq(workflowPresets.userId, actor.userId),
-			isNull(workflowPresets.rootId),
-			eq(workflowPresets.kind, "duty"),
+			presetOwner(tx, rootId, candidate.userId),
+			eq(workflowPresets.kind, input.kind),
 		);
 		const target = and(owner, eq(workflowPresets.id, presetId));
 		const current = tx.select().from(workflowPresets).where(target).get();
 		if (!current) throw new NotFoundError("Workflow preset", presetId);
-		if (current.name === input.name && current.value === input.text) return presetOf(current);
-		if (current.name !== input.expected.name || current.value !== input.expected.text)
-			throw workflowConflict("The duty preset changed", "WORKFLOW_PRESET_CHANGED");
+		if (current.name === input.name && sameWorkflowPresetValue(current.value, input.value))
+			return presetOf(current);
+		if (
+			current.name !== input.expected.name ||
+			!sameWorkflowPresetValue(current.value, input.expected.value)
+		)
+			throw workflowConflict("The workflow preset changed", "WORKFLOW_PRESET_CHANGED");
 		const nameKey = workflowPresetNameKey(input.name);
 		if (nameKey !== current.nameKey) {
 			const duplicate = tx
@@ -180,7 +206,7 @@ export function updateGlobalDutyPreset(
 		}
 		const updated = tx
 			.update(workflowPresets)
-			.set({ name: input.name, nameKey, value: input.text })
+			.set({ name: input.name, nameKey, value: input.value })
 			.where(target)
 			.returning()
 			.get();
