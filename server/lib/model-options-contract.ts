@@ -168,9 +168,14 @@ export function registerModelOptionsCapture(
 	};
 }
 export function captureTemplateModelOptions(group: SourceGroupView): ModelOptionsCapture {
-	const singleton = ["codex", "tokendance", "command-code", "nug", "plugin"].includes(
-		group.templateId,
-	);
+	const singleton = [
+		"codex",
+		"tokendance",
+		"command-code",
+		"antigravity",
+		"nug",
+		"plugin",
+	].includes(group.templateId);
 	const source = singleton
 		? (group.templateId as ModelListSource)
 		: (group.endpoint.protocol ?? "completions-compatible");
@@ -188,7 +193,7 @@ export function optionInput(group: SourceGroupView, id: string, label = id): Mod
 		label,
 		provider: group.prefix,
 		upstreamModelId: id,
-		...(["codex", "anthropic", "openai", "gemini"].includes(group.prefix) && {
+		...(["codex", "anthropic", "openai", "gemini", "antigravity"].includes(group.prefix) && {
 			providerKey: group.prefix,
 		}),
 	};

@@ -544,6 +544,16 @@ export const knowledgeInjectionCycleStates = hotSafe<Map<string, KnowledgeInject
  * Always forgets the narrator's cached-prefix anchor (`cached-prefix-fork.ts`), also
  * for an inactive narrator: this is the single invalidation point for history changes.
  */
+const upstreamSessionResetHooks = new Set<(narratorId: string) => void>();
+
+/** Register a cleanup hook invoked whenever a narrator resets its upstream session (compact/clear/rewind). */
+export function registerUpstreamSessionResetHook(hook: (narratorId: string) => void): () => void {
+	upstreamSessionResetHooks.add(hook);
+	return () => {
+		upstreamSessionResetHooks.delete(hook);
+	};
+}
+
 export function resetActiveUpstreamSession(
 	narratorId: string,
 	options: { persistedIdentityCleared?: boolean } = {},
@@ -552,6 +562,13 @@ export function resetActiveUpstreamSession(
 	// compact, revert, undo, clear context). The cached request prefix no longer matches
 	// it, active or not, so cached-prefix forks must wait for the next request.
 	forgetCachedPrefixAnchor(narratorId);
+	for (const hook of upstreamSessionResetHooks) {
+		try {
+			hook(narratorId);
+		} catch {
+			// Upstream transport cleanup must never block session state mutation.
+		}
+	}
 	const active = activeNarrators.get(narratorId);
 	if (!active?.alive) return false;
 	active._resetUpstreamSessionOnNextRequest = true;

@@ -13,6 +13,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { isMainThread } from "node:worker_threads";
+import { ANTIGRAVITY_PROVIDER, ANTIGRAVITY_THOUGHT_LEVELS } from "@shared/antigravity";
 import { type ModelCard, type RawMetadata, validateRawMetadata } from "@shared/model-catalog/card";
 import {
 	isEmptyOverride,
@@ -74,6 +75,7 @@ const PUBLIC_PROVIDER_KEYS = [
 	"gemini",
 	TOKENDANCE_PREFIX,
 	COMMAND_CODE_PREFIX,
+	ANTIGRAVITY_PROVIDER,
 ];
 
 export type { CatalogStatus } from "@shared/model-catalog/schema/api";
@@ -529,6 +531,24 @@ export function queryForModel(model: string): {
 		upstreamModelId: prefix ? value.slice(prefix.length + 1) : value,
 		...(prefix && PUBLIC_PROVIDER_KEYS.includes(prefix) ? { providerKey: prefix } : {}),
 	};
+	if (prefix === ANTIGRAVITY_PROVIDER) {
+		if (!identifyModel(active, query).modelId) {
+			for (const effort of AGY_EFFORT_FALLBACK_ORDER) {
+				const candidate: CatalogQuery = {
+					...query,
+					upstreamModelId: `${query.upstreamModelId}-${effort}`,
+				};
+				if (identifyModel(active, candidate).modelId) {
+					query.upstreamModelId = candidate.upstreamModelId;
+					break;
+				}
+			}
+		}
+		return {
+			query,
+			gatewayEffortLevels: [...ANTIGRAVITY_THOUGHT_LEVELS],
+		};
+	}
 	const nug = settingsRef?.nugProviders?.find((c) => c.id === config?.id);
 	if (nug && prefix) {
 		try {
@@ -661,6 +681,9 @@ export function getEffectiveModelProfile(
 	});
 	return { ...profile, card };
 }
+
+/** Effort suffixes tried when matching bare `antigravity:` IDs to `@antigravity` variants. */
+const AGY_EFFORT_FALLBACK_ORDER = ["high", "medium", "low", "xhigh"] as const;
 
 /** Which catalog entry a model value is, without resolving its metadata. */
 export function identifyModelValue(model: string): CatalogIdentity {
