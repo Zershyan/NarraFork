@@ -616,6 +616,10 @@ test("interrupting bash runs only after the old execution finalizes and does not
 	}
 });
 
+function waitForBashInterrupt(marker: "queue-ready" | "pre-ready") {
+	// Windows 流解码器会先缓存 256 字节，休眠前要让就绪标记可见。
+	return `printf '%256s' ${marker}; sleep 300`;
+}
 test("a live queued Bash does not hold admission and interrupt terminates its process", async () => {
 	const narratorId = "mailbox-live-control";
 	seedNarrator(narratorId);
@@ -657,7 +661,7 @@ test("a live queued Bash does not hold admission and interrupt terminates its pr
 		}
 	}
 	try {
-		const command = "/bash printf queue-ready; sleep 300";
+		const command = `/bash ${waitForBashInterrupt("queue-ready")}`;
 		await acceptUserMessage(narratorId, command, {
 			interrupt: true,
 			userId: "bash-user",
@@ -744,7 +748,7 @@ test("interrupt terminates a running loop's pre-command Bash and is adopted in t
 		expect(
 			await acceptUserMessage(narratorId, "after pre", {
 				userId: "pre-user",
-				preBashCommand: "printf pre-ready; sleep 300",
+				preBashCommand: waitForBashInterrupt("pre-ready"),
 			}),
 		).toMatchObject({ buffered: true });
 		releaseOld.resolve();

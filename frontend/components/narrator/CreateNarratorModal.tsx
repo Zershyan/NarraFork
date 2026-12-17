@@ -13,6 +13,7 @@ import { CSS } from "@dnd-kit/utilities";
 import { restrictToVerticalAxis } from "@frontend/lib/dnd-modifiers";
 import {
 	ActionIcon,
+	Alert,
 	Button,
 	Checkbox,
 	Divider,
@@ -58,9 +59,18 @@ import { useGitIdentityVisibility } from "../../hooks/useGitIdentityVisibility";
 import { useAllModels } from "../../hooks/useModels";
 import { useCreateNarrator } from "../../hooks/useNarrator";
 import { useProjectDirStatus } from "../../hooks/useProjectDirStatus";
+import { useCreateWorkflow, useWorkflowDirectory } from "../../hooks/useWorkflow";
 import { useWorkspaceDevices } from "../../hooks/useWorkspaceContext";
 import { api } from "../../lib/api";
+import { ApiError } from "../../lib/api/client";
+import { describeApiError } from "../../lib/api-error";
 import { FOLLOW_DEFAULT_MODEL } from "../../lib/constants";
+import {
+	workflowCreateFields,
+	workflowDirectoryMatches,
+	workflowGitUrlLooksValid,
+	workflowRequestId,
+} from "../../lib/workflow-ui";
 import { DeviceDirectoryModal } from "../common/DeviceDirectoryPicker";
 import { DirectoryPicker } from "../common/DirectoryPicker";
 import { deviceSelectData, LOCAL_DEVICE } from "../common/device-directory-options";
@@ -286,7 +296,16 @@ export function CreateNarratorModalBody({
 	const [activeId, setActiveId] = useState<string | null>(null);
 	// A plain session, or a team (a coordinator session plus its team row) in the directory's
 	// project. The team option stays visible and says why when the directory cannot have one.
-	const [mode, setMode] = useState<"session" | "team">("session");
+	const [mode, setMode] = useState<"session" | "team" | "workflow">("session");
+	const workflowMode = mode === "workflow";
+	const [gitUrl, setGitUrl] = useState("");
+	const createWorkflow = useCreateWorkflow();
+	const workflowRequest = useRef<{ signature: string; id: string } | null>(null);
+	const workflowDirectory = useWorkflowDirectory(cwd, opened && workflowMode && !isRemoteDevice);
+	const workflowDirectoryReady =
+		!isRemoteDevice && workflowDirectoryMatches(workflowDirectory.state, gitUrl);
+	const gitUrlValid = workflowGitUrlLooksValid(gitUrl);
+	const workflowReady = workflowDirectoryReady && gitUrlValid;
 	const teamEligibility = useTeamStartEligibility({ opened, cwd, isRemoteDevice });
 	// No directory typed and no usable default: the server would refuse, so ask up front.
 	// A project context supplies its own directory — but only for the LOCAL device: a
@@ -479,6 +498,32 @@ export function CreateNarratorModalBody({
 			userTouched: startInPlanModeTouched,
 			settingsKnown: planModeSettingsKnown,
 		});
+		if (workflowMode) {
+			if (!workflowReady || createWorkflow.isPending) return;
+			const fields = workflowCreateFields({
+				cwd,
+				gitUrl,
+				model: selectedModel || FOLLOW_DEFAULT_MODEL,
+				title: sessionTitle,
+				contextProjectId,
+				startInPlanMode: sendPlanMode ? startInPlanMode : undefined,
+			});
+			createWorkflow.mutate(
+				{ ...fields, requestId: workflowRequestId(workflowRequest, fields) },
+				{
+					onSuccess: (data) => {
+						handleClose();
+						onCreated?.(data);
+					},
+					onError: (error) => {
+						if (error instanceof ApiError && error.data?.code === "WORKFLOW_REQUEST_FAILED")
+							workflowRequest.current = null;
+						void workflowDirectory.recheck();
+					},
+				},
+			);
+			return;
+		}
 		createNarrator.mutate(
 			{
 				...(cwd ? { cwd } : {}),
@@ -529,6 +574,7 @@ export function CreateNarratorModalBody({
 		);
 	};
 
+	const { reset: resetWorkflowMutation } = createWorkflow;
 	const resetForm = useCallback(() => {
 		setCwd("");
 		setDeviceId(LOCAL_DEVICE);
@@ -546,8 +592,11 @@ export function CreateNarratorModalBody({
 		setSessionTitle("");
 		setPromptEditorOpen(false);
 		setGitIdentityId(FOLLOW_DEFAULT_GIT_IDENTITY);
+		setGitUrl("");
+		workflowRequest.current = null;
 		setMode("session");
-	}, []);
+		resetWorkflowMutation();
+	}, [resetWorkflowMutation]);
 
 	const handleClose = () => {
 		onClose();
@@ -583,7 +632,9 @@ export function CreateNarratorModalBody({
 						key={fav.id}
 						fav={fav}
 						isActive={cwd === fav.path}
-						onSelect={() => setCwd(fav.path)}
+						onSelect={() => {
+							if (!createWorkflow.isPending) setCwd(fav.path);
+						}}
 						onRemove={() => removeFavorite.mutate(fav.id)}
 					/>
 				))}
@@ -607,6 +658,28 @@ export function CreateNarratorModalBody({
 		</DndContext>
 	) : null;
 
+	const directoryError = workflowDirectory.error;
+	const unsupported =
+		directoryError instanceof ApiError && directoryError.data?.code === "WORKFLOW_UNSUPPORTED";
+	let directoryMessage: string | undefined;
+	if (workflowMode) {
+		if (isRemoteDevice) directoryMessage = t("workflow.directory.remote");
+		else if (unsupported || workflowDirectory.state === "unsupported")
+			directoryMessage = t("errors:WORKFLOW_UNSUPPORTED");
+		else if (!cwd.trim()) directoryMessage = t("workflow.directory.choose");
+		else if (workflowDirectory.checking) directoryMessage = t("workflow.directory.checking");
+		else if (directoryError) directoryMessage = t("workflow.directory.failed");
+		else if (workflowDirectory.state === "not_directory")
+			directoryMessage = t("workflow.directory.missing");
+		else if (workflowDirectoryReady)
+			directoryMessage = t(
+				gitUrl.trim() ? "workflow.directory.canClone" : "workflow.directory.canRegister",
+			);
+		else
+			directoryMessage = t(
+				gitUrl.trim() ? "workflow.directory.needEmpty" : "workflow.directory.needRoot",
+			);
+	}
 	const directorySection = (
 		<>
 			{/* Device first: it decides what the directory below even means. Local keeps the
@@ -621,6 +694,7 @@ export function CreateNarratorModalBody({
 					offline: t("executionDeviceOffline"),
 				})}
 				value={deviceId}
+				disabled={createWorkflow.isPending}
 				onChange={(value) => handleDeviceChange(value ?? LOCAL_DEVICE)}
 				allowDeselect={false}
 				comboboxProps={{ withinPortal: true, position: "bottom-start", zIndex: 320 }}
@@ -667,8 +741,11 @@ export function CreateNarratorModalBody({
 					<div style={{ flexShrink: 0 }}>
 						<DirectoryPicker
 							label={t("workingDirectory")}
-							description={directoryRequired ? undefined : t("workingDirectoryHint")}
-							error={directoryRequired ? t("workingDirectoryRequired") : undefined}
+							description={
+								!workflowMode && !directoryRequired ? t("workingDirectoryHint") : undefined
+							}
+							error={!workflowMode && directoryRequired ? t("workingDirectoryRequired") : undefined}
+							disabled={createWorkflow.isPending}
 							placeholder={defaultProjectDir || undefined}
 							leftSection={<IconFolder size={16} />}
 							value={cwd}
@@ -749,7 +826,8 @@ export function CreateNarratorModalBody({
 			<SegmentedControl
 				fullWidth
 				value={mode}
-				onChange={(value) => setMode(value === "team" ? "team" : "session")}
+				onChange={(value) => setMode(value === "team" || value === "workflow" ? value : "session")}
+				disabled={createWorkflow.isPending || createNarrator.isPending}
 				data={[
 					{ value: "session", label: t("createMode.session") },
 					{
@@ -759,17 +837,20 @@ export function CreateNarratorModalBody({
 						// stays chosen and the team half says why it cannot be created.
 						disabled: !teamEligibility.ok && mode !== "team",
 					},
+					{ value: "workflow", label: t("workflow.label") },
 				]}
 				data-testid="create-mode"
 			/>
 			<Text size="xs" c="dimmed" data-testid="create-mode-hint">
-				{mode === "team"
-					? t("createMode.teamHint")
-					: teamEligibility.ok
-						? t("createMode.teamAvailable")
-						: t("createMode.teamUnavailable", {
-								reason: t(`teamStart.reason.${teamEligibility.reason}`),
-							})}
+				{workflowMode
+					? t("workflow.createHint")
+					: mode === "team"
+						? t("createMode.teamHint")
+						: teamEligibility.ok
+							? t("createMode.teamAvailable")
+							: t("createMode.teamUnavailable", {
+									reason: t(`teamStart.reason.${teamEligibility.reason}`),
+								})}
 			</Text>
 		</Stack>
 	);
@@ -786,27 +867,85 @@ export function CreateNarratorModalBody({
 		</Suspense>
 	);
 
+	const modelOption = (
+		<Select
+			label={t("model")}
+			disabled={createWorkflow.isPending}
+			description={t("modelHint")}
+			data={groupedModels}
+			searchable
+			filter={modelOptionsFilter}
+			limit={MODEL_SELECT_OPTION_LIMIT}
+			value={selectedModel || FOLLOW_DEFAULT_MODEL}
+			onChange={(v) => setSelectedModel(v ?? "")}
+			maxDropdownHeight={320}
+			comboboxProps={{
+				withinPortal: true,
+				position: "bottom-start",
+				// 该 Select 位于 Mantine Modal 内,沿用 Mantine 自管层级体系
+				// (略高于 Popover 默认 300),不使用全局 Z token,避免破坏 Modal 内叠放。
+				zIndex: 320,
+			}}
+		/>
+	);
+	const planModeOption = (
+		<Checkbox
+			label={t("startInPlanMode")}
+			description={t("startInPlanModeHint")}
+			checked={startInPlanMode}
+			disabled={createWorkflow.isPending}
+			onChange={(e) => {
+				setStartInPlanMode(e.currentTarget.checked);
+				setStartInPlanModeTouched(true);
+				planModePrefilledForOpenRef.current = true;
+			}}
+		/>
+	);
+	const titleOption = (
+		<TextInput
+			label={!workflowMode && bot ? t("botName") : t("sessionTitle")}
+			description={!workflowMode && bot ? t("botNameHint") : t("sessionTitleHint")}
+			required={!workflowMode && bot}
+			disabled={createWorkflow.isPending}
+			value={sessionTitle}
+			onChange={(e) => setSessionTitle(e.currentTarget.value)}
+			maxLength={200}
+		/>
+	);
+	const workflowSection = (
+		<>
+			<TextInput
+				label={t("workflow.gitUrl")}
+				description={t("workflow.gitUrlHint")}
+				value={gitUrl}
+				error={!gitUrlValid ? t("errors:WORKFLOW_INVALID_GIT_URL") : undefined}
+				disabled={isRemoteDevice || createWorkflow.isPending}
+				onChange={(event) => setGitUrl(event.currentTarget.value)}
+				maxLength={2048}
+			/>
+			<Text size="sm" c={workflowReady ? "teal" : "dimmed"} role="status">
+				{directoryMessage}
+			</Text>
+			{directoryError && !unsupported && (
+				<Button size="compact-xs" variant="light" onClick={() => void workflowDirectory.recheck()}>
+					{t("workflow.retry")}
+				</Button>
+			)}
+			{titleOption}
+			{modelOption}
+			{planModeOption}
+			{createWorkflow.error &&
+				createWorkflow.variables?.cwd === cwd.trim() &&
+				(createWorkflow.variables.gitUrl ?? "") === gitUrl.trim() && (
+					<Alert color="red" title={t("workflow.createFailed")} role="alert">
+						{describeApiError(createWorkflow.error, t).message}
+					</Alert>
+				)}
+		</>
+	);
 	const optionsSection = (
 		<>
-			<Select
-				label={t("model")}
-				description={t("modelHint")}
-				data={groupedModels}
-				searchable
-				filter={modelOptionsFilter}
-				limit={MODEL_SELECT_OPTION_LIMIT}
-				value={selectedModel || FOLLOW_DEFAULT_MODEL}
-				onChange={(v) => setSelectedModel(v ?? "")}
-				maxDropdownHeight={320}
-				comboboxProps={{
-					withinPortal: true,
-					position: "bottom-start",
-					// 该 Select 位于 Mantine Modal 内,沿用 Mantine 自管层级体系
-					// (略高于 Popover 默认 300),不使用全局 Z token,避免破坏 Modal 内叠放。
-					zIndex: 320,
-				}}
-			/>
-
+			{modelOption}
 			{gitIdentityVisibility.createModal && (
 				<>
 					<Select
@@ -849,27 +988,8 @@ export function CreateNarratorModalBody({
 				</>
 			)}
 
-			<Checkbox
-				label={t("startInPlanMode")}
-				description={t("startInPlanModeHint")}
-				checked={startInPlanMode}
-				onChange={(e) => {
-					// Immediate preference: after this, settings defaults must not rewrite
-					// the switch, and submit always carries this explicit boolean.
-					setStartInPlanMode(e.currentTarget.checked);
-					setStartInPlanModeTouched(true);
-					planModePrefilledForOpenRef.current = true;
-				}}
-			/>
-
-			<TextInput
-				label={bot ? t("botName") : t("sessionTitle")}
-				description={bot ? t("botNameHint") : t("sessionTitleHint")}
-				required={bot}
-				value={sessionTitle}
-				onChange={(e) => setSessionTitle(e.currentTarget.value)}
-				maxLength={200}
-			/>
+			{planModeOption}
+			{titleOption}
 
 			<Divider label={t("sectionSessionType")} labelPosition="left" />
 
@@ -915,7 +1035,8 @@ export function CreateNarratorModalBody({
 		</>
 	);
 
-	const rightSection = mode === "team" ? teamSection : optionsSection;
+	const rightSection =
+		mode === "team" ? teamSection : workflowMode ? workflowSection : optionsSection;
 
 	return (
 		<>
@@ -961,23 +1082,25 @@ export function CreateNarratorModalBody({
 			)}
 
 			{/* Fixed footer — always visible, never scrolled out of reach. The team half has its own. */}
-			{mode === "session" && (
+			{mode !== "team" && (
 				<>
 					<Divider mt="sm" />
 					<Group justify="flex-end" pt="sm">
-						<Button variant="default" onClick={handleClose}>
+						<Button variant="default" onClick={handleClose} disabled={createWorkflow.isPending}>
 							{tc("cancel")}
 						</Button>
 						<Button
-							onClick={() => void handleCreate()}
-							loading={createNarrator.isPending}
+							onClick={handleCreate}
+							loading={workflowMode ? createWorkflow.isPending : createNarrator.isPending}
 							disabled={
-								directoryRequired ||
-								(makeNamed && handleLength(handle.trim()) < MIN_HANDLE_LENGTH) ||
-								(bot && !sessionTitle.trim())
+								workflowMode
+									? !workflowReady
+									: directoryRequired ||
+										(makeNamed && handleLength(handle.trim()) < MIN_HANDLE_LENGTH) ||
+										(bot && !sessionTitle.trim())
 							}
 						>
-							{t("createNarrator")}
+							{t(workflowMode ? "workflow.create" : "createNarrator")}
 						</Button>
 					</Group>
 				</>

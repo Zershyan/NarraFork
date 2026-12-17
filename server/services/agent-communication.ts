@@ -28,6 +28,7 @@ import {
 	assertArchivedCommunicationTargetVisible,
 	assertCommunicationReadAuthorized,
 	assertCommunicationSendAuthorized,
+	type CommunicationSendKind,
 	listCommunicationTargets,
 } from "./narrator-communication";
 import { authorizeAgentControl } from "./narrator-control";
@@ -762,6 +763,7 @@ async function resolveSendName(
 async function resolveSendTargets(
 	input: ResolveTargetsInput & { signal?: AbortSignal },
 	scope: CommunicationScope,
+	kind: CommunicationSendKind = "ordinary",
 ): Promise<Narrator[]> {
 	const selectors = getSelectors(input);
 	if (!selectors.length) throw new Error("At least one target id/name is required");
@@ -788,7 +790,7 @@ async function resolveSendTargets(
 		if (target.id === scope.caller.id) throw new Error("Narrators cannot send to themselves");
 		input.signal?.throwIfAborted();
 		if (exactArchived) await assertArchivedCommunicationTargetVisible(scope.caller.id, target.id);
-		else await assertCommunicationSendAuthorized(scope.caller.id, target.id);
+		else await assertCommunicationSendAuthorized(scope.caller.id, target.id, kind);
 		input.signal?.throwIfAborted();
 		targets.set(target.id, target);
 	}
@@ -840,7 +842,8 @@ export async function sendSubagentMessageDetailed(
 	// Reaching a target is not control: an interrupt additionally needs the
 	// target's registered controller grant for "steer".
 	const { route, task } = await taskSendRoute(input);
-	const targets = await resolveSendTargets({ ...route, signal: input.signal }, scope);
+	const kind = task ? "task" : "ordinary";
+	const targets = await resolveSendTargets({ ...route, signal: input.signal }, scope, kind);
 	// Exact archived IDs can fail individually without aborting live recipients.
 	const deliverable = targets.filter((target) => target.status !== "archived");
 	const modelRequest = input.model?.trim() ? input.model : undefined;
@@ -881,7 +884,7 @@ export async function sendSubagentMessageDetailed(
 			input.signal.throwIfAborted();
 			const fresh = await narratorService.getById(target.id, undefined, { signal: input.signal });
 			if (fresh.status === "archived") throw new Error("Target narrator is archived");
-			await assertCommunicationSendAuthorized(scope.caller.id, fresh.id);
+			await assertCommunicationSendAuthorized(scope.caller.id, fresh.id, kind);
 			if (!toParent) label = agentLabelFromNarrator(fresh, teamRootOf(fresh));
 			// Preflight skipped control for an archived ID. A restored target must
 			// pass the live Send gate and the same steer checks as any recipient.

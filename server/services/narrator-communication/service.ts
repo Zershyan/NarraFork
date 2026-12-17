@@ -16,6 +16,7 @@ import {
 	assertCommunicationAccessTx,
 	assertCommunicationReadAuthorizedTx,
 	assertCommunicationSendAuthorizedTx,
+	type CommunicationSendKind,
 	currentCommunicationPrincipalTx,
 } from "./access";
 import {
@@ -98,24 +99,18 @@ export const commitUserConnections = commitUserCommunicationAdmissionTx;
 async function assertCommunicationEndpointAuthorized(
 	source: string,
 	target: string,
-	allowArchivedForFailure: boolean,
+	purpose: CommunicationSendKind | "inspectArchived",
 ): Promise<void> {
 	if (activeDatabaseBackend === "postgres") {
 		if (!postgresRuntime || postgresRuntime.closed)
 			throw new AppError("Communication unavailable", 503, "COMMUNICATION_UNAVAILABLE");
 		await withCommunicationPgTransaction(postgresRuntime.client.db, (tx) =>
-			assertCommunicationSendAuthorizedPg(tx, source, target, allowArchivedForFailure),
+			assertCommunicationSendAuthorizedPg(tx, source, target, purpose === "inspectArchived"),
 		);
 		return;
 	}
 	db.transaction((tx) => {
-		const authorized = assertCommunicationSendAuthorizedTx(
-			tx,
-			source,
-			target,
-			allowArchivedForFailure,
-		);
-		return authorized;
+		assertCommunicationSendAuthorizedTx(tx, source, target, purpose);
 	});
 	// A message wakes a team coordinator: from outside its team, only for someone who may drive it.
 	const { assertAgentMayMessageTeamCoordinator } = await import(
@@ -124,8 +119,12 @@ async function assertCommunicationEndpointAuthorized(
 	await assertAgentMayMessageTeamCoordinator(source, target);
 }
 
-export function assertCommunicationSendAuthorized(source: string, target: string): Promise<void> {
-	return assertCommunicationEndpointAuthorized(source, target, false);
+export function assertCommunicationSendAuthorized(
+	source: string,
+	target: string,
+	kind: CommunicationSendKind = "ordinary",
+): Promise<void> {
+	return assertCommunicationEndpointAuthorized(source, target, kind);
 }
 
 function runCommunicationReadAuthorizedSync(
@@ -161,7 +160,7 @@ export function assertArchivedCommunicationTargetVisible(
 	source: string,
 	target: string,
 ): Promise<void> {
-	return assertCommunicationEndpointAuthorized(source, target, true);
+	return assertCommunicationEndpointAuthorized(source, target, "inspectArchived");
 }
 
 export async function mutateCommunication(

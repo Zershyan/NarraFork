@@ -633,7 +633,11 @@ export interface EventHooks {
 	/** Title tracking after assistant_message */
 	onTitleCheck?: (savedId: string) => Promise<{ titleUpdate?: boolean } | null>;
 	/** Runs after an assistant message is finalized, persisted and broadcast. */
-	onAssistantMessageFinalized?: () => Promise<void>;
+	onAssistantMessageFinalized?: (saved?: {
+		id: string;
+		hasTools: boolean;
+		text: string;
+	}) => Promise<void>;
 	/** Prepare EnterPlanMode once its tool call row is persisted, without committing state. */
 	onPrepareEnterPlanMode?: (
 		toolCallId: string,
@@ -2579,7 +2583,15 @@ export async function processEvent(
 
 			// Effects deferred until the response is persisted whole (plan approval restart).
 			if (hooks?.onAssistantMessageFinalized) {
-				await hooks.onAssistantMessageFinalized();
+				await hooks.onAssistantMessageFinalized(
+					fullMessage && ref && event.outputCompleted !== false
+						? {
+								id: savedId,
+								hasTools: event.toolUses.length > 0,
+								text: fullMessage.contentText ?? "",
+							}
+						: undefined,
+				);
 			}
 
 			// Main narrator: title tracking

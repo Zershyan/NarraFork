@@ -2,6 +2,7 @@ import type { MediaRef } from "@shared/media-attachments";
 import type { ApiRequestDiagnostics } from "../../lib/agent/types";
 import type { ImageRef } from "../../lib/uploads";
 import type { ExecuteLoopResult } from "../narrator-executor";
+import type { CompletedWorkflowTurn } from "../workflow-dispatch-store";
 import { createRuntimeRecoveryState, type RuntimeRecoveryState } from "./transition";
 
 export type RuntimeInput =
@@ -57,6 +58,7 @@ export interface RuntimeTerminalStatus {
 
 export interface RuntimeRunOutcome {
 	terminalStatus?: RuntimeTerminalStatus;
+	workflowEnd?: CompletedWorkflowTurn;
 	started: boolean;
 	allowInboxWake?: boolean;
 	freshInput?: boolean;

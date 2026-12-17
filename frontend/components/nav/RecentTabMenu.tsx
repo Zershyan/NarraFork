@@ -37,6 +37,7 @@ import {
 } from "@tabler/icons-react";
 import { useLayoutEffect, useState } from "react";
 import { useGitIdentityVisibility } from "../../hooks/useGitIdentityVisibility";
+import type { ContextMenuItem } from "../common/ContextMenu";
 import { preloadCreateNarratorModal } from "../narrator/CreateNarratorLazyModal";
 import { FolderGitIdentityMenu } from "./FolderGitIdentityMenu";
 import { RecentTabDetails } from "./RecentTabDetailCard";
@@ -163,6 +164,7 @@ export interface TabContextMenuProps {
 	 * the menu (opened with a left swipe) is where a touch user can reach them.
 	 */
 	detailsTab?: RecentTab | null;
+	workflowItems?: readonly ContextMenuItem[];
 	t: (key: string) => string;
 }
 
@@ -278,6 +280,7 @@ export function TabContextMenu({
 	gitIdentityNarratorId,
 	gitIdentityFolderId,
 	detailsTab,
+	workflowItems,
 	t,
 }: TabContextMenuProps) {
 	const gitIdentityVisibility = useGitIdentityVisibility();
@@ -329,6 +332,21 @@ export function TabContextMenu({
 							<Divider />
 						</>
 					)}
+					{workflowItems?.map((item) => (
+						<UnstyledButton
+							key={item.key}
+							px="xs"
+							py={4}
+							disabled={item.disabled}
+							onClick={item.onSelect}
+							style={{ borderRadius: 4 }}
+						>
+							<Group gap={8} wrap="nowrap">
+								{item.icon}
+								<Text size="sm">{item.label}</Text>
+							</Group>
+						</UnstyledButton>
+					))}
 					{folder && (
 						<>
 							<UnstyledButton px="xs" py={4} onClick={folder.onEdit} style={{ borderRadius: 4 }}>

@@ -38,6 +38,16 @@ import type {
 	OutlineDigestStored,
 } from "@shared/outline-digest";
 import type { ScheduledTaskCleanupPolicy } from "@shared/scheduled-task-cleanup";
+import type {
+	WorkflowDispatchEvent,
+	WorkflowDuty,
+	WorkflowPresetInput,
+	WorkflowSendRule,
+	WorkflowTriggerSource,
+	WorkflowWorktreeTaskFailure,
+	WorkflowWorktreeTaskOptions,
+	WorkflowWorktreeTaskStatus,
+} from "@shared/workflow";
 import { sql } from "drizzle-orm";
 import {
 	type AnySQLiteColumn,
@@ -2026,6 +2036,279 @@ export const narratorTurns = sqliteTable(
 			"ck_turns_status",
 			sql`${table.status} in ('running', 'completed', 'interrupted', 'failed')`,
 		),
+	],
+);
+
+export const workflows = sqliteTable(
+	"workflows",
+	{
+		rootId: text("root_id")
+			.primaryKey()
+			.references(() => narrators.id, { onDelete: "cascade" }),
+		repositoryKey: text("repository_key").notNull(),
+		repositoryPath: text("repository_path").notNull(),
+		revision: integer("revision").notNull().default(0),
+		gitState: text("git_state", { enum: ["ready", "unavailable"] })
+			.notNull()
+			.default("ready"),
+	},
+	(table) => [uniqueIndex("idx_workflow_repository").on(table.repositoryKey)],
+);
+
+export const workflowMembers = sqliteTable(
+	"workflow_members",
+	{
+		narratorId: text("narrator_id")
+			.primaryKey()
+			.references(() => narrators.id, { onDelete: "cascade" }),
+		rootId: text("root_id")
+			.notNull()
+			.references(() => workflows.rootId, { onDelete: "cascade" }),
+		registration: text("registration"),
+		path: text("path").notNull(),
+		branch: text("branch"),
+		label: text("label"),
+		state: text("state", { enum: ["active", "archived", "missing", "moving", "removing"] })
+			.notNull()
+			.default("active"),
+		x: real("x").notNull().default(0),
+		y: real("y").notNull().default(0),
+		duties: text("duties", { mode: "json" }).$type<WorkflowDuty[]>(),
+		dutyRevision: integer("duty_revision").notNull().default(0),
+	},
+	(table) => [
+		uniqueIndex("idx_workflow_member_registration").on(table.rootId, table.registration),
+		index("idx_workflow_member_root_state").on(table.rootId, table.state),
+	],
+);
+
+export const workflowNavigationPreferences = sqliteTable(
+	"workflow_navigation_preferences",
+	{
+		userId: text("user_id")
+			.notNull()
+			.references(() => users.id, { onDelete: "cascade" }),
+		rootId: text("root_id")
+			.notNull()
+			.references(() => workflows.rootId, { onDelete: "cascade" }),
+		order: text("child_order", { mode: "json" }).notNull().$type<string[]>(),
+		pinned: text("pinned_children", { mode: "json" }).notNull().$type<string[]>(),
+		revision: integer("revision").notNull(),
+	},
+	(table) => [
+		primaryKey({ columns: [table.userId, table.rootId] }),
+		index("idx_workflow_navigation_root").on(table.rootId),
+	],
+);
+
+export const workflowPresets = sqliteTable(
+	"workflow_presets",
+	{
+		id: text("id").primaryKey(),
+		rootId: text("root_id").references(() => workflows.rootId, { onDelete: "cascade" }),
+		userId: text("user_id").references(() => users.id, { onDelete: "cascade" }),
+		kind: text("kind", { enum: ["condition", "content", "duty"] }).notNull(),
+		name: text("name").notNull(),
+		nameKey: text("name_key").notNull(),
+		value: text("value", { mode: "json" }).notNull().$type<WorkflowPresetInput["value"]>(),
+	},
+	(table) => [
+		uniqueIndex("idx_workflow_presets_root").on(table.rootId, table.kind, table.nameKey),
+		uniqueIndex("idx_workflow_presets_user").on(table.userId, table.kind, table.nameKey),
+		check("ck_workflow_preset_scope", sql`(${table.rootId} is null) <> (${table.userId} is null)`),
+	],
+);
+
+export const workflowContextSummaries = sqliteTable(
+	"workflow_context_summaries",
+	{
+		targetId: text("target_id")
+			.primaryKey()
+			.references(() => workflowMembers.narratorId, { onDelete: "cascade" }),
+		sourceId: text("source_id").references(() => workflowMembers.narratorId, {
+			onDelete: "set null",
+		}),
+		actorId: text("actor_id").notNull(),
+		sourceVersion: integer("source_version").notNull(),
+		targetVersion: integer("target_version").notNull(),
+		model: text("model").notNull(),
+		status: text("status", { enum: ["pending", "running", "succeeded", "failed", "skipped"] })
+			.notNull()
+			.default("pending"),
+		failure: text("failure", {
+			enum: [
+				"timeout",
+				"generation_failed",
+				"source_changed",
+				"target_changed",
+				"unavailable",
+				"interrupted",
+			],
+		}),
+		attempt: integer("attempt").notNull().default(0),
+		queueEpoch: text("queue_epoch").notNull(),
+		queuedAt: text("queued_at").notNull(),
+	},
+	(table) => [
+		index("idx_workflow_context_summary_queue").on(table.status, table.queuedAt, table.targetId),
+		index("idx_workflow_context_summary_source").on(table.sourceId),
+	],
+);
+
+export const workflowEdgeTypes = sqliteTable(
+	"workflow_edge_types",
+	{
+		id: text("id").primaryKey(),
+		rootId: text("root_id")
+			.notNull()
+			.references(() => workflows.rootId, { onDelete: "cascade" }),
+		name: text("name").notNull(),
+		nameFold: text("name_fold").notNull(),
+	},
+	(table) => [uniqueIndex("idx_workflow_type_name").on(table.rootId, table.nameFold)],
+);
+
+export const workflowEdges = sqliteTable(
+	"workflow_edges",
+	{
+		id: text("id").primaryKey(),
+		rootId: text("root_id")
+			.notNull()
+			.references(() => workflows.rootId, { onDelete: "cascade" }),
+		fromId: text("from_id")
+			.notNull()
+			.references(() => workflowMembers.narratorId, { onDelete: "cascade" }),
+		toId: text("to_id")
+			.notNull()
+			.references(() => workflowMembers.narratorId, { onDelete: "cascade" }),
+		typeId: text("type_id").references(() => workflowEdgeTypes.id, { onDelete: "set null" }),
+		prompt: text("prompt").notNull(),
+		rule: text("send_rule", { mode: "json" }).$type<WorkflowSendRule>(),
+		revision: integer("revision").notNull().default(0),
+	},
+	(table) => [
+		uniqueIndex("idx_workflow_edge_direction").on(table.fromId, table.toId),
+		index("idx_workflow_edge_to").on(table.toId),
+		index("idx_workflow_edge_root").on(table.rootId),
+		check("ck_workflow_edge_distinct", sql`${table.fromId} <> ${table.toId}`),
+	],
+);
+
+export const workflowOperations = sqliteTable(
+	"workflow_operations",
+	{
+		id: text("id").primaryKey(),
+		actorId: text("actor_id").notNull(),
+		scopeKey: text("scope_key").notNull(),
+		kind: text("kind", { enum: ["create", "add", "archive", "remove"] }).notNull(),
+		state: text("state", { enum: ["pending", "succeeded", "failed", "unknown"] })
+			.notNull()
+			.default("pending"),
+		proposal: text("proposal").notNull(),
+		resultId: text("result_id"),
+		createdAt: text("created_at").notNull(),
+	},
+	(table) => [index("idx_workflow_operation_scope").on(table.scopeKey, table.state)],
+);
+
+export const workflowWorktreeTasks = sqliteTable(
+	"workflow_worktree_tasks",
+	{
+		id: text("id").primaryKey(),
+		rootId: text("root_id")
+			.notNull()
+			.references(() => workflows.rootId, { onDelete: "cascade" }),
+		actorId: text("actor_id")
+			.notNull()
+			.references(() => users.id, { onDelete: "cascade" }),
+		sourceId: text("source_id").notNull(),
+		operationId: text("operation_id").notNull().unique(),
+		proposal: text("proposal").notNull(),
+		options: text("options", { mode: "json" }).$type<WorkflowWorktreeTaskOptions>(),
+		requirement: text("requirement"),
+		title: text("title"),
+		branch: text("branch"),
+		createdId: text("created_id").references(() => narrators.id, { onDelete: "set null" }),
+		status: text("status").$type<WorkflowWorktreeTaskStatus>().notNull().default("queued"),
+		failure: text("failure").$type<WorkflowWorktreeTaskFailure>(),
+		attempt: integer("attempt").notNull().default(0),
+		queueEpoch: text("queue_epoch").notNull(),
+		queuedAt: text("queued_at").notNull(),
+		updatedAt: text("updated_at").notNull(),
+	},
+	(table) => [
+		index("idx_workflow_worktree_task_scope").on(
+			table.rootId,
+			table.actorId,
+			table.updatedAt,
+			table.id,
+		),
+		index("idx_workflow_worktree_task_queue").on(table.status, table.queuedAt, table.id),
+		index("idx_workflow_worktree_task_actor").on(table.actorId),
+		index("idx_workflow_worktree_task_result").on(table.createdId),
+	],
+);
+export const workflowChecks = sqliteTable(
+	"workflow_checks",
+	{
+		id: text("id").primaryKey(),
+		sourceMessageId: text("source_message_id").references(() => narratorMessages.id, {
+			onDelete: "cascade",
+		}),
+		event: text("event", { mode: "json" }).$type<{
+			kind: WorkflowDispatchEvent;
+			routes: Array<{ id: string; revision: number }>;
+			humanInput?: string;
+			triggerSource?: WorkflowTriggerSource;
+			checkoutPath?: string;
+			expiresAt?: number;
+		}>(),
+		rootId: text("root_id")
+			.notNull()
+			.references(() => workflows.rootId, { onDelete: "cascade" }),
+		narratorId: text("narrator_id")
+			.notNull()
+			.references(() => workflowMembers.narratorId, { onDelete: "cascade" }),
+		actorId: text("actor_id").notNull(),
+		locale: text("locale").notNull(),
+		input: text("input").notNull(),
+		output: text("output").notNull(),
+		chainJson: text("chain_json", { mode: "json" }).$type<{ id: string; edgeIds: string[] }>(),
+		status: text("status", { enum: ["pending", "running", "skipped", "sent", "failed"] })
+			.notNull()
+			.default("pending"),
+		sent: integer("sent").notNull().default(0),
+		error: text("error"),
+		createdAt: text("created_at").notNull(),
+	},
+	(table) => [
+		index("idx_workflow_check_root_created").on(table.rootId, table.createdAt),
+		index("idx_workflow_check_queue").on(table.status, table.createdAt),
+		index("idx_workflow_check_source_message").on(table.sourceMessageId),
+	],
+);
+
+export const workflowDeliveries = sqliteTable(
+	"workflow_deliveries",
+	{
+		checkId: text("check_id")
+			.notNull()
+			.references(() => workflowChecks.id, { onDelete: "cascade" }),
+		edgeId: text("edge_id").notNull(),
+		edgeRevision: integer("edge_revision").notNull(),
+		recipientId: text("recipient_id").notNull(),
+		recipientMessageId: text("recipient_message_id"),
+		chainId: text("chain_id").notNull(),
+		text: text("text").notNull(),
+		state: text("state", { enum: ["pending", "queued", "delivered", "cancelled", "failed"] })
+			.notNull()
+			.default("pending"),
+	},
+	(table) => [
+		primaryKey({ columns: [table.checkId, table.edgeId] }),
+		uniqueIndex("idx_workflow_delivery_chain_edge").on(table.chainId, table.edgeId),
+		uniqueIndex("idx_workflow_delivery_message").on(table.recipientMessageId),
+		index("idx_workflow_delivery_pending").on(table.state, table.checkId),
 	],
 );
 

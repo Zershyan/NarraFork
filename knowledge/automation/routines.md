@@ -1,7 +1,7 @@
 ---
 id: automation.routines
 title: 例程与可选工具
-summary: manual / auto / resident 三段式、项目层覆盖。
+summary: manual / auto / resident 三段式、项目层覆盖，以及「套路」中的个人工作流全局预设。
 anchors:
   - server/services/command-service.ts
   - server/services/routine-service.ts
@@ -11,6 +11,21 @@ anchors:
   - server/services/tool-loading-service.ts
   - frontend/hooks/useRoutines.ts
   - frontend/routes/routines/index.tsx
+  - shared/workflow.ts#WorkflowGlobalPresetUpdate
+  - server/lib/validators/workflows.ts#workflowGlobalPresetUpdateSchema
+  - server/routes/workflows.ts
+  - server/services/workflow-settings.ts
+  - server/services/workflow-service.test.ts
+  - frontend/lib/api/workflows.ts
+  - frontend/components/narrator/workflow/WorkflowPresets.tsx
+  - frontend/components/narrator/workflow/WorkflowGlobalPresets.tsx
+  - frontend/components/narrator/workflow/WorkflowPresetForm.tsx
+  - frontend/components/narrator/workflow/WorkflowRuleChoice.tsx
+  - frontend/components/narrator/workflow/WorkflowConnectionDialog.tsx
+  - frontend/components/narrator/workflow/WorkflowDirectionForm.tsx
+  - frontend/components/narrator/workflow/WorkflowDuties.tsx
+  - frontend/components/narrator/workflow/workflow.browser-fixture.tsx
+  - frontend/components/narrator/workflow/workflow.browser.test.ts
 keywords:
   - /api/routines
   - toolModes
@@ -26,8 +41,14 @@ keywords:
   - 手动
   - 自动
   - 例程
+  - 工作流预设
+  - 连线发送规则
+  - 会话职责
+  - /api/workflows/presets/global
+  - WORKFLOW_PRESET_CHANGED
+  - WORKFLOW_PRESET_EXISTS
 status: draft
-verified_at: bfb98e4e0f19a78da8783b49c444eae13e857448
+verified_at: 646a9fe02b02bda79903d05fe9332fc6479cecca
 ---
 # 例程与可选工具
 
@@ -49,6 +70,11 @@ verified_at: bfb98e4e0f19a78da8783b49c444eae13e857448
 
 - 前端：`frontend/hooks/useRoutines.ts` 以查询键 `routines`、`project-routines` 缓存并乐观更新；页面 `frontend/routes/routines/index.tsx`（同目录另有 `tool-permissions.tsx`）。
 
+## 工作流预设
+- 「套路 → 工作流预设」是个人管理入口，不是可选工具的启用开关。`GET /api/workflows/presets/global` 无需工作流 ID，只列当前账号的全局发送条件、发送内容和会话职责，每类最多 `WORKFLOW_LIMITS.presetsPerKind` 项。新增仍在配置连线或职责时另存。
+- `PATCH /api/workflows/presets/global/:presetId` 按用户、全局范围、类别和 ID 定位；内置规则只是可选值，不是可编辑的记录。请求携带原名称和原值 `expected`，完全相同的重试直接返回；过期或同类重名返回 409。旧的根会话职责更新接口保留根访问检查并复用同一事务。
+- 三个入口共用 `WorkflowPresetForm`，保存后按登录身份刷新预设列表。应用预设复制值而非绑定 ID；若已选的规则预设变了，连线表单回显草稿中的原值，只有重新选择才应用新值。
+
 ## 从哪读起
 - `shared/routine-modes.ts`：纯函数的模式解析与写入（无依赖，前后端共用）。
 - `server/lib/builtin-routines.ts`：内置清单（本版本含 20 个 tool 类）。
@@ -59,6 +85,7 @@ verified_at: bfb98e4e0f19a78da8783b49c444eae13e857448
 - 加一个内置例程：`server/lib/builtin-routines.ts` 的清单（类型 tool/command/skill、`defaultEnabled`）；`tool-loading-service.ts:buildCandidates` 决定 `auto` 的可发现范围。
 - 改模式语义或存储：`shared/routine-modes.ts`（前后端共用，纯函数）、`routine-service.ts`、旧的 `enabledRoutines/disabledRoutines` 双向投射、项目 `chapterSettings.routines` 一起；`shared/routine-modes.test.ts` 守着解析与写入规则。
 - 不变量：只有 `resident` 算预加载；项目层先于全局层；设置模式必须是 tool 例程；`auto` 不进旧列表。
+- 改工作流预设时，同时检查 `workflow-service.test.ts` 的作用域与冲突用例、`workflow.browser.test.ts` 的套路和工作流配置交互，不能用更新预设替代保存连线或职责。
 
 ## 相关
 - [技能](skills.md)

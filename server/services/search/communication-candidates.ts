@@ -53,6 +53,7 @@ if (hotOnce("narrafork.communicationAccessEpoch.listener"))
 		if (
 			event.type === "auth:changed" ||
 			event.type === "narrator:deleted" ||
+			event.type === "narrator:communication_changed" ||
 			(event.type === "narrator:status_changed" && event.status === "archived") ||
 			event.type.endsWith(":access_changed") ||
 			event.type === "trait-layer:changed" ||

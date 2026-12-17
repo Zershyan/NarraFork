@@ -19,6 +19,11 @@ import { rememberArchivedTabPlacement, restoreArchivedTabPlacement } from "./rec
 import { prepareNarratorArchive, repairArchivedNarrator } from "./subagent-lifecycle";
 import { closeSubagentResources } from "./subagent-resources";
 import { personActor, runAsTeamStatusActor } from "./teams/team-records";
+import {
+	assertWorkflowArchiveAllowed,
+	bumpWorkflowEdges,
+	getWorkflowMembership,
+} from "./workflow-membership";
 
 const MAX_CASCADE_CHILDREN = 200;
 
@@ -54,6 +59,7 @@ export async function transitionNarratorArchiveGroup(
 	const archiving = target === "archived";
 	return withNarratorMutationAdmission(parentId, async () => {
 		const parent = await loadNarratorForAccess(parentId, principal, "write");
+		assertWorkflowArchiveAllowed(parentId);
 		if ((parent.status === "archived") === archiving) {
 			if (archiving) {
 				try {
@@ -150,6 +156,7 @@ async function transitionAdmittedGroup(
 				};
 				const updatedParent = updated(parentId, false);
 				if (!updatedParent) throw new ValidationError("Parent session could not be updated");
+				if (getWorkflowMembership(parentId, tx)?.role === "root") bumpWorkflowEdges(tx, parentId);
 				const updatedChildren = children
 					.flatMap((child) => (child ? [updated(child.id, true)] : []))
 					.filter((row) => row !== undefined);

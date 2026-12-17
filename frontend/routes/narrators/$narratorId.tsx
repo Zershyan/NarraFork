@@ -10,18 +10,41 @@ import {
 } from "@tanstack/react-router";
 import type { Direction } from "dockview-react";
 import type React from "react";
-import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+	lazy,
+	memo,
+	type ReactNode,
+	Suspense,
+	useCallback,
+	useEffect,
+	useMemo,
+	useRef,
+	useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { clearHighlightCache } from "../../components/narrator/markdown/highlight-cache";
 import { NarratorPanelSkeleton } from "../../components/narrator/NarratorPanelSkeleton";
 import { serializeSeedEnvelope } from "../../components/narrator/panels/layout-envelope";
+import {
+	WORKFLOW_VIEW_WIDTHS,
+	WorkflowViewControl,
+	workflowTitleBadge,
+} from "../../components/narrator/workflow/WorkflowViewControl";
+import {
+	WorkflowGraphHeader,
+	WorkflowViewFrame,
+} from "../../components/narrator/workflow/WorkflowViewFrame";
 import { twoNarratorWorkspaceSeed } from "../../components/narrator/workspace/dockview-layout";
 import { readOpeningLod } from "../../hooks/useNarratorLod";
 import { getAuthSnapshot } from "../../lib/api/client";
 import { lazyWithRetry } from "../../lib/lazy-with-retry";
 import { narratorLoadingMetrics } from "../../lib/narrator-loading-metrics";
 import { queryClient } from "../../lib/query-client";
-import { getRecentTabsScope, useRecentTabsScope } from "../../lib/recent-tabs-owner";
+import {
+	getRecentTabsScope,
+	type RecentTabsScope,
+	useRecentTabsScope,
+} from "../../lib/recent-tabs-owner";
 import { clearShikiTokenCache } from "../../lib/shiki-token-cache";
 
 // Lazy-loaded heavy panels — not needed for first paint (mobile drawers)
@@ -63,6 +86,7 @@ import {
 } from "../../hooks/useRecentTabs";
 import { useCanOpenTerminals, useCreateNarratorTerminal } from "../../hooks/useTerminals";
 import { useUserPreferences } from "../../hooks/useUserPreferences";
+import { useWorkflowLayout } from "../../hooks/useWorkflowLayout";
 import { api } from "../../lib/api";
 import { REMOTE_BUILD } from "../../lib/build-target";
 import { APP_HISTORY_SENTINEL, pushHistorySentinel } from "../../lib/history-state";
@@ -83,6 +107,7 @@ import {
 } from "../../lib/safe-area";
 import { isTeamArrival, teamArrivalState } from "../../lib/team-session-link";
 import { useWcoTitlebarRows } from "../../lib/wco-titlebar";
+import { readWorkflowLayout, type WorkflowView } from "../../lib/workflow-ui";
 
 export const Route = createFileRoute("/narrators/$narratorId")({
 	component: NarratorDetailPage,
@@ -250,7 +275,29 @@ function NarratorDetailPage() {
 	const { data: userPrefs, isLoading: userPrefsLoading } = useUserPreferences();
 
 	// First visit: register after this credential has a verified identity.
-	const visitGeneration = useRecentTabsScope()?.authGeneration;
+	const recentScope = useRecentTabsScope();
+	const visitGeneration = recentScope?.authGeneration;
+	const [workflowSelection, setWorkflowSelection] = useState<{
+		scope: RecentTabsScope;
+		rootId: string;
+		id: string;
+		title: string;
+	} | null>(null);
+	// 只对画布中已授权的卡片做过渡，不信任 URL 传入的工作流身份。
+	const loadingWorkflowSelection =
+		narratorLoading &&
+		workflowSelection?.scope === recentScope &&
+		workflowSelection.id === narratorId
+			? workflowSelection
+			: null;
+	const workflowRootId = !narratorError
+		? (narrator?.workflow?.rootId ?? loadingWorkflowSelection?.rootId)
+		: undefined;
+	const {
+		view: workflowView,
+		split: workflowSplit,
+		remember: rememberWorkflowLayout,
+	} = useWorkflowLayout(recentScope, workflowRootId, narratorId, search?.workflowView);
 	const visitOrigin = useMemo(
 		() => ({ narratorId, generation: getAuthSnapshot().generation }),
 		[narratorId],
@@ -270,7 +317,7 @@ function NarratorDetailPage() {
 		// An archived session must not be re-registered: archiving the one being viewed
 		// flips its status here, and re-running this effect would resurrect the tab that
 		// the archive just removed. Interacting auto-unarchives it, which re-registers.
-		if (narratorStatus === "archived") return;
+		if (narratorStatus === "archived" || narrator.workflow?.role === "worktree") return;
 		if (isModelTrace) return;
 		// A team visit registers no session tab while the session is the team's coordinator; once
 		// the team is disbanded (the trait goes, live or before a reload) the visit is to the
@@ -385,6 +432,66 @@ function NarratorDetailPage() {
 	const { t: tn } = useTranslation("narrator");
 	const { t: tt } = useTranslation("terminal");
 	const navigate = useNavigate();
+	const onWorkflowView = useCallback(
+		(view: WorkflowView) => {
+			rememberWorkflowLayout({ view, split: workflowSplit });
+			void navigate({
+				to: "/narrators/$narratorId",
+				params: { narratorId },
+				search: (previous) => ({
+					...previous,
+					workflowView: view,
+				}),
+				hash: location.hash,
+				replace: true,
+			});
+		},
+		[navigate, narratorId, location.hash, rememberWorkflowLayout, workflowSplit],
+	);
+	const workflowTitleControl = useMemo(
+		() => ({
+			...WORKFLOW_VIEW_WIDTHS,
+			render: (compact: boolean) => (
+				<WorkflowViewControl view={workflowView} onView={onWorkflowView} compact={compact} />
+			),
+		}),
+		[workflowView, onWorkflowView],
+	);
+	const openWorkflowSession = useCallback(
+		(id: string, title: string) => {
+			if (!recentScope || !workflowRootId) return;
+			const view = readWorkflowLayout(recentScope.userId, workflowRootId, id, "split").view;
+			if (id === narratorId) {
+				if (workflowView !== view) {
+					void navigate({
+						to: "/narrators/$narratorId",
+						params: { narratorId },
+						search: (previous) => ({ ...previous, workflowView: view }),
+						hash: location.hash,
+						replace: true,
+					});
+				}
+				return;
+			}
+			setWorkflowSelection({ scope: recentScope, rootId: workflowRootId, id, title });
+			void navigate({
+				to: "/narrators/$narratorId",
+				params: { narratorId: id },
+				search: { ...(fromWorkspace ? { from, workspaceId } : {}), workflowView: view },
+			});
+		},
+		[
+			recentScope,
+			workflowRootId,
+			narratorId,
+			navigate,
+			workflowView,
+			location.hash,
+			fromWorkspace,
+			from,
+			workspaceId,
+		],
+	);
 
 	// Switch a bot between its conversation and its monitor, keeping where it was opened
 	// from. Opened from the conversation, the monitor is a step forward that closing
@@ -583,7 +690,8 @@ function NarratorDetailPage() {
 	// The page root mounts once the narrator has loaded (the skeleton is returned before
 	// it) and again on every switch to another session, so the title-bar marks follow the
 	// element rather than a ref object.
-	const titlebarRootRef = useWcoTitlebarRows(!narratorLoading && !!narrator);
+	const titlebarReady = (!narratorLoading && !!narrator) || !!workflowRootId;
+	const titlebarRootRef = useWcoTitlebarRows(titlebarReady);
 	// Ref for drag-to-split drop zone detection, and the title-bar root.
 	const mergedRef = useCallback(
 		(el: HTMLDivElement | null) => {
@@ -592,6 +700,38 @@ function NarratorDetailPage() {
 		},
 		[titlebarRootRef],
 	);
+	const workflowChatRef = useCallback((el: HTMLDivElement | null) => {
+		pageBoxRef.current = el;
+	}, []);
+	const inWorkflow = !!workflowRootId && !!recentScope;
+	const withWorkflow = (chat: ReactNode) =>
+		workflowRootId && recentScope ? (
+			<WorkflowViewFrame
+				key={workflowRootId}
+				rootId={workflowRootId}
+				scope={recentScope}
+				narratorId={narratorId}
+				view={workflowView}
+				split={workflowSplit}
+				onSplitChange={(split) => rememberWorkflowLayout({ view: "split", split })}
+				onOpenSession={openWorkflowSession}
+				titlebarRef={titlebarRootRef}
+				graphHeader={
+					<WorkflowGraphHeader
+						narratorId={narratorId}
+						title={narratorTitle ?? loadingWorkflowSelection?.title}
+						view={workflowView}
+						onView={onWorkflowView}
+						onBack={onBack}
+						mobile={!REMOTE_BUILD && isMobile}
+					/>
+				}
+			>
+				{chat}
+			</WorkflowViewFrame>
+		) : (
+			chat
+		);
 
 	// Loading states take the loaded page's place exactly: full bleed and a title-bar page with no
 	// title-bar rows yet. Under WCO the shell's strip above Main would otherwise push them down by
@@ -605,10 +745,10 @@ function NarratorDetailPage() {
 	} as const;
 
 	if (narratorLoading)
-		return (
-			<Box {...loadingRootProps}>
+		return withWorkflow(
+			<Box {...(inWorkflow ? { h: "100%" } : loadingRootProps)}>
 				<NarratorPanelSkeleton />
-			</Box>
+			</Box>,
 		);
 	if (narratorError || !narrator) {
 		const errorKey = narratorError ? routeErrorKey(narratorError) : "missing";
@@ -666,7 +806,7 @@ function NarratorDetailPage() {
 		);
 
 	// The provider and portal owner never cross the responsive identity boundary.
-	return (
+	return withWorkflow(
 		<NarratorDockProvider
 			key={narratorId}
 			narratorId={narratorId}
@@ -674,12 +814,11 @@ function NarratorDetailPage() {
 			onBack={hasBack ? onBack : null}
 		>
 			<Box
-				ref={mergedRef}
-				// WCO stays active when a desktop window uses the narrow/mobile layout.
-				data-nf-wco-titlebar
-				h={APP_SHELL_FULL_BLEED_HEIGHT}
-				mx="calc(var(--mantine-spacing-md) * -1)"
-				my="calc(var(--mantine-spacing-md) * -1)"
+				ref={inWorkflow ? workflowChatRef : mergedRef}
+				data-nf-wco-titlebar={!inWorkflow || undefined}
+				h={inWorkflow ? "100%" : APP_SHELL_FULL_BLEED_HEIGHT}
+				mx={inWorkflow ? undefined : "calc(var(--mantine-spacing-md) * -1)"}
+				my={inWorkflow ? undefined : "calc(var(--mantine-spacing-md) * -1)"}
 				style={{
 					display: "flex",
 					flexDirection: "column",
@@ -700,6 +839,8 @@ function NarratorDetailPage() {
 									ownsHorizontalSafeArea={isMobile}
 									compact={compact}
 									onHeaderPointerDown={isMobile ? undefined : onHeaderPointerDown}
+									titleControl={inWorkflow ? workflowTitleControl : undefined}
+									titleBadge={inWorkflow ? workflowTitleBadge : undefined}
 									onViewSubagentSession={onViewSubagentSession}
 									highlightMessageId={highlightMessageId}
 									highlightNeedle={highlightNeedle}
@@ -811,6 +952,6 @@ function NarratorDetailPage() {
 					/>
 				)}
 			</Box>
-		</NarratorDockProvider>
+		</NarratorDockProvider>,
 	);
 }

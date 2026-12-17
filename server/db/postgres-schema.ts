@@ -1109,6 +1109,264 @@ export const narratorTurns = pgTable(
 	],
 );
 
+export const workflows = pgTable(
+	"workflows",
+	{
+		rootId: text("root_id")
+			.primaryKey()
+			.notNull()
+			.references((): PgColumn => narrators.id, { onDelete: "cascade" }),
+		repositoryKey: text("repository_key").notNull(),
+		repositoryPath: text("repository_path").notNull(),
+		revision: integer("revision").notNull().default(0),
+		gitState: text("git_state").notNull().default("ready"),
+	},
+	(table) => [uniqueIndex("idx_workflow_repository").on(table.repositoryKey)],
+);
+
+export const workflowMembers = pgTable(
+	"workflow_members",
+	{
+		narratorId: text("narrator_id")
+			.primaryKey()
+			.notNull()
+			.references((): PgColumn => narrators.id, { onDelete: "cascade" }),
+		rootId: text("root_id")
+			.notNull()
+			.references((): PgColumn => workflows.rootId, { onDelete: "cascade" }),
+		registration: text("registration"),
+		path: text("path").notNull(),
+		branch: text("branch"),
+		label: text("label"),
+		state: text("state").notNull().default("active"),
+		x: doublePrecision("x").notNull().default(0),
+		y: doublePrecision("y").notNull().default(0),
+		duties: jsonText("duties"),
+		dutyRevision: integer("duty_revision").notNull().default(0),
+	},
+	(table) => [
+		uniqueIndex("idx_workflow_member_registration").on(table.rootId, table.registration),
+		index("idx_workflow_member_root_state").on(table.rootId, table.state),
+	],
+);
+
+export const workflowNavigationPreferences = pgTable(
+	"workflow_navigation_preferences",
+	{
+		userId: text("user_id")
+			.notNull()
+			.references((): PgColumn => users.id, { onDelete: "cascade" }),
+		rootId: text("root_id")
+			.notNull()
+			.references((): PgColumn => workflows.rootId, { onDelete: "cascade" }),
+		order: jsonText("child_order").notNull(),
+		pinned: jsonText("pinned_children").notNull(),
+		revision: integer("revision").notNull(),
+	},
+	(table) => [
+		index("idx_workflow_navigation_root").on(table.rootId),
+		primaryKey({ columns: [table.userId, table.rootId] }),
+	],
+);
+
+export const workflowPresets = pgTable(
+	"workflow_presets",
+	{
+		id: text("id").primaryKey().notNull(),
+		rootId: text("root_id").references((): PgColumn => workflows.rootId, { onDelete: "cascade" }),
+		userId: text("user_id").references((): PgColumn => users.id, { onDelete: "cascade" }),
+		kind: text("kind").notNull(),
+		name: text("name").notNull(),
+		nameKey: text("name_key").notNull(),
+		value: jsonText("value").notNull(),
+	},
+	(table) => [
+		uniqueIndex("idx_workflow_presets_root").on(table.rootId, table.kind, table.nameKey),
+		uniqueIndex("idx_workflow_presets_user").on(table.userId, table.kind, table.nameKey),
+		check("ck_workflow_preset_scope", sql.raw('("root_id" is null) <> ("user_id" is null)')),
+	],
+);
+
+export const workflowContextSummaries = pgTable(
+	"workflow_context_summaries",
+	{
+		targetId: text("target_id").primaryKey().notNull(),
+		sourceId: text("source_id"),
+		actorId: text("actor_id").notNull(),
+		sourceVersion: integer("source_version").notNull(),
+		targetVersion: integer("target_version").notNull(),
+		model: text("model").notNull(),
+		status: text("status").notNull().default("pending"),
+		failure: text("failure"),
+		attempt: integer("attempt").notNull().default(0),
+		queueEpoch: text("queue_epoch").notNull(),
+		queuedAt: text("queued_at").notNull(),
+	},
+	(table) => [
+		index("idx_workflow_context_summary_queue").on(table.status, table.queuedAt, table.targetId),
+		index("idx_workflow_context_summary_source").on(table.sourceId),
+		foreignKey({
+			name: "workflow_context_summaries_target_id_workflow_mem_2404e0d27c_fk",
+			columns: [table.targetId],
+			foreignColumns: [workflowMembers.narratorId],
+		}).onDelete("cascade"),
+		foreignKey({
+			name: "workflow_context_summaries_source_id_workflow_mem_be61e2142e_fk",
+			columns: [table.sourceId],
+			foreignColumns: [workflowMembers.narratorId],
+		}).onDelete("set null"),
+	],
+);
+
+export const workflowEdgeTypes = pgTable(
+	"workflow_edge_types",
+	{
+		id: text("id").primaryKey().notNull(),
+		rootId: text("root_id")
+			.notNull()
+			.references((): PgColumn => workflows.rootId, { onDelete: "cascade" }),
+		name: text("name").notNull(),
+		nameFold: text("name_fold").notNull(),
+	},
+	(table) => [uniqueIndex("idx_workflow_type_name").on(table.rootId, table.nameFold)],
+);
+
+export const workflowEdges = pgTable(
+	"workflow_edges",
+	{
+		id: text("id").primaryKey().notNull(),
+		rootId: text("root_id")
+			.notNull()
+			.references((): PgColumn => workflows.rootId, { onDelete: "cascade" }),
+		fromId: text("from_id")
+			.notNull()
+			.references((): PgColumn => workflowMembers.narratorId, { onDelete: "cascade" }),
+		toId: text("to_id")
+			.notNull()
+			.references((): PgColumn => workflowMembers.narratorId, { onDelete: "cascade" }),
+		typeId: text("type_id").references((): PgColumn => workflowEdgeTypes.id, {
+			onDelete: "set null",
+		}),
+		prompt: text("prompt").notNull(),
+		rule: jsonText("send_rule"),
+		revision: integer("revision").notNull().default(0),
+	},
+	(table) => [
+		uniqueIndex("idx_workflow_edge_direction").on(table.fromId, table.toId),
+		index("idx_workflow_edge_to").on(table.toId),
+		index("idx_workflow_edge_root").on(table.rootId),
+		check("ck_workflow_edge_distinct", sql.raw('"from_id" <> "to_id"')),
+	],
+);
+
+export const workflowOperations = pgTable(
+	"workflow_operations",
+	{
+		id: text("id").primaryKey().notNull(),
+		actorId: text("actor_id").notNull(),
+		scopeKey: text("scope_key").notNull(),
+		kind: text("kind").notNull(),
+		state: text("state").notNull().default("pending"),
+		proposal: text("proposal").notNull(),
+		resultId: text("result_id"),
+		createdAt: text("created_at").notNull(),
+	},
+	(table) => [index("idx_workflow_operation_scope").on(table.scopeKey, table.state)],
+);
+
+export const workflowWorktreeTasks = pgTable(
+	"workflow_worktree_tasks",
+	{
+		id: text("id").primaryKey().notNull(),
+		rootId: text("root_id")
+			.notNull()
+			.references((): PgColumn => workflows.rootId, { onDelete: "cascade" }),
+		actorId: text("actor_id")
+			.notNull()
+			.references((): PgColumn => users.id, { onDelete: "cascade" }),
+		sourceId: text("source_id").notNull(),
+		operationId: text("operation_id").notNull().unique(),
+		proposal: text("proposal").notNull(),
+		options: jsonText("options"),
+		requirement: text("requirement"),
+		title: text("title"),
+		branch: text("branch"),
+		createdId: text("created_id").references((): PgColumn => narrators.id, {
+			onDelete: "set null",
+		}),
+		status: text("status").notNull().default("queued"),
+		failure: text("failure"),
+		attempt: integer("attempt").notNull().default(0),
+		queueEpoch: text("queue_epoch").notNull(),
+		queuedAt: text("queued_at").notNull(),
+		updatedAt: text("updated_at").notNull(),
+	},
+	(table) => [
+		index("idx_workflow_worktree_task_scope").on(
+			table.rootId,
+			table.actorId,
+			table.updatedAt,
+			table.id,
+		),
+		index("idx_workflow_worktree_task_queue").on(table.status, table.queuedAt, table.id),
+		index("idx_workflow_worktree_task_actor").on(table.actorId),
+		index("idx_workflow_worktree_task_result").on(table.createdId),
+	],
+);
+
+export const workflowChecks = pgTable(
+	"workflow_checks",
+	{
+		id: text("id").primaryKey().notNull(),
+		sourceMessageId: text("source_message_id").references((): PgColumn => narratorMessages.id, {
+			onDelete: "cascade",
+		}),
+		event: jsonText("event"),
+		rootId: text("root_id")
+			.notNull()
+			.references((): PgColumn => workflows.rootId, { onDelete: "cascade" }),
+		narratorId: text("narrator_id")
+			.notNull()
+			.references((): PgColumn => workflowMembers.narratorId, { onDelete: "cascade" }),
+		actorId: text("actor_id").notNull(),
+		locale: text("locale").notNull(),
+		input: text("input").notNull(),
+		output: text("output").notNull(),
+		chainJson: jsonText("chain_json"),
+		status: text("status").notNull().default("pending"),
+		sent: integer("sent").notNull().default(0),
+		error: text("error"),
+		createdAt: text("created_at").notNull(),
+	},
+	(table) => [
+		index("idx_workflow_check_root_created").on(table.rootId, table.createdAt),
+		index("idx_workflow_check_queue").on(table.status, table.createdAt),
+		index("idx_workflow_check_source_message").on(table.sourceMessageId),
+	],
+);
+
+export const workflowDeliveries = pgTable(
+	"workflow_deliveries",
+	{
+		checkId: text("check_id")
+			.notNull()
+			.references((): PgColumn => workflowChecks.id, { onDelete: "cascade" }),
+		edgeId: text("edge_id").notNull(),
+		edgeRevision: integer("edge_revision").notNull(),
+		recipientId: text("recipient_id").notNull(),
+		recipientMessageId: text("recipient_message_id"),
+		chainId: text("chain_id").notNull(),
+		text: text("text").notNull(),
+		state: text("state").notNull().default("pending"),
+	},
+	(table) => [
+		uniqueIndex("idx_workflow_delivery_chain_edge").on(table.chainId, table.edgeId),
+		uniqueIndex("idx_workflow_delivery_message").on(table.recipientMessageId),
+		index("idx_workflow_delivery_pending").on(table.state, table.checkId),
+		primaryKey({ columns: [table.checkId, table.edgeId] }),
+	],
+);
+
 export const narratorBlockBackfill = pgTable(
 	"narrator_block_backfill",
 	{
@@ -4800,8 +5058,8 @@ export const teamWorkEvents = pgTable(
 );
 // biome-ignore format: coverage is parsed as strict JSON by parity tooling.
 export const POSTGRES_SCHEMA_COVERAGE = {
-  "tableCount": 156,
-  "columnCount": 2013,
+  "tableCount": 167,
+  "columnCount": 2111,
   "tables": [
     {
       "exportName": "permissionRuleRequests",
@@ -10993,6 +11251,1425 @@ export const POSTGRES_SCHEMA_COVERAGE = {
       "foreignKeys": [],
       "uniqueConstraints": [],
       "primaryKeys": []
+    },
+    {
+      "exportName": "workflows",
+      "name": "workflows",
+      "columns": [
+        {
+          "property": "rootId",
+          "name": "root_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": true,
+          "unique": false,
+          "references": {
+            "table": "narrators",
+            "column": "id",
+            "onDelete": "cascade",
+            "constraintName": "workflows_root_id_narrators_id_fk"
+          },
+          "emitAsTableConstraint": false
+        },
+        {
+          "property": "repositoryKey",
+          "name": "repository_key",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "repositoryPath",
+          "name": "repository_path",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "revision",
+          "name": "revision",
+          "kind": "integer",
+          "pgType": "integer",
+          "notNull": true,
+          "primary": false,
+          "unique": false,
+          "defaultValue": "0",
+          "defaultExpression": "0"
+        },
+        {
+          "property": "gitState",
+          "name": "git_state",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false,
+          "defaultValue": "\"ready\"",
+          "defaultExpression": "\"ready\""
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_workflow_repository",
+          "columns": [
+            "repositoryKey"
+          ],
+          "unique": true
+        }
+      ],
+      "checks": [],
+      "checkDefinitions": [],
+      "foreignKeys": [],
+      "uniqueConstraints": [],
+      "primaryKeys": []
+    },
+    {
+      "exportName": "workflowMembers",
+      "name": "workflow_members",
+      "columns": [
+        {
+          "property": "narratorId",
+          "name": "narrator_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": true,
+          "unique": false,
+          "references": {
+            "table": "narrators",
+            "column": "id",
+            "onDelete": "cascade",
+            "constraintName": "workflow_members_narrator_id_narrators_id_fk"
+          },
+          "emitAsTableConstraint": false
+        },
+        {
+          "property": "rootId",
+          "name": "root_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false,
+          "references": {
+            "table": "workflows",
+            "column": "rootId",
+            "onDelete": "cascade",
+            "constraintName": "workflow_members_root_id_workflows_root_id_fk"
+          },
+          "emitAsTableConstraint": false
+        },
+        {
+          "property": "registration",
+          "name": "registration",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": false,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "path",
+          "name": "path",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "branch",
+          "name": "branch",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": false,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "label",
+          "name": "label",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": false,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "state",
+          "name": "state",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false,
+          "defaultValue": "\"active\"",
+          "defaultExpression": "\"active\""
+        },
+        {
+          "property": "x",
+          "name": "x",
+          "kind": "real",
+          "pgType": "double precision",
+          "notNull": true,
+          "primary": false,
+          "unique": false,
+          "defaultValue": "0",
+          "defaultExpression": "0"
+        },
+        {
+          "property": "y",
+          "name": "y",
+          "kind": "real",
+          "pgType": "double precision",
+          "notNull": true,
+          "primary": false,
+          "unique": false,
+          "defaultValue": "0",
+          "defaultExpression": "0"
+        },
+        {
+          "property": "duties",
+          "name": "duties",
+          "kind": "text",
+          "mode": "json",
+          "pgType": "text",
+          "notNull": false,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "dutyRevision",
+          "name": "duty_revision",
+          "kind": "integer",
+          "pgType": "integer",
+          "notNull": true,
+          "primary": false,
+          "unique": false,
+          "defaultValue": "0",
+          "defaultExpression": "0"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_workflow_member_registration",
+          "columns": [
+            "rootId",
+            "registration"
+          ],
+          "unique": true
+        },
+        {
+          "name": "idx_workflow_member_root_state",
+          "columns": [
+            "rootId",
+            "state"
+          ],
+          "unique": false
+        }
+      ],
+      "checks": [],
+      "checkDefinitions": [],
+      "foreignKeys": [],
+      "uniqueConstraints": [],
+      "primaryKeys": []
+    },
+    {
+      "exportName": "workflowNavigationPreferences",
+      "name": "workflow_navigation_preferences",
+      "columns": [
+        {
+          "property": "userId",
+          "name": "user_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false,
+          "references": {
+            "table": "users",
+            "column": "id",
+            "onDelete": "cascade",
+            "constraintName": "workflow_navigation_preferences_user_id_users_id_fk"
+          },
+          "emitAsTableConstraint": false
+        },
+        {
+          "property": "rootId",
+          "name": "root_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false,
+          "references": {
+            "table": "workflows",
+            "column": "rootId",
+            "onDelete": "cascade",
+            "constraintName": "workflow_navigation_preferences_root_id_workflows_root_id_fk"
+          },
+          "emitAsTableConstraint": false
+        },
+        {
+          "property": "order",
+          "name": "child_order",
+          "kind": "text",
+          "mode": "json",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "pinned",
+          "name": "pinned_children",
+          "kind": "text",
+          "mode": "json",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "revision",
+          "name": "revision",
+          "kind": "integer",
+          "pgType": "integer",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_workflow_navigation_root",
+          "columns": [
+            "rootId"
+          ],
+          "unique": false
+        }
+      ],
+      "checks": [],
+      "checkDefinitions": [],
+      "foreignKeys": [],
+      "uniqueConstraints": [],
+      "primaryKeys": [
+        {
+          "columns": [
+            "userId",
+            "rootId"
+          ]
+        }
+      ]
+    },
+    {
+      "exportName": "workflowPresets",
+      "name": "workflow_presets",
+      "columns": [
+        {
+          "property": "id",
+          "name": "id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": true,
+          "unique": false
+        },
+        {
+          "property": "rootId",
+          "name": "root_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": false,
+          "primary": false,
+          "unique": false,
+          "references": {
+            "table": "workflows",
+            "column": "rootId",
+            "onDelete": "cascade",
+            "constraintName": "workflow_presets_root_id_workflows_root_id_fk"
+          },
+          "emitAsTableConstraint": false
+        },
+        {
+          "property": "userId",
+          "name": "user_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": false,
+          "primary": false,
+          "unique": false,
+          "references": {
+            "table": "users",
+            "column": "id",
+            "onDelete": "cascade",
+            "constraintName": "workflow_presets_user_id_users_id_fk"
+          },
+          "emitAsTableConstraint": false
+        },
+        {
+          "property": "kind",
+          "name": "kind",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "name",
+          "name": "name",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "nameKey",
+          "name": "name_key",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "value",
+          "name": "value",
+          "kind": "text",
+          "mode": "json",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_workflow_presets_root",
+          "columns": [
+            "rootId",
+            "kind",
+            "nameKey"
+          ],
+          "unique": true
+        },
+        {
+          "name": "idx_workflow_presets_user",
+          "columns": [
+            "userId",
+            "kind",
+            "nameKey"
+          ],
+          "unique": true
+        }
+      ],
+      "checks": [
+        "ck_workflow_preset_scope"
+      ],
+      "checkDefinitions": [
+        {
+          "name": "ck_workflow_preset_scope",
+          "expression": "(\"root_id\" is null) <> (\"user_id\" is null)"
+        }
+      ],
+      "foreignKeys": [],
+      "uniqueConstraints": [],
+      "primaryKeys": []
+    },
+    {
+      "exportName": "workflowContextSummaries",
+      "name": "workflow_context_summaries",
+      "columns": [
+        {
+          "property": "targetId",
+          "name": "target_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": true,
+          "unique": false,
+          "references": {
+            "table": "workflowMembers",
+            "column": "narratorId",
+            "onDelete": "cascade",
+            "constraintName": "workflow_context_summaries_target_id_workflow_mem_2404e0d27c_fk"
+          },
+          "emitAsTableConstraint": true
+        },
+        {
+          "property": "sourceId",
+          "name": "source_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": false,
+          "primary": false,
+          "unique": false,
+          "references": {
+            "table": "workflowMembers",
+            "column": "narratorId",
+            "onDelete": "set null",
+            "constraintName": "workflow_context_summaries_source_id_workflow_mem_be61e2142e_fk"
+          },
+          "emitAsTableConstraint": true
+        },
+        {
+          "property": "actorId",
+          "name": "actor_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "sourceVersion",
+          "name": "source_version",
+          "kind": "integer",
+          "pgType": "integer",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "targetVersion",
+          "name": "target_version",
+          "kind": "integer",
+          "pgType": "integer",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "model",
+          "name": "model",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "status",
+          "name": "status",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false,
+          "defaultValue": "\"pending\"",
+          "defaultExpression": "\"pending\""
+        },
+        {
+          "property": "failure",
+          "name": "failure",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": false,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "attempt",
+          "name": "attempt",
+          "kind": "integer",
+          "pgType": "integer",
+          "notNull": true,
+          "primary": false,
+          "unique": false,
+          "defaultValue": "0",
+          "defaultExpression": "0"
+        },
+        {
+          "property": "queueEpoch",
+          "name": "queue_epoch",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "queuedAt",
+          "name": "queued_at",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_workflow_context_summary_queue",
+          "columns": [
+            "status",
+            "queuedAt",
+            "targetId"
+          ],
+          "unique": false
+        },
+        {
+          "name": "idx_workflow_context_summary_source",
+          "columns": [
+            "sourceId"
+          ],
+          "unique": false
+        }
+      ],
+      "checks": [],
+      "checkDefinitions": [],
+      "foreignKeys": [],
+      "uniqueConstraints": [],
+      "primaryKeys": []
+    },
+    {
+      "exportName": "workflowEdgeTypes",
+      "name": "workflow_edge_types",
+      "columns": [
+        {
+          "property": "id",
+          "name": "id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": true,
+          "unique": false
+        },
+        {
+          "property": "rootId",
+          "name": "root_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false,
+          "references": {
+            "table": "workflows",
+            "column": "rootId",
+            "onDelete": "cascade",
+            "constraintName": "workflow_edge_types_root_id_workflows_root_id_fk"
+          },
+          "emitAsTableConstraint": false
+        },
+        {
+          "property": "name",
+          "name": "name",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "nameFold",
+          "name": "name_fold",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_workflow_type_name",
+          "columns": [
+            "rootId",
+            "nameFold"
+          ],
+          "unique": true
+        }
+      ],
+      "checks": [],
+      "checkDefinitions": [],
+      "foreignKeys": [],
+      "uniqueConstraints": [],
+      "primaryKeys": []
+    },
+    {
+      "exportName": "workflowEdges",
+      "name": "workflow_edges",
+      "columns": [
+        {
+          "property": "id",
+          "name": "id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": true,
+          "unique": false
+        },
+        {
+          "property": "rootId",
+          "name": "root_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false,
+          "references": {
+            "table": "workflows",
+            "column": "rootId",
+            "onDelete": "cascade",
+            "constraintName": "workflow_edges_root_id_workflows_root_id_fk"
+          },
+          "emitAsTableConstraint": false
+        },
+        {
+          "property": "fromId",
+          "name": "from_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false,
+          "references": {
+            "table": "workflowMembers",
+            "column": "narratorId",
+            "onDelete": "cascade",
+            "constraintName": "workflow_edges_from_id_workflow_members_narrator_id_fk"
+          },
+          "emitAsTableConstraint": false
+        },
+        {
+          "property": "toId",
+          "name": "to_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false,
+          "references": {
+            "table": "workflowMembers",
+            "column": "narratorId",
+            "onDelete": "cascade",
+            "constraintName": "workflow_edges_to_id_workflow_members_narrator_id_fk"
+          },
+          "emitAsTableConstraint": false
+        },
+        {
+          "property": "typeId",
+          "name": "type_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": false,
+          "primary": false,
+          "unique": false,
+          "references": {
+            "table": "workflowEdgeTypes",
+            "column": "id",
+            "onDelete": "set null",
+            "constraintName": "workflow_edges_type_id_workflow_edge_types_id_fk"
+          },
+          "emitAsTableConstraint": false
+        },
+        {
+          "property": "prompt",
+          "name": "prompt",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "rule",
+          "name": "send_rule",
+          "kind": "text",
+          "mode": "json",
+          "pgType": "text",
+          "notNull": false,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "revision",
+          "name": "revision",
+          "kind": "integer",
+          "pgType": "integer",
+          "notNull": true,
+          "primary": false,
+          "unique": false,
+          "defaultValue": "0",
+          "defaultExpression": "0"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_workflow_edge_direction",
+          "columns": [
+            "fromId",
+            "toId"
+          ],
+          "unique": true
+        },
+        {
+          "name": "idx_workflow_edge_to",
+          "columns": [
+            "toId"
+          ],
+          "unique": false
+        },
+        {
+          "name": "idx_workflow_edge_root",
+          "columns": [
+            "rootId"
+          ],
+          "unique": false
+        }
+      ],
+      "checks": [
+        "ck_workflow_edge_distinct"
+      ],
+      "checkDefinitions": [
+        {
+          "name": "ck_workflow_edge_distinct",
+          "expression": "\"from_id\" <> \"to_id\""
+        }
+      ],
+      "foreignKeys": [],
+      "uniqueConstraints": [],
+      "primaryKeys": []
+    },
+    {
+      "exportName": "workflowOperations",
+      "name": "workflow_operations",
+      "columns": [
+        {
+          "property": "id",
+          "name": "id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": true,
+          "unique": false
+        },
+        {
+          "property": "actorId",
+          "name": "actor_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "scopeKey",
+          "name": "scope_key",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "kind",
+          "name": "kind",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "state",
+          "name": "state",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false,
+          "defaultValue": "\"pending\"",
+          "defaultExpression": "\"pending\""
+        },
+        {
+          "property": "proposal",
+          "name": "proposal",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "resultId",
+          "name": "result_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": false,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "createdAt",
+          "name": "created_at",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_workflow_operation_scope",
+          "columns": [
+            "scopeKey",
+            "state"
+          ],
+          "unique": false
+        }
+      ],
+      "checks": [],
+      "checkDefinitions": [],
+      "foreignKeys": [],
+      "uniqueConstraints": [],
+      "primaryKeys": []
+    },
+    {
+      "exportName": "workflowWorktreeTasks",
+      "name": "workflow_worktree_tasks",
+      "columns": [
+        {
+          "property": "id",
+          "name": "id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": true,
+          "unique": false
+        },
+        {
+          "property": "rootId",
+          "name": "root_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false,
+          "references": {
+            "table": "workflows",
+            "column": "rootId",
+            "onDelete": "cascade",
+            "constraintName": "workflow_worktree_tasks_root_id_workflows_root_id_fk"
+          },
+          "emitAsTableConstraint": false
+        },
+        {
+          "property": "actorId",
+          "name": "actor_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false,
+          "references": {
+            "table": "users",
+            "column": "id",
+            "onDelete": "cascade",
+            "constraintName": "workflow_worktree_tasks_actor_id_users_id_fk"
+          },
+          "emitAsTableConstraint": false
+        },
+        {
+          "property": "sourceId",
+          "name": "source_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "operationId",
+          "name": "operation_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": true
+        },
+        {
+          "property": "proposal",
+          "name": "proposal",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "options",
+          "name": "options",
+          "kind": "text",
+          "mode": "json",
+          "pgType": "text",
+          "notNull": false,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "requirement",
+          "name": "requirement",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": false,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "title",
+          "name": "title",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": false,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "branch",
+          "name": "branch",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": false,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "createdId",
+          "name": "created_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": false,
+          "primary": false,
+          "unique": false,
+          "references": {
+            "table": "narrators",
+            "column": "id",
+            "onDelete": "set null",
+            "constraintName": "workflow_worktree_tasks_created_id_narrators_id_fk"
+          },
+          "emitAsTableConstraint": false
+        },
+        {
+          "property": "status",
+          "name": "status",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false,
+          "defaultValue": "\"queued\"",
+          "defaultExpression": "\"queued\""
+        },
+        {
+          "property": "failure",
+          "name": "failure",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": false,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "attempt",
+          "name": "attempt",
+          "kind": "integer",
+          "pgType": "integer",
+          "notNull": true,
+          "primary": false,
+          "unique": false,
+          "defaultValue": "0",
+          "defaultExpression": "0"
+        },
+        {
+          "property": "queueEpoch",
+          "name": "queue_epoch",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "queuedAt",
+          "name": "queued_at",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "updatedAt",
+          "name": "updated_at",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_workflow_worktree_task_scope",
+          "columns": [
+            "rootId",
+            "actorId",
+            "updatedAt",
+            "id"
+          ],
+          "unique": false
+        },
+        {
+          "name": "idx_workflow_worktree_task_queue",
+          "columns": [
+            "status",
+            "queuedAt",
+            "id"
+          ],
+          "unique": false
+        },
+        {
+          "name": "idx_workflow_worktree_task_actor",
+          "columns": [
+            "actorId"
+          ],
+          "unique": false
+        },
+        {
+          "name": "idx_workflow_worktree_task_result",
+          "columns": [
+            "createdId"
+          ],
+          "unique": false
+        }
+      ],
+      "checks": [],
+      "checkDefinitions": [],
+      "foreignKeys": [],
+      "uniqueConstraints": [],
+      "primaryKeys": []
+    },
+    {
+      "exportName": "workflowChecks",
+      "name": "workflow_checks",
+      "columns": [
+        {
+          "property": "id",
+          "name": "id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": true,
+          "unique": false
+        },
+        {
+          "property": "sourceMessageId",
+          "name": "source_message_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": false,
+          "primary": false,
+          "unique": false,
+          "references": {
+            "table": "narratorMessages",
+            "column": "id",
+            "onDelete": "cascade",
+            "constraintName": "workflow_checks_source_message_id_narrator_messages_id_fk"
+          },
+          "emitAsTableConstraint": false
+        },
+        {
+          "property": "event",
+          "name": "event",
+          "kind": "text",
+          "mode": "json",
+          "pgType": "text",
+          "notNull": false,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "rootId",
+          "name": "root_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false,
+          "references": {
+            "table": "workflows",
+            "column": "rootId",
+            "onDelete": "cascade",
+            "constraintName": "workflow_checks_root_id_workflows_root_id_fk"
+          },
+          "emitAsTableConstraint": false
+        },
+        {
+          "property": "narratorId",
+          "name": "narrator_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false,
+          "references": {
+            "table": "workflowMembers",
+            "column": "narratorId",
+            "onDelete": "cascade",
+            "constraintName": "workflow_checks_narrator_id_workflow_members_narrator_id_fk"
+          },
+          "emitAsTableConstraint": false
+        },
+        {
+          "property": "actorId",
+          "name": "actor_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "locale",
+          "name": "locale",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "input",
+          "name": "input",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "output",
+          "name": "output",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "chainJson",
+          "name": "chain_json",
+          "kind": "text",
+          "mode": "json",
+          "pgType": "text",
+          "notNull": false,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "status",
+          "name": "status",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false,
+          "defaultValue": "\"pending\"",
+          "defaultExpression": "\"pending\""
+        },
+        {
+          "property": "sent",
+          "name": "sent",
+          "kind": "integer",
+          "pgType": "integer",
+          "notNull": true,
+          "primary": false,
+          "unique": false,
+          "defaultValue": "0",
+          "defaultExpression": "0"
+        },
+        {
+          "property": "error",
+          "name": "error",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": false,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "createdAt",
+          "name": "created_at",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_workflow_check_root_created",
+          "columns": [
+            "rootId",
+            "createdAt"
+          ],
+          "unique": false
+        },
+        {
+          "name": "idx_workflow_check_queue",
+          "columns": [
+            "status",
+            "createdAt"
+          ],
+          "unique": false
+        },
+        {
+          "name": "idx_workflow_check_source_message",
+          "columns": [
+            "sourceMessageId"
+          ],
+          "unique": false
+        }
+      ],
+      "checks": [],
+      "checkDefinitions": [],
+      "foreignKeys": [],
+      "uniqueConstraints": [],
+      "primaryKeys": []
+    },
+    {
+      "exportName": "workflowDeliveries",
+      "name": "workflow_deliveries",
+      "columns": [
+        {
+          "property": "checkId",
+          "name": "check_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false,
+          "references": {
+            "table": "workflowChecks",
+            "column": "id",
+            "onDelete": "cascade",
+            "constraintName": "workflow_deliveries_check_id_workflow_checks_id_fk"
+          },
+          "emitAsTableConstraint": false
+        },
+        {
+          "property": "edgeId",
+          "name": "edge_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "edgeRevision",
+          "name": "edge_revision",
+          "kind": "integer",
+          "pgType": "integer",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "recipientId",
+          "name": "recipient_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "recipientMessageId",
+          "name": "recipient_message_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": false,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "chainId",
+          "name": "chain_id",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "text",
+          "name": "text",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false
+        },
+        {
+          "property": "state",
+          "name": "state",
+          "kind": "text",
+          "pgType": "text",
+          "notNull": true,
+          "primary": false,
+          "unique": false,
+          "defaultValue": "\"pending\"",
+          "defaultExpression": "\"pending\""
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_workflow_delivery_chain_edge",
+          "columns": [
+            "chainId",
+            "edgeId"
+          ],
+          "unique": true
+        },
+        {
+          "name": "idx_workflow_delivery_message",
+          "columns": [
+            "recipientMessageId"
+          ],
+          "unique": true
+        },
+        {
+          "name": "idx_workflow_delivery_pending",
+          "columns": [
+            "state",
+            "checkId"
+          ],
+          "unique": false
+        }
+      ],
+      "checks": [],
+      "checkDefinitions": [],
+      "foreignKeys": [],
+      "uniqueConstraints": [],
+      "primaryKeys": [
+        {
+          "columns": [
+            "checkId",
+            "edgeId"
+          ]
+        }
+      ]
     },
     {
       "exportName": "narratorBlockBackfill",

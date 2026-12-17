@@ -294,7 +294,7 @@ export interface CommunicationTarget {
 interface CommunicationTargetReadOptions {
 	limit?: number;
 	signal?: AbortSignal;
-	/** Lookup matches before applying the row limit; the prompt listing omits this. */
+	/** 直发名单排除同一工作流的成员；按名解析保留出站目标，以便派单和识别重名。 */
 	selector?: { name: string; activeAliasIds: readonly string[] };
 }
 export function createCommunicationTargetReader(
@@ -363,20 +363,47 @@ export function createCommunicationTargetReader(
 					...(bareHandle ? [handle, handle] : []),
 				]
 			: [];
+		const workflowPairs = guard.backend === "sqlite";
+		const workflowTargetSql =
+			workflowPairs && selector
+				? `
+ UNION SELECT e.to_id FROM workflow_edges e
+ JOIN workflow_members f ON f.narrator_id=e.from_id AND f.root_id=e.root_id AND f.state='active'
+ JOIN workflow_members t ON t.narrator_id=e.to_id AND t.root_id=e.root_id AND t.state='active'
+ JOIN workflows w ON w.root_id=e.root_id AND w.git_state='ready'
+ JOIN narrators r ON r.id=w.root_id AND r.status<>'archived'
+ WHERE e.from_id=?`
+				: "";
+		const legacyTargetFilter = workflowPairs
+			? ` WHERE NOT EXISTS (
+ SELECT 1 FROM workflow_members f JOIN workflow_members dest ON dest.root_id=f.root_id
+ WHERE f.narrator_id=? AND dest.narrator_id=legacy.id)`
+			: "";
 		const rows = await execute(
 			`WITH RECURSIVE ancestors(id,parent,depth) AS (
  SELECT narrator_id,parent_narrator_id,1 FROM narrator_communication_nodes WHERE narrator_id = ? UNION ALL SELECT c.narrator_id,c.parent_narrator_id,a.depth+1 FROM narrator_communication_nodes c JOIN ancestors a ON c.narrator_id=a.parent WHERE a.depth<16
  ), members(id,depth) AS (
  SELECT id,1 FROM ancestors WHERE parent IS NULL UNION ALL SELECT c.narrator_id,m.depth+1 FROM narrator_communication_nodes c JOIN members m ON c.parent_narrator_id=m.id WHERE m.depth<16
- ), targets(id) AS (
+ ), legacy(id) AS (
  SELECT id FROM members UNION SELECT endpoint_hi FROM narrator_communication_peers WHERE endpoint_lo=? UNION SELECT endpoint_lo FROM narrator_communication_peers WHERE endpoint_hi=?
+ ), targets(id) AS (SELECT id FROM legacy${legacyTargetFilter}${workflowTargetSql}
  ), candidates AS (
  SELECT n.id,substr(n.title,1,512) AS title,substr(n.handle,1,128) AS handle,n.status,${alias} AS alias,
  ${rank} AS selector_rank,${bareHandleMatch} AS bare_handle
  FROM narrators n JOIN targets t ON t.id=n.id JOIN narrator_communication_nodes c ON c.narrator_id=n.id
  WHERE n.id<>? AND n.status<>'archived' AND NOT n.hidden_from_lists AND (${guard.sql})
  ) SELECT * FROM candidates WHERE selector_rank IS NOT NULL ORDER BY ${order} LIMIT ?`,
-			[source, source, source, ...selectorParams, source, ...guard.params, limit],
+			[
+				source,
+				source,
+				source,
+				...(workflowPairs ? [source] : []),
+				...(workflowTargetSql ? [source] : []),
+				...selectorParams,
+				source,
+				...guard.params,
+				limit,
+			],
 			options,
 		);
 		const currentGuard = await authorize(

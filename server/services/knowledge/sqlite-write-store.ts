@@ -104,6 +104,76 @@ import {
 /** Transaction handle as produced by `db.transaction((tx) => …`. SQLite-side only. */
 type Tx = KnowledgeWriteTx;
 
+function putSpecFileRevisionSection(
+	tx: Tx,
+	input: WriteSpecFileRevisionWrite,
+	current: typeof specNamespaceFiles.$inferSelect | undefined,
+): void {
+	tx.insert(specFileRevisions)
+		.values({
+			id: input.revisionId,
+			namespaceId: input.namespaceId,
+			path: input.path,
+			content: input.content,
+			contentHash: input.contentHash,
+			parentRevisionId: current?.revisionId ?? null,
+			sourceToolUseId: input.sourceToolUseId,
+			sourceMessageId: input.sourceMessageId,
+			createdBy: input.createdBy as "assistant",
+			createdAt: input.now,
+		})
+		.run();
+	if (current) {
+		tx.update(specNamespaceFiles)
+			.set({ revisionId: input.revisionId, deleted: false, updatedAt: input.now })
+			.where(eq(specNamespaceFiles.id, current.id))
+			.run();
+	} else {
+		tx.insert(specNamespaceFiles)
+			.values({
+				id: input.fileIdForCreate,
+				namespaceId: input.namespaceId,
+				path: input.path,
+				revisionId: input.revisionId,
+				deleted: false,
+				updatedAt: input.now,
+			})
+			.run();
+	}
+}
+
+export type SpecSessionSeedFile = Pick<WriteSpecFileRevisionWrite, "content" | "contentHash"> & {
+	path: "behavior_fence" | "index.md" | "tasks.json";
+};
+
+export function seedSpecSessionInTransaction(
+	tx: Tx,
+	narratorId: string,
+	files: readonly SpecSessionSeedFile[],
+): void {
+	if (!files.length) return;
+	const now = new Date().toISOString();
+	const namespaceId = generateId();
+	tx.insert(specNamespaces)
+		.values({ id: namespaceId, narratorId, createdAt: now, updatedAt: now })
+		.run();
+	for (const file of files) {
+		putSpecFileRevisionSection(
+			tx,
+			{
+				...file,
+				namespaceId,
+				revisionId: generateId(),
+				fileIdForCreate: generateId(),
+				sourceToolUseId: null,
+				sourceMessageId: null,
+				createdBy: "system",
+				now,
+			},
+			undefined,
+		);
+	}
+}
 function assertCurrentDraftVersion(
 	tx: Tx,
 	input: RebaseDraftContentWrite | CreateSubmissionWrite,
@@ -1073,38 +1143,7 @@ export const sqliteKnowledgeWriteStore: KnowledgeWriteStore = {
 				}
 			}
 
-			tx.insert(specFileRevisions)
-				.values({
-					id: input.revisionId,
-					namespaceId: input.namespaceId,
-					path: input.path,
-					content: input.content,
-					contentHash: input.contentHash,
-					parentRevisionId: current?.revisionId ?? null,
-					sourceToolUseId: input.sourceToolUseId,
-					sourceMessageId: input.sourceMessageId,
-					createdBy: input.createdBy as "assistant",
-					createdAt: input.now,
-				})
-				.run();
-
-			if (current) {
-				tx.update(specNamespaceFiles)
-					.set({ revisionId: input.revisionId, deleted: false, updatedAt: input.now })
-					.where(eq(specNamespaceFiles.id, current.id))
-					.run();
-			} else {
-				tx.insert(specNamespaceFiles)
-					.values({
-						id: input.fileIdForCreate,
-						namespaceId: input.namespaceId,
-						path: input.path,
-						revisionId: input.revisionId,
-						deleted: false,
-						updatedAt: input.now,
-					})
-					.run();
-			}
+			putSpecFileRevisionSection(tx, input, current);
 
 			tx.update(specNamespaces)
 				.set({ updatedAt: input.now })

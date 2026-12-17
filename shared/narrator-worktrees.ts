@@ -13,6 +13,8 @@
  * repository; `pruneSiblings` reports exactly how many before the caller confirms, and
  * a `remove` never touches anything but its own checkout.
  */
+export const WORKTREE_REQUIREMENT_MAX = 2000;
+
 export interface WorktreeEntry {
 	path: string;
 	head: string | null;

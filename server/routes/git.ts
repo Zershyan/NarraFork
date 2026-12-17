@@ -4,6 +4,7 @@ import { bodyLimit } from "hono/body-limit";
 import { basePath } from "hono/route";
 import { AppError, catalogError, ValidationError, zodValidationError } from "../lib/errors";
 import { resolveUserGitIdentityEnv } from "../lib/git-identity";
+import { generateId } from "../lib/id";
 import { logger } from "../lib/logger";
 import { narratorPrincipalOf, requireNarratorAccess } from "../lib/narrator-access";
 import {
@@ -643,11 +644,24 @@ function createGitRoutes() {
 		return c.json({ status: await summary(c) });
 	});
 	routes.post(`${prefix}/push`, async (c) => {
-		const { path, git } = access(c);
+		const { path, git, target } = access(c);
 		const parsed = gitPushSchema.safeParse(await c.req.json());
 		if (!parsed.success) throw zodValidationError(parsed.error);
 		// Never `--force`: a non-fast-forward comes back as git's own refusal text.
-		await git.push(path, parsed.data);
+		const evidence = await git.push(path, parsed.data);
+		if (target.backend?.kind === "local" && evidence) {
+			const { recordWorkflowGitPush } = await import("../services/workflow-dispatch");
+			recordWorkflowGitPush({
+				kind: "gitPushed",
+				receiptId: generateId(),
+				checkoutPath: path,
+				narratorId: c.req.param("id"),
+				actorId: narratorPrincipalOf(c).userId,
+				locale: c.req.header("Accept-Language")?.startsWith("zh") ? "zh-CN" : "en",
+				input: [],
+				output: evidence,
+			});
+		}
 		changed(c);
 		return c.json({ status: await summary(c) });
 	});

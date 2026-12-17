@@ -60,6 +60,7 @@ import type {
 	WorktreeResourceRegistration,
 	WorktreeResourceRegistry,
 } from "./narrator-worktree-resources";
+import { generateWorktreeBranchName } from "./worktree-branch-naming";
 import { confirmLifecyclePathRemoved, withProtectionReservation } from "./worktree-lifecycle-guard";
 
 export type { WorktreeCreateResult, WorktreeEntry } from "./narrator-worktree-journal";
@@ -111,7 +112,6 @@ export const WORKTREE_MAX_OUTPUT_BYTES = 128 * 1024;
 export const WORKTREE_MAX_ENTRIES = 128;
 export const WORKTREE_READ_TIMEOUT_MS = 10_000;
 export const WORKTREE_CREATE_TIMEOUT_MS = 120_000;
-export const WORKTREE_NAME_TIMEOUT_MS = 5000;
 /** Shared bound for read-only listings and the fail-closed inventory used by mutations. */
 export const WORKTREE_LIST_MAX_ENTRIES = 4096;
 export const WORKTREE_LIST_MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
@@ -193,6 +193,7 @@ export interface WorktreeServicePorts<Principal> {
 		need: "read" | "write",
 		signal: AbortSignal,
 	): Promise<void>;
+	assertOrdinaryPath?: (path: string, repositoryKey: string) => void;
 	/** Shared with directory switching; holds revision admission for the entire mutation. */
 	withRevision<T>(narratorId: string, expectedRevision: number, fn: () => Promise<T>): Promise<T>;
 	/** Shared with ALL existing Git writes, fail-fast rather than an unbounded queue. */
@@ -1431,6 +1432,7 @@ export class NarratorWorktreeService<Principal> {
 		// Everything below works on Git's own spelling of the checkout, so a request that
 		// differs only in trailing separators cannot miss the owner row it must retire.
 		const worktreePath = entry?.path ?? requestedPath;
+		this.ports.assertOrdinaryPath?.(worktreePath, target.workspace.repositoryKey ?? "");
 		const present = await this.directoryPresent(worktreePath);
 		const inspection = await retirement.inspect({
 			target,
@@ -1904,53 +1906,14 @@ export class NarratorWorktreeService<Principal> {
 	): Promise<string> {
 		if (explicit !== undefined) return explicit;
 		const generate = this.ports.generateBranchName;
-		if (!generate)
-			error(
-				"WORKTREE_NAME_GENERATION_FAILED",
-				"Summary-model naming is unavailable; retry preparation or supply a name",
-				503,
-			);
-		const controller = new AbortController();
-		const combined = AbortSignal.any([signal, controller.signal]);
-		let timer: ReturnType<typeof setTimeout> | undefined;
-		let abort: (() => void) | undefined;
-		try {
-			signal.throwIfAborted();
-			const cancelled = new Promise<never>((_resolve, reject) => {
-				abort = () => reject(combined.reason);
-				combined.addEventListener("abort", abort, { once: true });
-				timer = setTimeout(
-					() => controller.abort(new Error("Worktree naming deadline exceeded")),
-					Math.max(
-						1,
-						Math.min(
-							this.ports.nameTimeoutMs ?? WORKTREE_NAME_TIMEOUT_MS,
-							WORKTREE_NAME_TIMEOUT_MS,
-						),
-					),
-				);
-			});
-			const suggestion = await Promise.race([
-				generate(principal, narratorId, requirement, combined),
-				cancelled,
-			]);
-			const slug = suggestion.trim().toLowerCase();
-			if (!/^[a-z0-9][a-z0-9-]{0,47}$/.test(slug)) throw new Error("Invalid generated branch slug");
-			return `nf/${slug}-${seed}`;
-		} catch {
-			signal.throwIfAborted();
-			throw new AppError(
-				"Summary-model naming failed or timed out; retry preparation or supply a name",
-				503,
-				"WORKTREE_NAME_GENERATION_FAILED",
-			);
-		} finally {
-			if (timer) clearTimeout(timer);
-			if (abort) combined.removeEventListener("abort", abort);
-			controller.abort();
-		}
+		return generateWorktreeBranchName(
+			generate
+				? (namingSignal) => generate(principal, narratorId, requirement, namingSignal)
+				: undefined,
+			signal,
+			{ timeoutMs: this.ports.nameTimeoutMs, seed },
+		);
 	}
-
 	async prepare(
 		principal: Principal,
 		narratorId: string,
@@ -2090,6 +2053,7 @@ export class NarratorWorktreeService<Principal> {
 			identity.runtimeGeneration !== backend.runtimeGeneration
 		)
 			error("WORKTREE_SYMLINK_PATH", "Symlink/junction destination identities are not supported");
+		this.ports.assertOrdinaryPath?.(identity.canonicalPath, target.workspace.repositoryKey ?? "");
 		await this.ports.authorizeDestination?.(
 			principal,
 			narratorId,

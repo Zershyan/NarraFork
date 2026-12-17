@@ -5,7 +5,7 @@ import {
 	IconShield,
 	IconShieldOff,
 } from "@tabler/icons-react";
-import { createElement } from "react";
+import { createElement, type ReactNode } from "react";
 import type { ApiEntity, BaseContentBlock, ToolCallRecord, TreeMessage } from "../../lib/api";
 import { MOBILE_VIEWPORT_MEDIA_QUERY } from "../../lib/responsive";
 import type { Question } from "./question/ask-user-question-utils";
@@ -133,6 +133,7 @@ export interface NarratorPanelSnapshot {
 	effectiveFastMode?: boolean;
 	fastModeSource?: import("../../lib/api/narrators").FastModeSource;
 	fastModeSourceNarratorId?: string | null;
+	workflow?: import("@shared/workflow").WorkflowMembership | null;
 	variant?: string | null;
 	type?: string | null;
 	turnStartedAt?: string | null;
@@ -187,6 +188,12 @@ export interface NarratorPanelProps {
 	onViewSubagentSession?: (narratorId: string, messageId?: string) => void;
 	/** Called on pointerdown on the header bar — allows parent to initiate drag */
 	onHeaderPointerDown?: (e: React.PointerEvent) => void;
+	titleControl?: {
+		fullWidth: number;
+		compactWidth: number;
+		render: (compact: boolean) => ReactNode;
+	};
+	titleBadge?: { width: number; element: ReactNode };
 	/** Close this panel (used in workspace multi-panel mode) */
 	onClose?: () => void;
 	/** Open a terminal panel next to this narrator (workspace mode) */

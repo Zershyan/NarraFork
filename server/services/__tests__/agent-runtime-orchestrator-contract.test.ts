@@ -16,6 +16,11 @@ import {
 	narratorToolCalls,
 	projects,
 	users,
+	workflowChecks,
+	workflowDeliveries,
+	workflowEdges,
+	workflowMembers,
+	workflows,
 } from "../../db/schema";
 import type { ProviderAdapter } from "../../lib/agent/provider";
 import { toolSearchTool } from "../../lib/agent/tools/tool-search";
@@ -239,6 +244,409 @@ function fixture(
 	};
 }
 
+describe("工作流自然轮次与持久化消息身份", () => {
+	for (const recovered of [false, true]) {
+		test(
+			recovered
+				? "恢复旧请求不触发，同运行的真实新排队输入仍检查"
+				: "同运行两个自然完成分别检查，不按退出时才检查",
+			async () => {
+				const narratorId = "contract-primary";
+				const actor = "principal-a";
+				db.update(narrators)
+					.set({ title: "工作流测试", ownerUserId: actor })
+					.where(eq(narrators.id, narratorId))
+					.run();
+				db.insert(workflows)
+					.values({
+						rootId: narratorId,
+						repositoryKey: "workflow-fixture",
+						repositoryPath: process.cwd(),
+					})
+					.run();
+				db.insert(workflowMembers)
+					.values({
+						narratorId,
+						rootId: narratorId,
+						path: process.cwd(),
+						duties: [{ name: "审阅员", text: "仅在明确授权时审阅变更" }],
+					})
+					.run();
+				const { narratorPersistence } = await import("../narrator-persistence");
+				const { enqueueBufferedMessage } = await import("../narrator-buffer");
+				await narratorPersistence.persistUserMessage(
+					narratorId,
+					"第一轮输入",
+					undefined,
+					undefined,
+					actor,
+				);
+				const execute = executor.executeAgentLoop;
+				const pass = async (options: ExecuteLoopOptions, messageId: string, text: string) => {
+					// 只替换提供者的输入和输出；事件仍经真实的持久化处理器写入独立助手 ID。
+					await options.config.onModelInputConsumed?.(
+						options.history.built ?? [],
+						options.userText,
+						new Set(),
+					);
+					async function* stream(): AsyncIterable<import("../../lib/agent/types").AgentEvent> {
+						yield { type: "assistant_message", messageId, text, toolUses: [] };
+						yield { type: "done" };
+					}
+					return execute(options, { eventSource: stream() });
+				};
+				const h = fixture(profiles[0], [
+					async (options) => {
+						expect(options.config.systemPrompt).toContain("仅在明确授权时审阅变更");
+						const queued = await enqueueBufferedMessage(
+							narratorId,
+							"第二轮输入",
+							undefined,
+							undefined,
+							actor,
+						);
+						expect(queued.ok).toBe(true);
+						return pass(options, "provider-first-response", "第一轮回复");
+					},
+					async (options) => {
+						expect(db.select().from(workflowChecks).all()).toHaveLength(recovered ? 0 : 1);
+						return pass(options, "provider-second-response", "第二轮回复");
+					},
+				]);
+				h.session._currentUserId = actor;
+				h.runControl.recovered = recovered;
+				const outcome = await h.run("第一轮输入");
+				expect(outcome.hasError).toBe(false);
+				expect(outcome.workflowEnd).toMatchObject({ kind: "sessionEnded", output: "第二轮回复" });
+				const records = db
+					.select({ content: narratorMessages.contentText })
+					.from(narratorMessages)
+					.where(eq(narratorMessages.narratorId, narratorId))
+					.all();
+				expect(records.some(({ content }) => content?.includes("仅在明确授权时审阅变更"))).toBe(
+					false,
+				);
+				expect(h.calls).toHaveLength(2);
+				const checks = db
+					.select({
+						id: workflowChecks.id,
+						input: workflowChecks.input,
+						output: workflowChecks.output,
+						actorId: workflowChecks.actorId,
+						providerId: narratorMessages.messageUuid,
+					})
+					.from(workflowChecks)
+					.innerJoin(narratorMessages, eq(narratorMessages.id, workflowChecks.id))
+					.all();
+				expect(checks).toHaveLength(recovered ? 1 : 2);
+				if (!recovered)
+					expect(checks.find((row) => row.providerId === "provider-first-response")).toMatchObject({
+						input: "第一轮输入",
+						output: "第一轮回复",
+						actorId: actor,
+					});
+				const second = checks.find((row) => row.providerId === "provider-second-response");
+				expect(second).toMatchObject({ input: "第二轮输入", output: "第二轮回复", actorId: actor });
+				expect(second?.id).not.toBe(second?.providerId);
+			},
+		);
+	}
+});
+
+function prepareWorkflowSessions(rootId: string, actorId: string) {
+	for (const id of ids) {
+		db.update(narrators)
+			.set({ title: id, ownerUserId: actorId, type: "primary", parentNarratorId: null })
+			.where(eq(narrators.id, id))
+			.run();
+	}
+	db.insert(workflows)
+		.values({ rootId, repositoryKey: "workflow-fixture", repositoryPath: process.cwd() })
+		.run();
+	db.insert(workflowMembers)
+		.values(ids.map((narratorId) => ({ rootId, narratorId, path: process.cwd() })))
+		.run();
+}
+test("工作流忙时收通知不抢来信，续跑结束先登记来源，再顺序唤醒每份工作", async () => {
+	const [first, narratorId, second] = ids;
+	const actorId = "principal-a";
+	const dispatch = await import("../workflow-dispatch");
+	const { runtimeInbox, wakeInboxIfEligible } = await import("../agent-runtime/inbox");
+	const { writeSpecFile } = await import("../spec-vfs-service");
+	prepareWorkflowSessions(narratorId, actorId);
+	for (const id of [first, second]) {
+		db.insert(workflowEdges)
+			.values([
+				{ id: `in-${id}`, rootId: narratorId, fromId: id, toId: narratorId, prompt: "转发新工作" },
+				{
+					id: `out-${id}`,
+					rootId: narratorId,
+					fromId: narratorId,
+					toId: id,
+					prompt: "",
+					rule: { condition: { kind: "sessionEnded" }, content: { kind: "conclusionToTrigger" } },
+				},
+			])
+			.run();
+	}
+	const send = async (fromId: string, seq: number) => {
+		const id = `job-${seq}`;
+		db.insert(narratorMessages)
+			.values({
+				id,
+				narratorId: fromId,
+				role: "assistant",
+				contentJson: [{ type: "text", text: id }],
+				contentText: id,
+				createdAt: new Date().toISOString(),
+			})
+			.run();
+		db.insert(narratorMessageRefs)
+			.values({ id: `ref-${id}`, narratorId: fromId, messageId: id, seq })
+			.run();
+		dispatch.recordCompletedWorkflowTurn({
+			narratorId: fromId,
+			actorId,
+			assistantId: id,
+			locale: "en",
+			input: [],
+			output: id,
+		});
+		await dispatch.runWorkflowDispatchOnce({
+			model: async () => JSON.stringify({ messages: [{ edgeId: `in-${fromId}`, text: id }] }),
+			wake: () => {},
+		});
+	};
+	const inboxRows = () =>
+		db
+			.select()
+			.from(narratorBufferedMessages)
+			.where(eq(narratorBufferedMessages.kind, "agent_message"))
+			.orderBy(narratorBufferedMessages.arrivalSeq)
+			.all();
+	const ends = () =>
+		db
+			.select()
+			.from(workflowChecks)
+			.all()
+			.filter(({ event }) => event?.kind === "sessionEnded");
+	await send(first, 1);
+	db.update(narrators)
+		.set({ autoContinuationOverride: "always" })
+		.where(eq(narrators.id, narratorId))
+		.run();
+	await writeSpecFile(
+		narratorId,
+		"spec://tasks.json",
+		JSON.stringify({ tasks: [{ text: "验证第一项", status: "doing" }] }),
+	);
+	const execute = executor.executeAgentLoop;
+	const last = Promise.withResolvers<void>();
+	const passes: Array<{ prompt: string; history: string; ended: number; runId?: string }> = [];
+	let toolInput = "";
+	let busyWake: boolean | undefined;
+	let claims: number[] = [];
+	spyOn(executor, "executeAgentLoop").mockImplementation(async (options) => {
+		const run = getRunControl(narratorId);
+		passes.push({
+			prompt: options.config.systemPrompt ?? "",
+			history: JSON.stringify(options.history.built),
+			ended: ends().length,
+			runId: run?.logicalRunId,
+		});
+		const step = passes.length;
+		if (step > 4) throw new Error("多余的工作流轮次");
+		if (step === 4)
+			void run?.terminal.then(
+				(result) => (result.hasError ? last.reject(new Error(result.finalText)) : last.resolve()),
+				last.reject,
+			);
+		await options.config.onModelInputConsumed?.(
+			options.history.built ?? [],
+			options.userText,
+			new Set(),
+		);
+		if (step === 1) {
+			await send(second, 2);
+			await send(first, 3);
+			busyWake = await wakeInboxIfEligible(narratorId, "en");
+			runtimeInbox.enqueue({
+				kind: "task_notice",
+				noticeKind: "bash",
+				narratorId,
+				sourceKey: "notice",
+				text: "notice-ready",
+				projectedByteSize: 40,
+				metadata: {
+					producerKind: "bash",
+					taskId: "notice",
+					logicalRunId: "notice-run",
+					eventKind: "completed",
+				},
+			});
+			const input = await options.config.getAfterToolsInjections?.();
+			if (input && typeof input !== "string") {
+				toolInput = input.text;
+				await input.onConsumed?.();
+			}
+		}
+		if (step === 2) {
+			claims = inboxRows().map((row) => row.claimAttempts);
+			db.update(narrators)
+				.set({ autoContinuationOverride: "off" })
+				.where(eq(narrators.id, narratorId))
+				.run();
+		}
+		async function* reply(): AsyncIterable<import("../../lib/agent/types").AgentEvent> {
+			yield {
+				type: "assistant_message",
+				messageId: `reply-${step}`,
+				text: `result-${step}`,
+				toolUses: [],
+			};
+			yield { type: "done" };
+		}
+		return execute(options, { eventSource: reply() });
+	});
+	const handle = await startNarratorRun({
+		narratorId,
+		locale: "en",
+		principal: actorId,
+		text: "",
+		inboxWake: true,
+	});
+	expect((await handle.terminal).hasError).toBe(false);
+	expect(busyWake).toBe(false);
+	expect(toolInput).toContain("notice-ready");
+	expect(toolInput).not.toContain("job-2");
+	expect(claims).toEqual([1, 0, 0]);
+	await last.promise;
+	await drainCommunicationWork();
+	const rows = inboxRows();
+	expect(rows.map(({ state }) => state)).toEqual(["materialized", "materialized", "materialized"]);
+	expect(passes.map(({ ended }) => ended)).toEqual([0, 0, 1, 2]);
+	expect(new Set(passes.map(({ runId }) => runId)).size).toBe(3);
+	const sources = rows.map(({ sourceNarratorId: id, recipientMessageId: messageId }) => {
+		if (!id || !messageId) throw new Error("来源会话或收件消息缺失");
+		return { id, messageId };
+	});
+	for (const [step, index] of [0, 0, 1, 2].entries()) {
+		expect(passes[step].prompt).toContain(JSON.stringify({ triggerSource: sources[index] }));
+		expect(passes[step].history).toContain(`job-${index + 1}`);
+		expect(passes[step].history).not.toContain(`job-${index + 2}`);
+	}
+	const completed = ends();
+	expect(completed.map(({ event }) => event?.triggerSource)).toEqual(sources);
+	expect(completed.map(({ event }) => event?.routes.map(({ id }) => id))).toEqual(
+		sources.map(({ id }) => [`out-${id}`]),
+	);
+
+	// 等三份工作全部结束后才判断规则，旧结论仍要回到各自的收件来源。
+	const pending = await db.$count(workflowChecks, eq(workflowChecks.status, "pending"));
+	for (let i = 0; i < pending; i++) {
+		await dispatch.runWorkflowDispatchOnce({
+			model: async ({ prompt }) => {
+				const { routes, reply } = JSON.parse(prompt);
+				return JSON.stringify({ messages: [{ edgeId: routes[0].id, text: reply }] });
+			},
+			wake: () => {},
+		});
+	}
+	const replies = inboxRows().filter((row) => row.sourceNarratorId === narratorId);
+	const receivedBy = (id: string) =>
+		replies.filter((row) => row.narratorId === id).map((row) => row.text);
+	expect(replies).toHaveLength(3);
+	expect(receivedBy(first)).toEqual(["result-2", "result-4"]);
+	expect(receivedBy(second)).toEqual(["result-3"]);
+}, 20_000);
+
+test("工作流在实际续跑前完成投递，直到正常收口才登记结束事件", async () => {
+	const narratorId = "contract-primary";
+	const actorId = "principal-a";
+	const routes = [
+		{ id: "continuation-edge", toId: "contract-parent", condition: "beforeContinuation" },
+		{ id: "completion-edge", toId: "contract-child", condition: "sessionEnded" },
+	] as const;
+	prepareWorkflowSessions(narratorId, actorId);
+	db.update(narrators)
+		.set({ autoContinuationOverride: "always" })
+		.where(eq(narrators.id, narratorId))
+		.run();
+	db.insert(workflowEdges)
+		.values(
+			routes.map(({ id, toId, condition }) => ({
+				id,
+				rootId: narratorId,
+				fromId: narratorId,
+				toId,
+				prompt: "",
+				rule: { condition: { kind: condition }, content: { kind: "conclusion" } } as const,
+			})),
+		)
+		.run();
+	const { writeSpecFile } = await import("../spec-vfs-service");
+	await writeSpecFile(
+		narratorId,
+		"spec://tasks.json",
+		JSON.stringify({ tasks: [{ text: "运行隔离测试", status: "doing" }] }),
+	);
+	const dispatch = await import("../workflow-dispatch");
+	const sendBefore = dispatch.sendBeforeWorkflowContinuation;
+	const before = spyOn(dispatch, "sendBeforeWorkflowContinuation").mockImplementation(
+		async (turn, signal) => {
+			const done = sendBefore(turn, signal);
+			const options = {
+				model: async () =>
+					JSON.stringify({ messages: [{ edgeId: routes[0].id, text: "构建完成" }] }),
+				wake: () => {},
+			};
+			await dispatch.runWorkflowDispatchOnce(options);
+			await dispatch.runWorkflowDispatchOnce(options);
+			await done;
+		},
+	);
+	const events = () =>
+		db
+			.select({ event: workflowChecks.event })
+			.from(workflowChecks)
+			.all()
+			.map(({ event }) => event?.kind);
+	const execute = executor.executeAgentLoop;
+	let passes = 0;
+	spyOn(executor, "executeAgentLoop").mockImplementation(async (options) => {
+		passes++;
+		if (passes === 2) {
+			expect(events()).not.toContain("sessionEnded");
+			expect(
+				db.select({ state: workflowDeliveries.state }).from(workflowDeliveries).get()?.state,
+			).toBe("queued");
+			db.update(narrators)
+				.set({ autoContinuationOverride: "off" })
+				.where(eq(narrators.id, narratorId))
+				.run();
+		}
+		async function* reply(): AsyncIterable<import("../../lib/agent/types").AgentEvent> {
+			yield {
+				type: "assistant_message",
+				messageId: `workflow-pass-${passes}`,
+				text: passes === 1 ? "构建完成" : "测试通过",
+				toolUses: [],
+			};
+			yield { type: "done" };
+		}
+		return execute(options, { eventSource: reply() });
+	});
+	const handle = await startNarratorRun({
+		narratorId,
+		locale: "en",
+		text: "验证变更",
+		principal: actorId,
+	});
+	expect((await handle.terminal).hasError).toBe(false);
+	expect(passes).toBe(2);
+	expect(before).toHaveBeenCalledTimes(1);
+	expect(events().filter((kind) => kind === "sessionEnded")).toHaveLength(1);
+}, 15_000);
 describe("scheduled Recall first-request guidance", () => {
 	test.each([
 		{ label: "global auto", global: "auto", expected: "search" },

@@ -27,6 +27,8 @@ export interface RunControl {
 	readonly startedAt: number;
 	/** An inbox-triggered start must adopt new input before its first model request. Not persisted. */
 	inboxWake?: boolean;
+	/** 已恢复的运行；工作流不把恢复旧输入当成新的自动发送。 */
+	recovered?: boolean;
 	/** Release the initial launch's recovery target once the live loop takes over. */
 	releasePreparingTarget?: () => void;
 	/** The final persisted registration; the run never reconstructs its merge rules. */

@@ -310,6 +310,8 @@ function NarratorPanelBody({
 	onOpenStandalonePage,
 	onViewSubagentSession,
 	onHeaderPointerDown,
+	titleControl,
+	titleBadge,
 	onClose,
 	onOpenTerminalPanel,
 	workspacePreview,
@@ -3024,7 +3026,10 @@ function NarratorPanelBody({
 						showMenu={showMobileNav}
 						showTitleActions={!hostOwnsTitle && !isWorkspacePreview}
 						titleBadgeWidth={teamBadge?.width ?? 0}
+						fixedTitleExtraWidth={titleBadge?.width}
+						titleControl={titleControl}
 						surfacedToolCount={toolbarController.toolbarSurfacedDefs.length}
+						showToolbar={!isWorkspacePreview}
 						showClose={!!onClose}
 						onHeaderPointerDown={onHeaderPointerDown}
 					>
@@ -3113,7 +3118,9 @@ function NarratorPanelBody({
 										hostOwnsTitle={hostOwnsTitle}
 										isWorkspacePreview={isWorkspacePreview}
 										titleFullWidth={headerLayout.titleWidth}
+										badge={titleBadge?.element}
 									/>
+									{titleControl?.render(headerLayout.compactTitleControl)}
 									{teamBadge && headerLayout.showTitleBadge && (
 										<NarratorTeamBadge target={teamBadge} actions={teamBadgeActions} />
 									)}
@@ -3470,6 +3477,9 @@ function NarratorPanelBody({
 						readOnly={canOpenTerminals === false || teamProjectReadOnly}
 						readOnlyReason={
 							canOpenTerminals !== false && teamProjectReadOnly ? "teamProject" : undefined
+						}
+						workflowSummaryRootId={
+							narrator.workflow?.role === "worktree" ? narrator.workflow.rootId : undefined
 						}
 						common={{ narratorId, narrator, isWorkspacePreview, isMobileViewport }}
 						pendingPermissions={wsState.pendingPermissions}

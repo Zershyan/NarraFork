@@ -20,6 +20,7 @@ import type { MailboxClaim, RuntimeStoreDb } from "./agent-runtime/mailbox-types
 import { RuntimeReadConflictError } from "./agent-runtime/read-conflict";
 import type { RuntimeReadOptions } from "./agent-runtime/read-options";
 import { getRuntimeQueuePort } from "./agent-runtime/runtime-queue-port";
+import { isWorkflowMailboxRow } from "./workflow-dispatch-provenance";
 
 /** An exact delivery, never inferred from model text or a text hash. */
 export interface AgentMessageDelivery {
@@ -682,10 +683,12 @@ export async function trackAgentMessageHistory(
 		for (let start = 0; start < candidates.length; start += 100) {
 			const page = candidates.slice(start, start + 100);
 			const rows = queuePort
-				? await queuePort.mailbox.listMaterializedReceipts(
-						narratorId,
-						page.map((message) => message.id),
-					)
+				? (
+						await queuePort.mailbox.listMaterializedReceipts(
+							narratorId,
+							page.map((message) => message.id),
+						)
+					).map((row) => ({ ...row, sourceKey: null, sourceToolCallId: null, sourceAttempt: null }))
 				: await readQuery(
 						historyReceiptDb
 							.select({
@@ -696,6 +699,9 @@ export async function trackAgentMessageHistory(
 								currentRevision: narratorBufferedMessages.currentRevision,
 								disposition: narratorBufferedMessages.receiptDisposition,
 								kind: narratorBufferedMessages.kind,
+								sourceKey: narratorBufferedMessages.sourceKey,
+								sourceToolCallId: narratorBufferedMessages.sourceToolCallId,
+								sourceAttempt: narratorBufferedMessages.sourceAttempt,
 							})
 							.from(narratorMessageRefs)
 							.innerJoin(
@@ -721,11 +727,12 @@ export async function trackAgentMessageHistory(
 						{ ...options, executionPolicy: "worker-required", maxRows: 100 },
 					);
 			for (const row of rows) {
-				// Agent-message envelopes above retain their exact sender/attempt and WS receipt protocol.
+				// 普通 Send 走其真实工具回执；宿主工作流与其他系统通知只确认收件箱。
+				const workflow = isWorkflowMailboxRow(row);
 				if (
 					!row.deliveryId ||
 					(row.disposition === "active" &&
-						(row.kind === "agent_message" ||
+						((row.kind === "agent_message" && !workflow) ||
 							deliveries.some((delivery) => delivery.deliveryId === row.deliveryId)))
 				)
 					continue;

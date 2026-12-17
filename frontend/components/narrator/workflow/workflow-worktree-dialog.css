@@ -1,0 +1,28 @@
+.nf-workflow-create {
+	container-type: inline-size;
+}
+
+@container (min-width: 23rem) {
+	.nf-workflow-create-field {
+		display: grid;
+		grid-template-columns: 7.5rem minmax(0, 1fr);
+		column-gap: var(--mantine-spacing-sm);
+		align-items: center;
+	}
+
+	.nf-workflow-create-label {
+		grid-column: 1;
+		grid-row: 1;
+	}
+
+	.nf-workflow-create-input {
+		grid-column: 2;
+		grid-row: 1;
+	}
+
+	.nf-workflow-create-description {
+		grid-column: 2;
+		grid-row: 2;
+		margin-top: 0.25rem;
+	}
+}

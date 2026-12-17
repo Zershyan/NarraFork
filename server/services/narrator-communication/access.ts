@@ -53,13 +53,17 @@ export function decodeCommunicationJson(value: unknown): unknown {
 		return communicationDenied();
 	}
 }
-/** The source's persisted run identity, never the author of the latest incoming message. */
+
+export type CommunicationSendKind = "ordinary" | "task";
+
+/** 始终按发送会话持久化的执行身份鉴权，不借用最新来信的作者身份。 */
 export function assertCommunicationSendAuthorizedTx(
 	tx: CommunicationExecutor,
 	sourceId: string,
 	targetId: string,
-	allowArchivedForFailure = false,
+	purpose: CommunicationSendKind | "inspectArchived" = "ordinary",
 ): void {
+	const allowArchivedForFailure = purpose === "inspectArchived";
 	const [source] = tx.all<{ ownerUserId: string | null; runtimeRegistrationJson: unknown }>(
 		sql`SELECT owner_user_id AS ownerUserId, runtime_registration_json AS runtimeRegistrationJson FROM narrators WHERE id = ${sourceId} AND status <> 'archived' AND hidden_from_lists = 0 LIMIT 1`,
 	);
@@ -79,7 +83,14 @@ export function assertCommunicationSendAuthorizedTx(
 		)[0]
 	)
 		communicationDenied();
-	assertCommunicationReachableTx(tx, sourceId, targetId);
+	const route = assertCommunicationReachableTx(tx, sourceId, targetId);
+	if (route === "workflow" && purpose !== "task" && !allowArchivedForFailure) {
+		throw new AppError(
+			"No direct message sent. Within the same workflow, put the handoff in your reply. The system evaluates delivery rules. Do not retry as a task.",
+			403,
+			"WORKFLOW_SYSTEM_DELIVERY_ONLY",
+		);
+	}
 }
 export function assertCommunicationReadAuthorizedTx(
 	tx: CommunicationExecutor,

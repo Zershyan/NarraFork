@@ -2,6 +2,7 @@ import { backgroundTaskService } from "@server/services/background-task-service"
 import { z } from "zod/v4";
 import { AppError } from "../../errors";
 import { resolveNarratorGitIdentityEnv } from "../../git-identity";
+import { gitPushEvidence, isObservableGitPush } from "../../git-push-proof";
 import { hotSafe } from "../../hot-safe";
 import { generateShortId } from "../../id";
 import { logger } from "../../logger";
@@ -902,6 +903,17 @@ export const bashTool: ToolDefinition = {
 					return { output: "", title };
 				}
 
+				if (
+					ctx.recordGitPush &&
+					toolUseId &&
+					backend.kind === "local" &&
+					exitCodeValue === 0 &&
+					!meta.length &&
+					isObservableGitPush(command)
+				) {
+					const evidence = gitPushEvidence(output);
+					if (evidence) ctx.recordGitPush(evidence, cwd, toolUseId);
+				}
 				const truncated = truncateOutput(output || "(no output)");
 
 				return {

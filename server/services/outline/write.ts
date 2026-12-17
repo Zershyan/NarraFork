@@ -155,7 +155,7 @@ import {
 	OutlineWriteError,
 } from "./errors";
 import { requestOutlineInProcessRebuild } from "./in-process";
-import { newOutlineSid } from "./keys";
+import { newOutlineKey, newOutlineSid } from "./keys";
 import {
 	CONTENT_LINK_KINDS,
 	contentLinks,
@@ -3665,6 +3665,46 @@ class OutlinePlanner {
 // Entry point
 // ─────────────────────────────────────────────────────────────────────────────
 
+export async function prepareOutlineSessionSeed(
+	narratorId: string,
+	userId: string,
+	ops: Array<Extract<OutlineOp, { op: "insert" }>>,
+	canonical: ReadonlyArray<OutlineCanonicalContent | null>,
+): Promise<{ space: OutlineSpaceRow; plan: OutlineCommitPlan } | undefined> {
+	if (!ops.length) return;
+	const now = new Date().toISOString();
+	const space: OutlineSpaceRow = {
+		id: generateId(),
+		key: newOutlineKey(),
+		kind: "session",
+		narratorId,
+		projectId: null,
+		ownerUserId: null,
+		nextSeq: 1,
+		inProcessEpoch: 0,
+		createdAt: now,
+	};
+	const input: OutlineWriteInput = {
+		spaceId: space.id,
+		actor: { kind: "system", id: "session-configuration-inheritance" },
+		narratorId,
+		responsibleUserId: userId,
+		ops,
+	};
+	const planner = new OutlinePlanner(
+		outlineStore,
+		space,
+		input,
+		prepareOps(ops, false, canonical),
+		now,
+		"edit",
+		undefined,
+		{ assignedIds: ops.map(() => generateId()) },
+	);
+	const result = await planner.plan();
+	if (!result || "hold" in result) throw new Error("Unable to seed outline session");
+	return { space, plan: result.plan };
+}
 /**
  * Write one outline transaction as one commit. Rejects with `OutlineWriteError` (invalid or too
  * large), `OutlineConflictError` (a `baseVersionSeq` no longer matches), `OutlineBusyError` or a

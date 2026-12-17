@@ -38,11 +38,17 @@ export async function hasPendingWork(narratorId: string): Promise<boolean> {
 }
 
 /** Queued input, an agent's message or a notice in the session's inbox. */
-export function hasQueuedWake(narratorId: string): Promise<boolean> {
-	return hasInboxKind(narratorId, ["user_input", "agent_message", "task_notice"]);
+export function hasQueuedWake(
+	narratorId: string,
+	options?: { excludeWorkflow?: boolean },
+): Promise<boolean> {
+	return hasInboxKind(narratorId, ["user_input", "agent_message", "task_notice"], options);
 }
 
-/** Whether something already pending will wake this session. */
-export async function hasPendingSessionWake(narratorId: string): Promise<boolean> {
-	return (await hasQueuedWake(narratorId)) || (await hasPendingWork(narratorId));
+/** 下一份树间工作仍可唤醒收件人，但不延长当前工作。 */
+export async function hasPendingSessionWake(
+	narratorId: string,
+	options?: { excludeWorkflow?: boolean },
+): Promise<boolean> {
+	return (await hasQueuedWake(narratorId, options)) || (await hasPendingWork(narratorId));
 }

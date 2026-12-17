@@ -326,58 +326,81 @@ export const narratorContext = {
 	 * prepended to the conversation text so the summary model can incorporate it.
 	 * This prevents losing context that was compacted before the recent messages.
 	 */
+	async prepareContextSummary(
+		narratorId: string,
+		locale: Locale,
+		options?: { signal?: AbortSignal; maxChars?: number },
+	) {
+		const { signal, maxChars } = options ?? {};
+		signal?.throwIfAborted();
+		const narrator = await narratorService.getById(narratorId, undefined, { signal });
+		const messages = projectAskUserQuestionMessagesForModel(
+			await narratorService.getModelHistorySinceLastCompact(narratorId, SUMMARY_MAX_MESSAGES, {
+				signal,
+			}),
+		);
+		if (messages.length === 0 && !narrator.contextSummary) return null;
+
+		const questionIds = questionToolUseIds(messages);
+		const entries: string[] = [];
+		const previous = narrator.contextSummary;
+		const prefix = previous
+			? `[Previous context summary]:\n${previous.slice(0, maxChars == null ? undefined : Math.floor(maxChars / 3))}\n\n---\n\n`
+			: "";
+		let remaining = maxChars == null ? Infinity : Math.max(0, maxChars - prefix.length);
+		for (let index = messages.length - 1; index >= 0 && remaining > 2; index--) {
+			const message = messages[index];
+			const role =
+				message.role === "assistant" ? "Assistant" : message.role === "sys" ? "System" : "User";
+			let text = message.contentText || JSON.stringify(message.contentJson);
+			const questions = (message.toolCalls ?? [])
+				.filter((tc) => tc.toolName === "AskUserQuestion" && !IN_FLIGHT_STATUSES.has(tc.status))
+				.map(
+					(tc) =>
+						`  - AskUserQuestion: input=${summarizeJson(tc.inputJson, 300)} → output=${summarizeJson(tc.outputJson, 500)}`,
+				);
+			if (questions.length) text += `\n[Tool calls]\n${questions.join("\n")}`;
+			if (message.contentText) {
+				const results = questionResultText(message, questionIds);
+				if (results) text += `\n${results}`;
+			}
+			const entry = `[${role}]: ${compactSenderText(message, text)}`.slice(0, remaining - 2);
+			entries.push(entry);
+			remaining -= entry.length + 2;
+		}
+		return {
+			userText: `<conversation>\n${prefix}${entries.reverse().join("\n\n")}\n</conversation>\n\n${getPrompt("compactSuffix", locale)}`,
+			systemPrompt: `${getPrompt("compact", locale)}\n\n${senderSummaryInstruction(locale)}`,
+		};
+	},
+
 	async generateContextSummary(
 		narratorId: string,
 		locale: Locale = "en",
-		options?: { throwOnFailure?: boolean; userId?: string | null },
+		options?: { throwOnFailure?: boolean; userId?: string | null; signal?: AbortSignal },
 	): Promise<string> {
-		const narrator = await narratorService.getById(narratorId);
-		const messages = projectAskUserQuestionMessagesForModel(
-			await narratorService.getModelHistorySinceLastCompact(narratorId, SUMMARY_MAX_MESSAGES),
-		);
-
-		if (messages.length === 0 && !narrator.contextSummary) return "No conversation history.";
-
-		const questionIds = questionToolUseIds(messages);
-		let conversationText = messages
-			.map((m) => {
-				const role = m.role === "assistant" ? "Assistant" : m.role === "sys" ? "System" : "User";
-				let text = m.contentText || JSON.stringify(m.contentJson);
-				// Fork summaries otherwise omit persisted outputs. Preserve synchronous
-				// question answers without adding raw output from unrelated tools.
-				const questions = (m.toolCalls ?? [])
-					.filter((tc) => tc.toolName === "AskUserQuestion" && !IN_FLIGHT_STATUSES.has(tc.status))
-					.map(
-						(tc) =>
-							`  - AskUserQuestion: input=${summarizeJson(tc.inputJson, 300)} → output=${summarizeJson(tc.outputJson, 500)}`,
-					);
-				if (questions.length) text += `\n[Tool calls]\n${questions.join("\n")}`;
-				if (m.contentText) {
-					const results = questionResultText(m, questionIds);
-					if (results) text += `\n${results}`;
-				}
-				return `[${role}]: ${compactSenderText(m, text)}`;
-			})
-			.join("\n\n");
-
-		// Include prior compact summary so it isn't lost during fork
-		if (narrator.contextSummary) {
-			conversationText = `[Previous context summary]:\n${narrator.contextSummary}\n\n---\n\n${conversationText}`;
-		}
-
-		const summaryPrompt = `${getPrompt("compact", locale)}\n\n${senderSummaryInstruction(locale)}`;
+		const signal = options?.signal;
+		const prepared = await this.prepareContextSummary(narratorId, locale, { signal });
+		if (!prepared) return "No conversation history.";
 
 		try {
-			const summarySuffix = getPrompt("compactSuffix", locale);
-			const summaryUserText = `<conversation>\n${conversationText}\n</conversation>\n\n${summarySuffix}`;
-			const result = await summaryGenerate(summaryUserText, summaryPrompt, {
-				narratorId,
-				kind: "fork_summary",
-				userId: options?.userId,
-			});
+			const result = await summaryGenerate(
+				prepared.userText,
+				prepared.systemPrompt,
+				{
+					narratorId,
+					kind: "fork_summary",
+					userId: options?.userId,
+				},
+				signal,
+			);
 
+			if (options?.throwOnFailure && (!result.text.trim() || result.outputTruncated)) {
+				throw new Error("Context summary is incomplete");
+			}
 			return result.text || "Failed to generate summary.";
 		} catch (err) {
+			signal?.throwIfAborted();
 			logger.error("Context summary generation failed", { narratorId, error: String(err) });
 			if (options?.throwOnFailure) {
 				throw err;

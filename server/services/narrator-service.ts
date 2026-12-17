@@ -74,6 +74,7 @@ import {
 	BLOCKED_SKILLS_TRAIT_PREFIX,
 	type BlockedSkillsTrait,
 	buildCustomTraitsResponse,
+	DISABLED_TOOLS_TRAIT_PREFIX,
 	getBlockedSkills,
 	isBlockedSkillsEmpty,
 	isSkillBlocked,
@@ -206,6 +207,7 @@ import { defaultTaskBackendForNewSession } from "./task-source";
 import { readTaskBackend } from "./task-source/backend";
 import { assertTeamRemovable, deleteTeamOfNarratorInTransaction } from "./teams/team-records";
 import { removeTabFromAllUsers } from "./user-preferences-service";
+import { assertWorkflowDeleteAllowed } from "./workflow-membership";
 import {
 	assertWorkspaceAdmission,
 	canonicalWorkspaceAdmissionTarget,
@@ -472,6 +474,9 @@ export interface CreateNarratorInput {
 	creatorIsAdmin?: boolean;
 	/** Locale for generating the default kind-specific system prompt. */
 	locale?: Locale;
+	/** 会话创建时复制的工具设置；不接受公共创建接口直接传入。 */
+	initialEnabledTools?: readonly string[];
+	initialDisabledTools?: readonly string[];
 	/** Extra permanent trait tags to attach (merged with derived traits, deduped). */
 	extraTraits?: NarratorTrait[];
 	/** Explicit project context for the narrator; independent of its cwd. */
@@ -1635,7 +1640,7 @@ export async function prepareNarratorCreation(
 	// Knowledge Steward: a specialized standalone narrator for knowledge-base management.
 	// Mark it with a trait, preinstall the knowledge tools (KnowledgeAdmin only for admins),
 	// and default its system prompt to the steward instructions when none was supplied.
-	const enabledToolsSet = new Set<string>();
+	const enabledToolsSet = new Set(input.initialEnabledTools);
 	let resolvedSystemPrompt = input.systemPrompt;
 	if (input.kind === "knowledge") {
 		traits.push(KNOWLEDGE_KIND_TRAIT);
@@ -1685,6 +1690,12 @@ export async function prepareNarratorCreation(
 		}
 	}
 
+	const initialTraits = input.initialDisabledTools?.length
+		? upsertEncodedTrait(traits, DISABLED_TOOLS_TRAIT_PREFIX, {
+				version: 1,
+				tools: input.initialDisabledTools,
+			})
+		: traits;
 	const prepared: PreparedNarratorCreation = {
 		handle: displayHandle,
 		handleFold: foldedHandle,
@@ -1694,7 +1705,7 @@ export async function prepareNarratorCreation(
 			scheduledTaskId: input.scheduledTaskId ?? null,
 			type,
 			variant: "primary",
-			traits,
+			traits: initialTraits,
 			handle: displayHandle,
 			handleFold: foldedHandle,
 			enabledTools: enabledToolsSet.size > 0 ? [...enabledToolsSet] : undefined,
@@ -1949,12 +1960,14 @@ export const narratorService = {
 				fields: creationWorkspaceFields(prepared.row),
 			});
 			return withWorkspaceAdmission(target, async () =>
-				db.transaction((tx) => {
-					assertCreationProject(tx, options?.expectedProject);
-					const narrator = createPreparedNarratorInTransaction(tx, prepared);
-					options?.inTransaction?.(tx, narrator);
-					return narrator;
-				}),
+				withSeqFloorRaiseScope(() =>
+					db.transaction((tx) => {
+						assertCreationProject(tx, options?.expectedProject);
+						const narrator = createPreparedNarratorInTransaction(tx, prepared);
+						options?.inTransaction?.(tx, narrator);
+						return narrator;
+					}),
+				),
 			);
 		};
 
@@ -2792,7 +2805,8 @@ export const narratorService = {
 	 * is stopped; primary forks are detached and subagents are deleted with it. Its history is
 	 * removed afterwards, in short paced transactions, by `narrator-purge.ts`.
 	 */
-	async remove(narratorId: string) {
+	async remove(narratorId: string, workflowRemovalRequestId?: string) {
+		assertWorkflowDeleteAllowed(narratorId, workflowRemovalRequestId);
 		// A team coordinator with live work must not lose the only record of its worktrees;
 		// refuse before anything below starts deleting (re-checked in the transaction).
 		assertTeamRemovable(narratorId);
@@ -2916,6 +2930,7 @@ export const narratorService = {
 				.run();
 			tx.delete(workspacePanels).where(eq(workspacePanels.narratorId, narratorId)).run();
 			// The team row restricts the narrator delete; its finished items and events cascade.
+			assertWorkflowDeleteAllowed(narratorId, workflowRemovalRequestId, tx);
 			deleteTeamOfNarratorInTransaction(tx, narratorId);
 			detachCommunicationBeforeDeleteTx(tx, narratorId);
 			const now = new Date().toISOString();
