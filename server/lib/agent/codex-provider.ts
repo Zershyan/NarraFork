@@ -890,6 +890,7 @@ export class CodexProvider implements ProviderAdapter {
 					currentSource: "codex",
 				},
 				"codex",
+				params.dangerReflection,
 			),
 			stream: true,
 			store: false,

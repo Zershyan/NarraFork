@@ -58,7 +58,7 @@ keywords:
   - 首 token 超时
   - tool-output 截断
 status: draft
-verified_at: d206ac78e22b2d6a69dd75ec58fe3499b62e87d8
+verified_at: 11d9369cbcaab33dc9162e1088a8142fe323f54b
 ---
 # Agent Loop
 
@@ -72,8 +72,10 @@ verified_at: d206ac78e22b2d6a69dd75ec58fe3499b62e87d8
 - 模型请求边界先由 `beforeQuestionModelInput` 对投影后的异步答复执行权限检查（失败阻止请求），再调用尽力而为的采用回调；不能用写入历史或已物化回执代替实际供给。
 - 工具执行器把宿主配置中的 `scheduledTaskId` 传给 `ToolContext`；定时来源不来自模型参数，也不替代权限判断（`tool-executor.ts:executeToolUntraced`）。
 - 权限请求在循环内串行化（`permissionTail`），避免并发的权限弹窗和危险反思互相竞争；返回 `dangerReflection` 的结果会进入 `resolveDangerReflectionDecision`。
-- 反思循环（危险操作、ExitPlanMode、任务状态变更）由 `runReflectionLoop` 以嵌套的 `agentLoop` 运行，`maxTurns` 被钳在 1–2，复用父请求的行以保持缓存前缀。
+- `runReflectionLoop` 以嵌套 `agentLoop` 跑危险操作、计划和任务反思，`maxTurns` 被钳在 1–2，复用父请求历史、系统提示和完整工具声明以保持缓存前缀。反思工具的执行白名单独立于声明。`dangerReflectionGate` 仅在危险反思带请求号及确切的两个决策工具时生成宿主标记，供 [Responses 适配器](providers/adapters.md) 在请求末尾声明门状态；该标记不写回父会话。
 - 反思读到的行：父请求的行（`requestRows`），后接发起被审调用的那一步助手回复（`gateRows` → `loop-transcript.ts:withGatedStep`）。循环要等一步的工具都跑完才把这一步写进 transcript，所以没有这一步时审查者看不到它被要求审的调用，会以“会话里没有发起记录”为由拒绝。这一步里已出结果的调用带真实结果，被审的调用与尚未结束的调用带占位结果（`gatedCallPlaceholder`），每个 tool_use 都有回应，反思提示词才能作为下一条输入。重启恢复路径（`executePersistedToolAfterReflections`）用宿主从数据库重建的历史：那一步在其中，但被审的调用仍是未结束状态，未结束的调用不会投影给模型，所以先在副本上用同一个占位结果把它结掉（`loop-transcript.ts:withOpenCallSettled`），已结束的调用不动。
+- 普通危险反思最多两轮，第二轮统一附带同一请求号的纠错提醒；权限规则申请限一轮。`parseDangerReflectionTextFallback` 仅在无工具的完整答复结束时解析，随内部 `done` 传给观察者，不从诊断文本或中间轮次取授权。无有效决策时 `resolveDangerReflectionDecision` 按检查失败拒绝执行，用户接管除外。
+- 危险决策不在流中提前执行。`hasDangerDecisionConflict` 在通用工具去重前核对调用编号、名称、参数和停止原因，整包与分片重复上报同一决定只执行一次。收齐单轮响应后再排除未完成分片和冲突决策；其他反思的提前执行行为不变。原生调用、文本兜底与清理都绑定到同一挂起对象，旧检查不得影响同号的下一次请求。
 - 重试（`loop.ts` 的 `chatRetryCount` 循环）：仅无状态提供商在循环内重试同一次 `provider.chat()`；有状态模型（`usesStatefulModel`）或本轮已有图片生成时 `getMaxChatRetries()` 为 0，由外层运行时重放。重试次数来自 `config.maxTransientRetries`（-1 表示无限），退避上限默认 20s。是否可重试由 `error-handling.ts:isRetryableError` 判定：策略违规（policy violation）与 TokenDance 恢复动作一律不重试，排在自定义重试规则之前。
 - 空响应：默认最多重放 3 次；上游已确认服务过的 `usage_only` / `stop_without_content` 只重放 1 次（`loop.ts:maxEmptyResponseRetriesFor`）。畸形请求重放上限 2 次（`MAX_MALFORMED_REPLAYS`）。
 - 按需计划反思：`executeToolAfterReflections` 在 ExitPlanMode 走「本次不反思」分支（且非反思循环内）时，把 `createPendingPlanReflectionRunner` 生成的运行器按 narrator + tool_use 注册到 `pending-plan-reflection.ts`，审批等待结束即注销（闭包持有本轮 `config`/`rows`）。

@@ -19,7 +19,7 @@ keywords:
   - modelProtocols
   - tutorial
 status: draft
-verified_at: a58f7f0c894d9f5a651529336afeee76f365b82e
+verified_at: 11d9369cbcaab33dc9162e1088a8142fe323f54b
 ---
 # 模型提供商
 
@@ -38,6 +38,7 @@ verified_at: a58f7f0c894d9f5a651529336afeee76f365b82e
 - 多密钥连接包 `PooledProvider`，单密钥直连（判定分支见 [凭证池与存储](../credentials.md)）。
 - 引用模型却解析不出提供商时是不可重试的注册表错误，与瞬时上游失败区分，见适配器节点。
 - 适配器族与委托关系：`AnthropicProvider`、`OpenAIProvider`、`GeminiProvider`/`GeminiInteractionsProvider`、`CodexProvider`、`NugProvider`（委托 Anthropic/OpenAI）、`TokenDanceProvider`（按所选协议委托）、CommandCode（按模型选 Anthropic 或 OpenAI 适配器）。
+- `provider.ts:ChatParams.dangerReflection` 是宿主专用参数，只含请求号和语言，不从消息内容推导。仅 Responses 协议（含 Codex）用它声明本轮危险反思状态。
 - 就绪状态的共享投影在 `shared/provider-readiness.ts`，设置页据此显示状态。
 
 ## 该读哪个下级

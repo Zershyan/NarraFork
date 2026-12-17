@@ -52,7 +52,7 @@ keywords:
   - startAutomaticPlanReflectionForNarrator
   - planReflectionAutoApproveOverride
 status: draft
-verified_at: 4d69bf50aa11b8bfaf6cc4a12a71f118ace320d2
+verified_at: d67d4b83fb98777e275c5a62a6ef7e7abb4453dc
 ---
 # 反思门
 
@@ -80,7 +80,10 @@ verified_at: 4d69bf50aa11b8bfaf6cc4a12a71f118ace320d2
   - 重启与恢复：运行器只在内存里、且持有挂起栈帧的闭包，进程重启后不会保留；恢复出来的待批请求没有运行器，`planReflectionAvailable` 为假，卡片不显示该按钮。恢复判定本身（`recovery-gate.ts:isRecoveredHumanPermission`）把未决的行当人的待批审批，因为按需审查从不改写它。重启后循环重进该等待时是否会重新登记运行器：未核实。
   - 权限复查：HTTP 路由与开关两处都在启动时抓住发起人的 principal，并传入 `assertStillAllowed`（`loadNarratorForAccess(narratorId, principal, "write")`）。审查要跑数分钟，结论生效前（仅 confirm / confirm_compact / revise 三种会改动请求的结论）再校验一次；失败（例如成员已被移出团队）则丢弃结论、请求仍归人，返回 `awaiting_user`。这与人手动批准时 `resolvePermissionOrDangerReflection` 的复核同一规则。
   - 可见性：`planReflectionAvailable` 只对 `ExitPlanMode` 带出：`handlePermission` 的 `permission_request` 帧、`GET /:id/permissions`、面板状态页（`narrator-panel-state.ts`）、人工注意力详情（`human-attention-service.ts`）都用 `isPendingPlanReflectionAvailable` 算；正在审查时为假。审查开始与结束都会通知注意力列表刷新。
-- `reflectionOnly` 工具每次请求都声明以保持提示缓存前缀稳定，说明文字由 `reflection-description.ts:describeReflectionOnlyTool` 统一加上“仅在对应反思门内可调用”。
+- `reflectionOnly` 工具常驻声明以保持缓存前缀。父会话的 `tools.availability` 不含这些工具，审查时执行器只允许宿主反思循环的白名单。工具从 `ctx.reflectionLoop` 取请求号，不能由模型指定；`confirmDangerReflection` / `cancelDangerReflection` 校验仍有对应暂停且未被接管。
+- 危险反思的待审输入保留在 `user` 角色，Codex / Responses 另在末尾追加 `developer` 状态通知，不能把命令、补充背景等提升为指令。通知只说明当前审查范围，不是用户已批准的凭据。
+- 普通危险反思首轮无效时最多纠正一次。原生工具不可用时，文本兜底必须是单轮完整、独立的 `<DangerDecision>` 标签（最多 4000 个 UTF-16 码元），只含 `action` 和对应的依据字段；夹杂工具、截断、引用或多重决定无效。权限规则申请一轮且禁用文本兜底。实质否决为 `cancelled`；无法完成审查为 `failed`，两者均不执行。
+- 原生危险决策须等响应结束，截断、断流、工具调用编号缺失、同号上报不同工具或互相矛盾的参数都不能放行。后来的正常停止信号不能覆盖先前的截断。`isCurrentDangerPause` 是仅在服务端传递的身份检查，接管或替换挂起对象即失效。旧页面接管已结束的检查时也要按持久化结果保留 `failed` 和原原因。
 - 开始/结束帧由 `services/reflection-broadcast.ts` 广播到所有观看者：子代理的门同时发给父叙述者页和子代理自己的页，避免一边一直显示运行中。进度（`reflection_progress`）只广播不落库。
 - 列表可见性：`pending-permission-visibility.ts:shouldHidePendingPermission` 决定谁算“等人决定”：反思仍在运行或已自行结束的不显示，只有 `awaiting_user` 或无反思的才显示。
 - 评审边界：`services/narrator-review-boundary.ts` 用 `jwtSecret` 做 HMAC 签名规则 id（前缀 `review-boundary:v1:`），只有签名通过且标记为服务端可信的目录黑名单行才算评审边界；外部输入里带这个前缀的 id 会被剥掉（`sanitizeUntrustedReviewBoundaryIds`）。评审边界在判定里先于白名单，见 [审批流程](flow.md)。

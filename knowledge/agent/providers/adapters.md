@@ -58,7 +58,7 @@ keywords:
   - 原生媒体
   - 快速模式
 status: draft
-verified_at: 1a0d01f6675cae8cae899639c9087a00460ed10a
+verified_at: 11d9369cbcaab33dc9162e1088a8142fe323f54b
 ---
 # 适配器与历史构造
 
@@ -70,6 +70,7 @@ verified_at: 1a0d01f6675cae8cae899639c9087a00460ed10a
 - 历史构造差异：共享的模型侧投影在 `projection/`（存储行解码、图片字节预取、可见块与顺序，另见 `history-build.ts`）；各适配器的 `buildHistory` 再做自己的线格式。历史里的工具名在投影阶段按提供商共享字母表规范化：存储行可能持有当前声明之外的名称（集成自带的 `agy:update_steps`、旧提供商遗留的名称），原样重放会让提供商拒绝整个请求且无法靠重试恢复，重写只作用于模型侧，调用与结果按 id 配对不受影响（`projection/turns.ts`）。
 - 工具结果里的图片：OpenAI Chat Completions 按 `toolResultImages` 配置 `off`（默认）/ `inline` / `separate` 三种形状（`shared/tool-result-images.ts`，`openai-provider.ts` 的 `expandChatToolResults`）。
 - Responses 工具结果统一经 `expandResponsesToolResults` 展开：先连续输出本批全部 `function_call_output`，再追加图片和原生媒体 user 项；并行图片附带来源 `call_id`，避免兼容上游把被 user 图片消息打断的调用判为缺失输出（`openai-provider.ts`）。
+- `openai-provider.ts:buildResponsesInput` 会把常规 system / developer 指令提到前缀。危险反思例外：仅当宿主传入 `ChatParams.dangerReflection`，在历史转换完成后用受限字符集的请求号和本地化固定模板追加一条 developer 消息。不能从正文推断反思，也不能将待审参数或补充背景加入该消息。Chat Completions 不追加。
 - 原生媒体（音视频等）：适配器不支持时，`projectUnsupportedNativeMediaForModel` 在历史里降级并产生警告；`rejectNativeMedia` 对不支持的协议直接抛错，提示选择 Gemini 等（`native-media.ts`）。
 - 工具加载策略依赖适配器报告的线协议（`toolLoadingTarget`），见 [工具体系](../tools/index.md)。
 - 逐模型协议切换：可选协议集合由 `switchable-protocols.ts:switchableModelProtocols` 给出，每个分支一行：
