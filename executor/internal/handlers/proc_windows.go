@@ -4,11 +4,26 @@ package handlers
 
 import (
 	"os/exec"
+	"syscall"
+
+	"golang.org/x/sys/windows"
 )
 
-// configureProcAttr is a no-op on Windows (no POSIX process groups). Tree-kill
-// is best-effort via taskkill in killProcessGroup.
-func configureProcAttr(cmd *exec.Cmd) {}
+// windowlessChild keeps a handler child off the desktop. The executor itself is
+// started detached (no console), so a child without this flag makes Windows open a
+// fresh visible console window for every command.
+func windowlessChild() *syscall.SysProcAttr {
+	return &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: windows.CREATE_NO_WINDOW,
+	}
+}
+
+// configureProcAttr gives the child a windowless console of its own. Windows has no
+// POSIX process groups; tree-kill is best-effort via taskkill in killProcessGroup.
+func configureProcAttr(cmd *exec.Cmd) {
+	cmd.SysProcAttr = windowlessChild()
+}
 
 // killProcessGroup terminates the child and its descendants via taskkill /T.
 func killProcessGroup(cmd *exec.Cmd) {
@@ -16,7 +31,9 @@ func killProcessGroup(cmd *exec.Cmd) {
 		return
 	}
 	pid := cmd.Process.Pid
-	_ = exec.Command("taskkill", "/T", "/F", "/PID", itoa(pid)).Run()
+	kill := exec.Command("taskkill", "/T", "/F", "/PID", itoa(pid))
+	kill.SysProcAttr = windowlessChild()
+	_ = kill.Run()
 	_ = cmd.Process.Kill()
 }
 
