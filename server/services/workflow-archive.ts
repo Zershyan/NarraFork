@@ -14,6 +14,7 @@ import {
 	currentCommunicationPrincipalTx,
 } from "./narrator-communication/access";
 import { publishCommunicationChanged } from "./narrator-communication/service";
+import type { NarratorRecord } from "./narrator-context-blobs";
 import { narratorService, type NarratorCreationTransaction as Tx } from "./narrator-service";
 import {
 	committedNarratorStatusPatch,
@@ -47,7 +48,7 @@ import {
 } from "./worktree-lifecycle-guard";
 
 export type WorkflowMemberRow = typeof workflowMembers.$inferSelect;
-type Narrator = typeof narrators.$inferSelect;
+type Narrator = NarratorRecord;
 
 export function updateWorkflowMemberState(
 	tx: Tx,

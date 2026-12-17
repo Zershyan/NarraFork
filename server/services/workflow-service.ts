@@ -99,7 +99,7 @@ import {
 } from "./worktree-branch-naming";
 import { revalidateLifecycleTarget, withLifecycleContext } from "./worktree-lifecycle-guard";
 
-type Narrator = typeof narrators.$inferSelect;
+type Narrator = import("./narrator-context-blobs").NarratorRecord;
 const refreshTimes = hotSafe("narrafork.workflow-refresh-times", () => new Map<string, number>());
 const MAX_REFRESH_KEYS = 128;
 const DISCOVERY_TTL = 10_000;

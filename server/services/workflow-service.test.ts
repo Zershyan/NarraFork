@@ -876,8 +876,12 @@ describe("工作流 Git 生命周期", () => {
 		await changeWorkflowWorktree(root.id, child.id, "remove", deleteRequest, actor, signal());
 		expect(await git(repoPath, "branch", "--list", input.branch)).toContain(input.branch);
 		expect(
-			db.select({ id: narrators.id }).from(narrators).where(eq(narrators.id, child.id)).get(),
-		).toBeUndefined();
+			db
+				.select({ id: narrators.id, deletedAt: narrators.deletedAt })
+				.from(narrators)
+				.where(eq(narrators.id, child.id))
+				.get(),
+		).toMatchObject({ id: child.id, deletedAt: expect.any(String) });
 	}, 45_000);
 
 	test("其他会话使用工作树内的目录时拒绝归档且不移动工作树", async () => {

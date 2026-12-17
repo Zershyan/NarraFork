@@ -5,6 +5,7 @@ import { AppError } from "../lib/errors";
 import { generateId } from "../lib/id";
 import { newEnvelopeColumns } from "./narrator-block-sync";
 import { insertEnvelope } from "./narrator-body-writes";
+import { type NarratorRecord, writeNarratorContextBlobsSync } from "./narrator-context-blobs";
 import {
 	assertCommunicationAccessTx,
 	currentCommunicationPrincipalTx,
@@ -15,7 +16,7 @@ import type { NarratorCreationTransaction } from "./narrator-service";
 
 const MAX_SHARED_REFS = 500;
 
-type Source = Pick<typeof narrators.$inferSelect, "id" | "messageVersion" | "contextSummary">;
+type Source = Pick<NarratorRecord, "id" | "messageVersion" | "contextSummary">;
 
 export function attachWorkflowSummary(
 	tx: NarratorCreationTransaction,
@@ -44,10 +45,10 @@ export function attachWorkflowSummary(
 			isCompact: 1,
 		})
 		.run();
+	writeNarratorContextBlobsSync(tx, childId, { contextSummary: summary });
 	return tx
 		.update(narrators)
 		.set({
-			contextSummary: summary,
 			contextSummaryChars: measureSummaryCharacters(summary),
 			messageVersion: sql`${narrators.messageVersion} + 1`,
 			updatedAt: createdAt,
@@ -111,8 +112,9 @@ export function inheritWorkflowHistory(
 		initializeRefSeqFloor(tx, childId);
 	}
 	if (source.contextSummary && !selected.some((ref) => ref.isCompact === 1)) {
+		writeNarratorContextBlobsSync(tx, childId, { contextSummary: source.contextSummary });
 		tx.update(narrators)
-			.set({ contextSummary: source.contextSummary })
+			.set({ contextSummaryChars: measureSummaryCharacters(source.contextSummary) })
 			.where(eq(narrators.id, childId))
 			.run();
 	}

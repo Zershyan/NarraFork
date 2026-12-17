@@ -1,6 +1,6 @@
 import { AsyncResource } from "node:async_hooks";
 import type { WorkflowSummaryState } from "@shared/workflow";
-import { and, asc, eq, isNotNull, sql } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import { activeDatabaseBackend, db } from "../db";
 import {
 	workflowContextSummaries as jobs,
@@ -19,6 +19,7 @@ import { broadcastToNarrator } from "../websocket/narrator-ws";
 import { trackCommunicationWork } from "./agent-runtime/async-work";
 import { getExecutionOwner } from "./agent-runtime/ownership";
 import type { NarratorPrincipal } from "./narrator-acl";
+import { readNarratorContextBlobSync } from "./narrator-context-blobs";
 import {
 	assertCommunicationAccessTx,
 	currentCommunicationPrincipalTx,
@@ -115,11 +116,7 @@ function observeInputs(tx: Reader, rootId: string, job: Job): { id: string; vers
 			.from(narratorMessageRefs)
 			.where(eq(narratorMessageRefs.narratorId, job.targetId))
 			.get() ||
-		tx
-			.select({ id: narrators.id })
-			.from(narrators)
-			.where(and(eq(narrators.id, job.targetId), isNotNull(narrators.contextSummary)))
-			.get()
+		readNarratorContextBlobSync(tx, job.targetId)?.contextSummary
 	)
 		throw new SummaryRejected("target_changed");
 	const version = messageVersion(tx, id);
